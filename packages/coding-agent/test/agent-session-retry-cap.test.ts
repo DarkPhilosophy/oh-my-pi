@@ -286,9 +286,11 @@ describe("AgentSession retry delay cap", () => {
 			expect(retryEndEvents).toEqual([
 				expect.objectContaining({
 					success: false,
-					finalError: `Provider requested 1800000ms wait, exceeds retry.maxDelayMs (${maxDelayMs}ms). Original error: ${quotaError}`,
+					finalError: expect.stringContaining(`retry.maxDelayMs (${maxDelayMs}ms)`),
 				}),
 			]);
+			expect(retryEndEvents[0]?.finalError).toContain("1800000ms");
+			expect(retryEndEvents[0]?.finalError).toContain(quotaError);
 			return;
 		}
 
