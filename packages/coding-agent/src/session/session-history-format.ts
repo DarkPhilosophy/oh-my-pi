@@ -276,12 +276,7 @@ function boundedAskJson(value: unknown, transform?: (text: string) => string): s
 	);
 }
 
-/**
- * Bound and fence a tool I/O excerpt for the advisor transcript. Returns the
- * rendered block plus whether the advisor's own byte/line cap shortened it, so
- * a caller can label advisor-view-only elision distinctly from tool-delivered
- * truncation (see #12777).
- */
+/** Bound and fence a tool I/O excerpt. `truncated` is true when this advisor cap shortened it (#12777). */
 function boundedFencedToolContext(
 	text: string,
 	language: string,
@@ -300,11 +295,11 @@ function boundedFencedToolContext(
 		return { content: bounded.replace(/^/gm, "    "), truncated: truncated.truncated === true };
 	}
 	const fenceBytes = Math.max(3, longestFence + 1) * 2 + language.length + 2;
-	const result = truncateMiddle(text, {
+	const bounded = truncateMiddle(text, {
 		maxBytes: Math.max(1, EXPANDED_TOOL_IO_MAX_BYTES - fenceBytes),
 		maxLines,
 	});
-	return { content: fencedText(result.content, language), truncated: result.truncated === true };
+	return { content: fencedText(bounded.content, language), truncated: bounded.truncated === true };
 }
 
 function expandedAskDetails(
@@ -377,13 +372,21 @@ function toolCallLine(
 			const resultText = expandedToolResultText(visibleResultText);
 			if (resultText) {
 				const bounded = boundedFencedToolContext(resultText, "text");
-				// The advisor's own byte/line cap can shorten a result the main
-				// thread received in full. Label that as advisor-view-only so the
-				// reviewer never reads its `[…Nln elided…]` marker as a truncated
-				// or incomplete main-thread read (see #12777).
-				const label = bounded.truncated
-					? "Tool result (main thread received the complete result; shortened here for advisor view only):"
-					: "Tool result:";
+				// The cut lines were part of the result the main thread received, so the label says only
+				// that this view cut them. The tool's own limits (summary, meta.limits) are not checked
+				// here, so no completeness is claimed; a tool-side truncation (meta.truncation) is named
+				// independently of this view's cap, so a small tool-truncated result is not mislabelled.
+				const toolTruncated =
+					isRecord(result.details) &&
+					isRecord(result.details.meta) &&
+					result.details.meta.truncation !== undefined;
+				const label = toolTruncated
+					? bounded.truncated
+						? "Tool result (shortened here for advisor view only; the tool itself truncated its output):"
+						: "Tool result (the tool itself truncated its output):"
+					: bounded.truncated
+						? "Tool result (shortened here for advisor view only; the omitted lines were part of the result the main thread received):"
+						: "Tool result:";
 				sections.push(`${label}\n${bounded.content}`);
 			}
 		}

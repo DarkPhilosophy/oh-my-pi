@@ -32,7 +32,7 @@ import { ContextNotesTool, NewContextTool } from "@oh-my-pi/pi-coding-agent/tool
 import { BUILTIN_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/builtin-names";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
-import { dispatchXdevTool, resolveXdevTool, type XdevState } from "@oh-my-pi/pi-coding-agent/tools/xdev";
+import { dispatchToolCommand, type ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const authStorage = createInMemoryAuthStorage();
@@ -109,7 +109,17 @@ describe("experimental context management", () => {
 		session = undefined;
 	});
 
-	async function createRolloverSession(responses?: MockResponse[], autoCompaction = true) {
+	async function createRolloverSession(
+		input?:
+			| MockResponse[]
+			| {
+					/** Runs inside a `session_before_compact` hook, with the live session manager. */
+					sessionBeforeCompact?: (manager: SessionManager) => void | Promise<void>;
+			  },
+		autoCompaction = true,
+	) {
+		const responses = Array.isArray(input) ? input : undefined;
+		const options = Array.isArray(input) ? undefined : input;
 		const mock = createMockModel({
 			responses: responses ?? [
 				{
@@ -149,6 +159,26 @@ describe("experimental context management", () => {
 			convertToLlm,
 			streamFn: mock.stream,
 		});
+		let extensionRunner: ExtensionRunner | undefined;
+		let hookTempDir: TempDir | undefined;
+		if (options?.sessionBeforeCompact) {
+			const hook = options.sessionBeforeCompact;
+			hookTempDir = TempDir.createSync("@pi-experimental-rollover-hook-");
+			const runtime = new ExtensionRuntime();
+			const extension = await loadExtensionFromFactory(
+				pi => {
+					pi.on("session_before_compact", async () => {
+						await hook(manager);
+						return {};
+					});
+				},
+				hookTempDir.path(),
+				new EventBus(),
+				runtime,
+				"experimental-rollover-hook",
+			);
+			extensionRunner = new ExtensionRunner([extension], runtime, hookTempDir.path(), manager, modelRegistry);
+		}
 		session = new AgentSession({
 			agent,
 			sessionManager: manager,
@@ -156,9 +186,10 @@ describe("experimental context management", () => {
 			modelRegistry,
 			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
 			builtInToolNames: BUILTIN_TOOL_NAMES,
+			extensionRunner,
 		});
 		await session.setActiveToolsByName(tools.map(tool => tool.name));
-		return { session, manager, mock };
+		return { session, manager, mock, hookTempDir };
 	}
 
 	it("routes a successful save to one hidden provider reminder without leaking it into tool output", async () => {
@@ -553,21 +584,20 @@ describe("experimental context management", () => {
 			getSessionFile: () => null,
 			getSessionSpawns: () => "*",
 		});
-		const state: XdevState = {
+		const state: ToolCommandState = {
 			tools: new Map([[tool.name, tool]]),
 			mountedNames: new Set(),
 			builtInNames: new Set([tool.name]),
 			isActive: name => name === tool.name,
-			resolve: name => resolveXdevTool(state, name),
 		};
-		const first = await dispatchXdevTool(state, "new_context", "{}", "first");
-		expect(first.xdev.inner).toMatchObject({ requested: true });
+		const first = await dispatchToolCommand(state, "new_context", {}, "first");
+		expect(first.dispatch.inner).toMatchObject({ requested: true });
 		manager.appendCompaction("Rollover", undefined, kept, 57000, {
 			details: { kind: "experimental-context-rollover", version: 1 },
 		});
-		const repeated = await dispatchXdevTool(state, "new_context", "{}", "repeat");
+		const repeated = await dispatchToolCommand(state, "new_context", {}, "repeat");
 		expect(repeated.result.isError).toBeTrue();
-		expect(repeated.xdev.inner).toMatchObject({ requested: false, reason: "recent-rollover" });
+		expect(repeated.dispatch.inner).toMatchObject({ requested: false, reason: "recent-rollover" });
 	});
 
 	it("does not rearm from context-management bookkeeping or opaque reasoning, but counts new IRC work", async () => {
@@ -1229,6 +1259,60 @@ describe("experimental context management", () => {
 			expect(manager.getEntries().filter(entry => entry.type === "compaction")).toHaveLength(0);
 		} finally {
 			tempDir.removeSync();
+		}
+	});
+
+	it("commits the explicit rollover when a non-message entry races the leaf guard (#20063)", async () => {
+		const {
+			session: rolloverSession,
+			manager,
+			hookTempDir,
+		} = await createRolloverSession({
+			sessionBeforeCompact: racingManager => {
+				// Mirrors the goal runtime's usage bookkeeping: a fire-and-forget
+				// non-message append landing between the new_context tool result
+				// and the compaction commit.
+				racingManager.appendModeChange("goal", { goal: "racemode" });
+			},
+		});
+		try {
+			const events: AgentSessionEvent[] = [];
+			rolloverSession.subscribe(event => {
+				events.push(event);
+			});
+			await rolloverSession.prompt("Implement the task.");
+			await rolloverSession.waitForIdle();
+
+			expect(manager.getEntries().filter(entry => entry.type === "compaction")).toHaveLength(1);
+			expect(events.filter(event => event.type === "auto_compaction_end" && event.skipped)).toHaveLength(0);
+			expect(events.filter(event => event.type === "notice")).toHaveLength(0);
+		} finally {
+			hookTempDir?.removeSync();
+		}
+	});
+
+	it("still drops the explicit rollover when a transcript message races the leaf guard", async () => {
+		const {
+			session: rolloverSession,
+			manager,
+			hookTempDir,
+		} = await createRolloverSession({
+			sessionBeforeCompact: racingManager => {
+				racingManager.appendMessage(user("a message that must survive the boundary"));
+			},
+		});
+		try {
+			const events: AgentSessionEvent[] = [];
+			rolloverSession.subscribe(event => {
+				events.push(event);
+			});
+			await rolloverSession.prompt("Implement the task.");
+			await rolloverSession.waitForIdle();
+
+			expect(manager.getEntries().filter(entry => entry.type === "compaction")).toHaveLength(0);
+			expect(events.some(event => event.type === "notice" && event.source === "compaction")).toBe(true);
+		} finally {
+			hookTempDir?.removeSync();
 		}
 	});
 });

@@ -1,11 +1,10 @@
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import {
 	type GeneratedImage,
 	generateImage,
+	type ImageContent,
 	type ImageGenerationRequest,
 	type ImageGenerationResult,
 	isImageGenerationApi,
@@ -37,7 +36,6 @@ import {
 	prompt,
 	ptree,
 	readSseJson,
-	Snowflake,
 	truncate,
 	USER_AGENT,
 	untilAborted,
@@ -55,6 +53,7 @@ import { cfgProvidersAntigravityEndpoint } from "../session/settings";
 import { journalCompletion } from "../session/model-usage-journal";
 import { resolveConfiguredModelTarget } from "../session/role-models";
 import { AUTO_IMAGE_PROVIDER_ORDER, type ImageProvider, isImageProviderId } from "./image-providers";
+import { saveImagesToTemp } from "../utils/image-temp";
 import { resolveReadPath, specialFileKind } from "./path-utils";
 
 const DEFAULT_MODEL = "gemini-3-pro-image-preview";
@@ -381,7 +380,8 @@ interface ImageGenToolDetails {
 	model: string;
 	imageCount: number;
 	imagePaths: string[];
-	images: GeneratedImage[];
+	/** Legacy provider results only; catalog results return images as content blocks. */
+	images?: InlineImageData[];
 	responseText?: string;
 	promptFeedback?: GeminiPromptFeedback;
 	revisedPrompt?: string;
@@ -920,28 +920,6 @@ async function resolveInputImage(input: ImageInput, cwd: string): Promise<Inline
 	throw new Error("input_images entries must include either path or data.");
 }
 
-function getExtensionForMime(mimeType: string): string {
-	const map: Record<string, string> = {
-		"image/png": "png",
-		"image/jpeg": "jpg",
-		"image/gif": "gif",
-		"image/webp": "webp",
-	};
-	return map[mimeType] ?? "png";
-}
-
-async function saveImageToTemp(image: InlineImageData): Promise<string> {
-	const ext = getExtensionForMime(image.mimeType);
-	const filename = `omp-image-${Snowflake.next()}.${ext}`;
-	const filepath = path.join(os.tmpdir(), filename);
-	await Bun.write(filepath, Buffer.from(image.data, "base64"));
-	return filepath;
-}
-
-async function saveImagesToTemp(images: InlineImageData[]): Promise<string[]> {
-	return Promise.all(images.map(saveImageToTemp));
-}
-
 function buildResponseSummary(
 	provider: ImageProvider,
 	model: string,
@@ -1128,7 +1106,6 @@ function buildOpenAIImageHeaders(
 		headers.set(OPENAI_HEADERS.ORIGINATOR, OPENAI_HEADER_VALUES.ORIGINATOR_CODEX);
 		headers.set("User-Agent", USER_AGENT);
 		if (sessionId) {
-			headers.set(OPENAI_HEADERS.CONVERSATION_ID, sessionId);
 			headers.set(OPENAI_HEADERS.SESSION_ID, sessionId);
 		}
 	}
@@ -1320,6 +1297,11 @@ async function parseAntigravitySseForImage(response: Response, signal?: AbortSig
 
 	return { images, text: textParts, usage };
 }
+/**
+ * Chat model that relays a hosted Responses image model's `image_generation`
+ * call: the session model when it can carry the tool on the same provider,
+ * otherwise the cheapest available carrier there.
+ */
 function resolveHostedImageCarrier(
 	modelRegistry: ModelRegistry,
 	selectedModel: Model,
@@ -1413,14 +1395,18 @@ async function buildToolResult(
 		lines.push(meta ? `  ${imagePath} (${meta})` : `  ${imagePath}`);
 	}
 	if (result.text) lines.push("", result.text.trim());
+	const images: ImageContent[] = result.images.map(image => ({
+		type: "image",
+		data: image.data,
+		mimeType: image.mimeType,
+	}));
 	return {
-		content: [{ type: "text", text: lines.join("\n") }],
+		content: [{ type: "text", text: lines.join("\n") }, ...images],
 		details: {
 			provider: model.provider,
 			model: ranModel,
 			imageCount: result.images.length,
 			imagePaths,
-			images: result.images,
 			responseText: result.text,
 			usage: result.usage,
 		},
@@ -1520,7 +1506,11 @@ async function executeCatalogImageGeneration(
 							ctx.modelRegistry.resolveModelHeaders(carrier, headerSignal),
 					}
 				: undefined;
-			const journal = journalCompletion(ctx.sessionManager, { purpose: "image-gen", role: "image", usageOnly: true });
+			const journal = journalCompletion(ctx.sessionManager, {
+				purpose: "image-gen",
+				role: "image",
+				usageOnly: true,
+			});
 			const started = performance.now();
 			try {
 				const result = await generateImage(resolvedModel, request, {

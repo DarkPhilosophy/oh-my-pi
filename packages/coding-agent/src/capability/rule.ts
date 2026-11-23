@@ -6,6 +6,7 @@
  */
 import { logger } from "@oh-my-pi/pi-utils";
 import { AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
+import { LinearRegExp } from "@oh-my-pi/pi-utils/regex";
 import { defineCapability } from ".";
 import type { SourceMeta } from "./types";
 
@@ -350,14 +351,15 @@ function canMatchWholeBufferFromStart(source: string): boolean {
 	return lookaheads > 0 && offset === source.length;
 }
 
-function optimizeRuleCondition(condition: RegExp): RegExp {
+function optimizeRuleCondition(condition: LinearRegExp): LinearRegExp {
 	if (condition.sticky || !canMatchWholeBufferFromStart(condition.source)) return condition;
-	return new RegExp(condition.source, `${condition.flags}y`);
+	return new LinearRegExp(condition.source, `${condition.flags}y`);
 }
 
 /**
- * Compile a rule `condition` into a `RegExp`, translating a leading PCRE-style
- * inline flag group into native `RegExp` flags.
+ * Compile a rule `condition` into a {@link LinearRegExp} (no catastrophic
+ * backtracking), translating a leading PCRE-style inline flag group into native
+ * `RegExp` flags.
  *
  * JS/Bun `RegExp` rejects inline flag prefixes such as `(?i)`, so a rule written
  * `condition: "(?i)pre.existing"` would otherwise throw at compile time and be
@@ -366,13 +368,13 @@ function optimizeRuleCondition(condition: RegExp): RegExp {
  * is passed through verbatim so the native error still surfaces for genuinely
  * invalid patterns.
  */
-export function compileRuleCondition(pattern: string): RegExp {
+export function compileRuleCondition(pattern: string): LinearRegExp {
 	const match = INLINE_FLAG_PREFIX.exec(pattern);
 	if (match && TRANSLATABLE_INLINE_FLAGS.test(match[1])) {
 		const flags = Array.from(new Set(match[1])).join("");
-		return optimizeRuleCondition(new RegExp(pattern.slice(match[0].length), flags));
+		return optimizeRuleCondition(new LinearRegExp(pattern.slice(match[0].length), flags));
 	}
-	return optimizeRuleCondition(new RegExp(pattern));
+	return optimizeRuleCondition(new LinearRegExp(pattern));
 }
 
 let activeRulesByRegistry = new WeakMap<AgentRegistryApi, readonly Rule[]>();

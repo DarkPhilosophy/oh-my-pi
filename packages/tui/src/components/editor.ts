@@ -901,6 +901,8 @@ export class Editor implements Component, Focusable {
 	#autocompleteProvider?: AutocompleteProvider;
 	#textAssistProvider?: EditorTextAssistProvider;
 	#autocompleteList?: SelectList;
+	/** Rows the completion list took in the last render. */
+	#popupRows = 0;
 	#autocompleteState: "regular" | "force" | "assist" | null = null;
 	#textAssistReplacement:
 		| {
@@ -2046,6 +2048,7 @@ export class Editor implements Component, Focusable {
 				this.commandSuggestionsPopup &&
 				(this.#autocompletePrefix.startsWith("@") || this.#autocompleteRenderAboveEditor);
 			if ((commandPopup || genericPopup || contextualPopup || legacyPopup) && this.onAutocompleteRender) {
+				this.#popupRows = 0;
 				const cursorRow = result.findIndex(row => row.includes(CURSOR_MARKER));
 				// The caret ends the token being completed, so the token starts `tokenWidth` cells before it.
 				// `#12` is one word and never wraps mid-token, so it stays on the caret's visual row.
@@ -2076,8 +2079,12 @@ export class Editor implements Component, Focusable {
 				autocompleteList.setMaxVisible(
 					Math.max(3, Math.min(this.#autocompleteMaxVisible, viewportRows - result.length - 2)),
 				);
-				result.push(...autocompleteList.render(width));
+				const list = autocompleteList.render(width);
+				result.push(...list);
+				this.#popupRows = list.length;
 			}
+		} else {
+			this.#popupRows = 0;
 		}
 		if (!autocompleteList) this.onAutocompleteRender?.(undefined, 0, result.length);
 
@@ -5113,7 +5120,12 @@ export class Editor implements Component, Focusable {
 					: this.#state.cursorCol - 1
 				: undefined;
 
-			const idx = isForward ? line.indexOf(char, searchFrom) : line.lastIndexOf(char, searchFrom);
+			// `lastIndexOf` clamps a negative start to 0: at column 0 it would find the cursor's own character.
+			const idx = isForward
+				? line.indexOf(char, searchFrom)
+				: searchFrom !== undefined && searchFrom < 0
+					? -1
+					: line.lastIndexOf(char, searchFrom);
 
 			if (idx !== -1) {
 				this.#state.cursorLine = lineIdx;
@@ -5591,6 +5603,10 @@ export class Editor implements Component, Focusable {
 	 * while its refresh is pending stays open internally but is hidden, so it does
 	 * not claim keys (Escape, Vim mode switches) meant for the editor or app.
 	 */
+	coveringRows(): number {
+		return this.#popupRows;
+	}
+
 	isShowingAutocomplete(): boolean {
 		return this.#visibleAutocompleteList() !== undefined;
 	}

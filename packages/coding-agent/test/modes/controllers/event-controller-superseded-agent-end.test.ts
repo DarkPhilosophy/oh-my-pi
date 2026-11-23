@@ -92,7 +92,7 @@ describe("EventController agent_end teardown", () => {
 		expect(ctx.loadingAnimation).toBeUndefined();
 	});
 
-	it("releases the worker's run flag and loader when a focused worker ends while the main session's run goes on", async () => {
+	it("releases the worker's loader when a focused worker ends while the main session's run goes on", async () => {
 		const { ctx, streamState, loader } = createContext();
 		const controller = new EventController(ctx);
 

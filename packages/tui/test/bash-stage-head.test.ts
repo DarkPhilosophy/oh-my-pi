@@ -170,7 +170,7 @@ describe("bash command stage is byte-identical in every state", () => {
 			const footer = rows.findLast(row => Bun.stripANSI(row).trim().length > 0);
 			expect(footer).not.toContain("omp-copy:bash-input");
 			expect(footer).toContain("omp-copy:bash-test");
-			expect(footer && Bun.stripANSI(footer).trimEnd()).toMatch(/^╰.*Timeout: 90s.*\[copy output\]─╯$/);
+			expect(footer && Bun.stripANSI(footer).trimEnd()).toMatch(/^╰.*1m30s.*\[copy output\]─╯$/);
 			expect(rows.filter(row => row.includes("omp-copy:"))).toEqual([separator, footer!]);
 			expect(new Set(payloads)).toEqual(new Set(["echo STAGE_MARKER", output]));
 			expect(rows.some(row => row.includes("row  0") || row.includes("row 0"))).toBe(false);

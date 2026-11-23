@@ -1,9 +1,13 @@
 /**
- * Browser relay mode selection.
- *
- * Chromium drives the user's tabs through the local CDP relay and extension.
+ * Browser relay mode: drive the user's own Chrome tabs through the local CDP
+ * relay (sibling `server.ts`/`bridge.ts`), which the omp extension's native
+ * host serves while Chrome runs (`native-relay.ts`; installed via
+ * `omp browser-relay install`). The relay impersonates Chrome's CDP discovery
+ * endpoint, so beyond kind resolution the entire connected-browser machinery
+ * (registry, tab supervisor, tab workers) applies unchanged.
  * Firefox-family browsers connect directly to an existing WebDriver BiDi endpoint.
  */
+import { discoverRelayEndpoints } from "./discovery";
 import { parseFlag } from "@oh-my-pi/pi-utils";
 import { DEFAULT_FIREFOX_BIDI_URL, validateFirefoxWebSocketUrl } from "./firefox";
 
@@ -23,13 +27,31 @@ export interface FirefoxRelayKind {
 
 /** Default endpoint of the `omp-browser-relay` CLI. */
 export const DEFAULT_RELAY_URL = "http://127.0.0.1:9224";
+/** Whether `cdpUrl` names this machine; a browser behind any other endpoint may be on another OS. */
+export function isLoopbackRelayUrl(cdpUrl: string): boolean {
+	try {
+		const { hostname } = new URL(cdpUrl);
+		return hostname === "127.0.0.1" || hostname === "localhost" || hostname === "[::1]" || hostname === "::1";
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Whether the relay is the session's only browser (`PI_BROWSER_RELAY=only`), as for a session the
+ * extension's native host started from Chrome's side panel: every open, a subagent's included, drives the
+ * user's Chrome, and no `app` other than `"relay"` is accepted.
+ */
+export function isRelayOnly(env: Record<string, string | undefined> = process.env): boolean {
+	return env.PI_BROWSER_RELAY?.trim().toLowerCase() === "only";
+}
 
 export interface ResolveRelayKindOptions {
-	/** `browser.relay` setting; `PI_BROWSER_RELAY=0|1` overrides it. */
+	/** `browser.relay` setting; `PI_BROWSER_RELAY=0|1|only` overrides it. */
 	settingEnabled?: boolean;
 	/** Selected relay browser; omitted preserves Chromium behavior. */
 	browser?: RelayBrowser;
-	/** Relay endpoint: HTTP for Chromium, WebSocket for Firefox. */
+	/** Optional relay URL: HTTP for Chromium (otherwise discovered), WebSocket for Firefox. */
 	url?: string;
 }
 
@@ -42,15 +64,15 @@ export function resolveRelayKind(
 	options?: ResolveRelayKindOptions | null,
 	env: Record<string, string | undefined> = process.env,
 ): RelayKind | FirefoxRelayKind | null {
-	if (!parseFlag(env.PI_BROWSER_RELAY, options?.settingEnabled ?? false)) {
+	if (!isRelayOnly(env) && !parseFlag(env.PI_BROWSER_RELAY, options?.settingEnabled ?? false)) {
 		return null;
 	}
 	const url = options?.url?.trim();
-	if (options?.browser === "firefox") {
+	if (!isRelayOnly(env) && options?.browser === "firefox") {
 		return {
 			kind: "firefox-relay",
 			webSocketUrl: validateFirefoxWebSocketUrl(url || DEFAULT_FIREFOX_BIDI_URL),
 		};
 	}
-	return { kind: "relay", cdpUrl: (url || DEFAULT_RELAY_URL).replace(/\/+$/, "") };
+	return { kind: "relay", cdpUrl: (url || discoverRelayEndpoints()[0] || "").replace(/\/+$/, "") };
 }

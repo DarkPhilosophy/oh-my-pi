@@ -1,5 +1,5 @@
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
-import { isLoopbackRelayUrl } from "./daemon";
+import { isLoopbackRelayUrl } from "./kind";
 
 export const DEFAULT_FIREFOX_BIDI_URL = "ws://127.0.0.1:9222/session";
 

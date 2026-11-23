@@ -161,7 +161,9 @@ describe("ReportPanel in text mode", () => {
 		await scheduler.settle(terminal);
 
 		expect(editorRow()).toBe(0);
-		expect(terminal.getScrollBuffer().some(row => row.includes(`Transcript ${transcriptRows - 1}`))).toBe(true);
+		const last = `Transcript ${transcriptRows - 1}`;
+		expect(terminal.getViewport().filter(row => Bun.stripANSI(row).trim() === last)).toHaveLength(0);
+		expect(terminal.getScrollBuffer().filter(row => Bun.stripANSI(row).trim() === last)).toHaveLength(1);
 		composer.stop();
 	});
 

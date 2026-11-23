@@ -956,6 +956,135 @@ describe("UsageDashboardComponent", () => {
 		}
 	});
 
+	it("bounds long quota labels while retaining suffixes and sibling bar alignment", () => {
+		const prefix = `Weekly ${"extended thinking ".repeat(1000)}`;
+		const component = dashboard([
+			report("anthropic", "a@test", [
+				limit("anthropic", "a", "fable", `${prefix}(Fable)`, 0.9, "warning"),
+				limit("anthropic", "a", "mythos", `${prefix}(Mythos)`, 0.16, "ok"),
+			]),
+			report("openai", "a@test", [
+				limit("openai", "a", "5h", "Codex 5h", 0.4, "ok"),
+				limit("openai", "a", "7d", "Codex Weekly", 0.2, "ok"),
+			]),
+		]);
+		try {
+			const lines = component.render(72).map(line => Bun.stripANSI(line));
+			for (const suffix of ["(Fable)", "(Mythos)"]) expect(lines.join("\n")).toContain(suffix);
+			const starts = lines.flatMap((line, index) => (line.includes("Weekly extended") ? [index] : []));
+			const bars = lines.flatMap((line, index) => (/[█░]/.test(line) ? [index] : []));
+			expect(starts).toHaveLength(2);
+			expect(bars).toHaveLength(2);
+			for (let index = 0; index < bars.length; index++) {
+				expect(bars[index] - starts[index]).toBeLessThanOrEqual(2);
+				expect([...lines[bars[index]].matchAll(/[█░]+/g)]).toHaveLength(2);
+			}
+			expect(lines.join("\n")).toContain("…");
+			for (const line of lines) expect(visibleWidth(line)).toBeLessThanOrEqual(72);
+		} finally {
+			component.dispose();
+		}
+	});
+
+	it("keeps all label characters when they fit the two-line cell budget", () => {
+		const label = "Claude 7 Day (Extended Thinking)";
+		const component = dashboard([report("anthropic", "a@test", [limit("anthropic", "a", "7d", label, 0.4, "ok")])]);
+		try {
+			const lines = component.render(24).map(line => Bun.stripANSI(line));
+			const first = lines.findIndex(line => line.includes("Claude"));
+			const bar = lines.findIndex(line => /[█░]/.test(line));
+			expect(bar - first).toBeLessThanOrEqual(2);
+			expect(
+				lines
+					.slice(first, bar)
+					.join("")
+					.replace(/[│\s]/g, ""),
+			).toBe(label.replace(/\s/g, ""));
+		} finally {
+			component.dispose();
+		}
+	});
+
+	it("keeps quota names distinguishable beside or above their bars", async () => {
+		const now = Date.now();
+		const { promise: rendered, resolve: markRendered } = Promise.withResolvers<void>();
+		const component = new UsageDashboardComponent({
+			reports: [
+				report("anthropic", "user@example.test", [
+					limit("anthropic", "account", "7d", "Claude 7 Day", 1, "exhausted", now + 3_600_000),
+					limit("anthropic", "account", "fable", "Claude 7 Day (Fable)", 0.16, "ok", now + 3_600_000),
+					limit("anthropic", "account", "extra", "Claude Extra Usage", 0.05, "ok"),
+				]),
+			],
+			renderDetail: () => "",
+			loadActivity: async push => {
+				push([]);
+			},
+			requestRender: () => markRendered(),
+			onClose: () => {},
+		});
+		try {
+			await rendered;
+			for (const width of [36, 60]) {
+				const lines = component.render(width);
+				const output = Bun.stripANSI(lines.join("\n"));
+				expect(output).toContain("Claude 7 Day (Fable)");
+				expect(output).toContain("Claude Extra Usage");
+				expect(output).toContain("84%");
+				expect(output).toContain("95%");
+				for (const line of lines) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+			}
+		} finally {
+			component.dispose();
+		}
+	});
+
+	it("keeps the error icon on an exhausted card when another account's lookup fails", () => {
+		const component = dashboard(
+			[report("anthropic", "a@test", [limit("anthropic", "a", "7d", "Claude 7 Day", 1, "exhausted")])],
+			[{ provider: "anthropic", label: "b@test" }],
+		);
+		try {
+			const output = Bun.stripANSI(component.render(100).join("\n"));
+			const title = output.split("\n").find(line => line.includes("2 accts"));
+			expect(title?.replace(/^[│\s]+/, "")).toStartWith(`${theme.status.error} Anthropic`);
+		} finally {
+			component.dispose();
+		}
+	});
+
+	it("tones a bar-less balance row by its reported status (issue #19764)", () => {
+		// A prepaid balance carries no fraction, so it renders as text; an
+		// exhausted verdict must still read as an error, while a balance that
+		// reports no status stays informational. An exhausted quota with no
+		// measurable amount (Antigravity) says so instead of "no data".
+		const balance = (id: string, label: string, status?: "exhausted", unit: "credits" | "unknown" = "credits") => ({
+			id,
+			label,
+			scope: { provider: "commandcode", accountId: "a", windowId: id },
+			amount: { remaining: 0, unit },
+			...(status ? { status } : {}),
+		});
+		const component = dashboard([
+			report("commandcode", "a@test", [
+				balance("drained", "Drained balance", "exhausted"),
+				balance("plain", "Plain balance"),
+				balance("spent", "Spent quota", "exhausted", "unknown"),
+			]),
+		]);
+		try {
+			const lines = component.render(100);
+			const drained = lines.find(line => Bun.stripANSI(line).includes("Drained balance"));
+			const plain = lines.find(line => Bun.stripANSI(line).includes("Plain balance"));
+			const spent = lines.find(line => Bun.stripANSI(line).includes("Spent quota"));
+			expect(drained).toContain(theme.fg("error", "0 credits left"));
+			expect(plain).toContain(theme.fg("dim", "0 credits left"));
+			expect(spent).toContain(theme.fg("error", "exhausted"));
+		} finally {
+			component.dispose();
+		}
+	});
+
 	it("keeps distinct buckets that share a label and window separate in the detail view", () => {
 		// Same payload as the cards regression (issue #16790): two weekly
 		// Google-counter limits with one label, distinct ids. The detail rows
@@ -1002,6 +1131,70 @@ describe("UsageDashboardComponent", () => {
 		} finally {
 			component.dispose();
 		}
+	});
+	it("renders specific error reason when activity loading fails instead of generic DB read error", async () => {
+		const { promise: rendered, resolve: markRendered } = Promise.withResolvers<void>();
+		const component = new UsageDashboardComponent({
+			reports: [],
+			renderDetail: () => "",
+			loadActivity: () => Promise.reject(new Error("worker spawn failed")),
+			requestRender: () => markRendered(),
+			onClose: () => {},
+		});
+
+		await rendered;
+		const lines = component.render(80).join("\n");
+		expect(lines).toContain("Usage history unavailable (worker spawn failed).");
+		expect(lines).not.toContain("stats database could not be read");
+	});
+	it("keeps painted history marked not synced when the refresh after it fails", async () => {
+		const { promise: settled, resolve: markSettled } = Promise.withResolvers<void>();
+		let renders = 0;
+		const today = new Date();
+		const day = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
+		const component = new UsageDashboardComponent({
+			reports: [],
+			renderDetail: () => "",
+			loadActivity: async push => {
+				push([{ day, cost: 1.5, requests: 3 }]);
+				throw new Error("database is locked");
+			},
+			// The push renders once; the settled load renders again.
+			requestRender: () => {
+				if (++renders === 2) markSettled();
+			},
+			onClose: () => {},
+		});
+		await settled;
+		const lines = component.render(120).join("\n");
+		expect(lines).not.toContain("Usage history unavailable");
+		expect(lines).toContain("not synced (database is locked)");
+		expect(lines).toContain("3 requests");
+	});
+	it("sanitizes control sequences, collapses multiline errors, and shortens paths", async () => {
+		const home = os.homedir();
+		const rawError = `subprocess crashed at ${home}/.omp/stats.db:\n\tfailed to open\x1b[2J\r\nline 2\x1b[31m...`;
+		const { promise: rendered, resolve: markRendered } = Promise.withResolvers<void>();
+		const component = new UsageDashboardComponent({
+			reports: [],
+			renderDetail: () => "",
+			loadActivity: () => Promise.reject(new Error(rawError)),
+			requestRender: () => markRendered(),
+			onClose: () => {},
+		});
+
+		await rendered;
+		const renderedLines = component.render(140);
+		const contentLine = renderedLines.find(l => l.includes("Usage history unavailable"));
+		expect(contentLine).toBeDefined();
+		expect(contentLine).not.toContain("\x1b[2J");
+		expect(contentLine).not.toContain("\n");
+		expect(contentLine).not.toContain("\t");
+		expect(contentLine).not.toContain(home);
+		expect(contentLine).toContain("~/.omp/stats.db");
+		expect(contentLine).toContain(
+			"Usage history unavailable (subprocess crashed at ~/.omp/stats.db: failed to open line 2).",
+		);
 	});
 
 	it("toggles bidirectionally between overview and detail views on tab", () => {

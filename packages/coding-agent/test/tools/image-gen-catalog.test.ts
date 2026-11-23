@@ -1,9 +1,10 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterAll, afterEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
 import { type Api, type FetchImpl, type Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import * as compatAuth from "@oh-my-pi/pi-catalog/compat/auth";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -18,7 +19,10 @@ import {
 import { hasFsCode, removeWithRetries, Snowflake, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
-afterEach(() => setImageProviderOrder([]));
+afterEach(() => {
+	setImageProviderOrder([]);
+	vi.restoreAllMocks();
+});
 
 const generatedImagePaths: string[] = [];
 const PNG_DATA = Buffer.from("catalog-image").toString("base64");
@@ -126,7 +130,7 @@ describe("imageGenTool catalog routing", () => {
 		collectPaths(result);
 		expect(urls).toEqual([`${carrier.baseUrl}/responses`]);
 		expect(result.details?.provider).toBe("openai");
-		expect(result.details?.images[0]?.data).toBe(WEBP_DATA);
+		expect(result.details?.images?.[0]?.data).toBe(WEBP_DATA);
 	});
 	it("registers without resolving credentials", async () => {
 		const registry = createRegistry([]);
@@ -346,7 +350,7 @@ describe("imageGenTool catalog routing", () => {
 			aspect_ratio: "16:9",
 			input_references: [{ type: "image_url", image_url: { url: `data:image/png;base64,${PNG_DATA}` } }],
 		});
-		expect(result.details?.images[0]?.mimeType).toBe("image/webp");
+		expect(result.content[1]).toMatchObject({ type: "image", mimeType: "image/webp" });
 	});
 
 	it("uses the selected Gemini catalog id and base URL", async () => {
@@ -372,6 +376,8 @@ describe("imageGenTool catalog routing", () => {
 	});
 
 	it("falls back to the selected Antigravity id when discovery advertises no image model", async () => {
+		// The login is paused, but the image transport must still handle a usable credential.
+		vi.spyOn(compatAuth, "providerDisabledReason").mockReturnValue(undefined);
 		const model = catalogModel("google-antigravity", "gemini-selected-image", "google-gemini-cli");
 		const requestBodies: Array<Record<string, unknown>> = [];
 		const fetchMock: FetchImpl = async (input, init) => {
@@ -535,7 +541,7 @@ describe("imageGenTool catalog routing", () => {
 		collectPaths(result);
 
 		expect(result.details?.model).toBe("gpt-image-2-codex");
-		expect(result.details?.images[0]).toMatchObject({ size: "1774x887", quality: "low" });
+		expect(result.content[1]).toMatchObject({ type: "image", data: WEBP_DATA });
 		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
 		expect(text).toContain("Model: gpt-image-2-codex (catalog entry openai-codex/gpt-image-2)");
 		expect(text).toContain("(1774x887, quality low)");

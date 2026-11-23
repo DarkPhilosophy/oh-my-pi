@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import { INTENT_FIELD, toolIntentLabel } from "@oh-my-pi/pi-wire";
 import type {
 	SessionNotification,
 	SessionUpdate,
@@ -173,10 +174,10 @@ function mapThinkToolToThoughtChunk(
 }
 
 export function mapToolKind(toolName: string, args?: unknown): ToolKind {
-	// A device write (xd:// tool dispatch, proc:// control) executes something —
-	// "edit" would make ACP clients render it as a file modification to a
-	// nonexistent path (and auto-approve it under edit-tier policies). Reads
-	// stay "read": listing devices or fetching docs is discovery.
+	// A write to a device-backed URL (proc:// control, out:// replies) is an
+	// action, not a file change — "edit" would make ACP clients render it as a
+	// file modification to a nonexistent path (and auto-approve it under edit-tier policies). Reads
+	// stay "read": fetching a URL's content is discovery.
 	if (writeTargetSpec(toolName, args)?.backing === "device") return "execute";
 	switch (toolName) {
 		case "read":
@@ -608,9 +609,10 @@ function buildToolTitle(toolName: string, args: unknown, intent: string | undefi
 		const evalText = buildEvalStartText(args);
 		if (evalText) return evalText;
 	}
-	const trimmedIntent = intent?.trim();
+	const trimmedIntent =
+		intent?.trim() || extractStringProperty<Record<typeof INTENT_FIELD, string>>(args, INTENT_FIELD)?.trim();
 	if (trimmedIntent) {
-		return trimmedIntent;
+		return toolIntentLabel(trimmedIntent);
 	}
 
 	const subject =
@@ -619,7 +621,7 @@ function buildToolTitle(toolName: string, args: unknown, intent: string | undefi
 		extractStringProperty<PatternContainer>(args, "pattern") ??
 		extractStringProperty<QueryContainer>(args, "query");
 	if (subject) {
-		// Internal URLs (xd://github, skill://react, …) name their target fully;
+		// Internal URLs (skill://react, help://read/sources, …) name their target fully;
 		// prefixing the transport tool reads as a file write to a fake path.
 		if (INTERNAL_URL_SUBJECT.test(subject)) return subject;
 		return `${toolName}: ${subject}`;
@@ -644,9 +646,9 @@ function toAcpLocationPath(value: string, cwd?: string): string {
 }
 
 /**
- * Scheme-qualified subjects (`xd://`, `skill://`, `agent://`, `https://`, …)
- * are not local files: resolving them against cwd fabricates paths like
- * `/repo/xd:/github` and makes editors focus nonexistent files.
+ * Scheme-qualified subjects (`skill://`, `agent://`, `https://`, …) are not
+ * local files: resolving them against cwd fabricates paths like
+ * `/repo/skill:/react` and makes editors focus nonexistent files.
  */
 const INTERNAL_URL_SUBJECT = /^[a-z][a-z0-9+.-]*:\/\//i;
 

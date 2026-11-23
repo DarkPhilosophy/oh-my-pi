@@ -159,6 +159,10 @@ describe("imageGenTool", () => {
 			"provider credentials resolved during execution",
 		);
 	});
+});
+
+describe("imageGenTool catalog routing", () => {
+	afterEach(() => vi.restoreAllMocks());
 
 	it("offline skips a foreign image backend and uses a same-provider fallback", async () => {
 		const foreign = catalogModel("deepinfra", "foreign-image", "openai-images");
@@ -345,7 +349,7 @@ describe("imageGenTool", () => {
 		});
 		expect(result.details?.provider).toBe("openai");
 		expect(result.details?.imageCount).toBe(1);
-		expect(result.details?.images[0]?.mimeType).toBe("image/webp");
+		expect(result.details?.images?.[0]?.mimeType).toBe("image/webp");
 		expect(result.details?.revisedPrompt).toBe("A crisp tabby cat portrait.");
 		expect(result.details?.imagePaths).toHaveLength(1);
 		const savedPath = result.details?.imagePaths[0];
@@ -1428,9 +1432,15 @@ describe("imageGenTool", () => {
 			results.push(result);
 		}
 		// The provider's own size comes back resampled to the requested image_size.
-		const sized = results[1]!.details!;
-		expect(sized.images[0]?.size).toBe("1024x1536");
-		expect(await new Bun.Image(fs.readFileSync(sized.imagePaths[0]!)).metadata()).toMatchObject({
+		const sized = results[1]!;
+		const sizedBlock = sized.content[1];
+		expect(sizedBlock?.type).toBe("image");
+		const sizedData = sizedBlock?.type === "image" ? sizedBlock.data : "";
+		expect(await new Bun.Image(Buffer.from(sizedData, "base64")).metadata()).toMatchObject({
+			width: 1024,
+			height: 1536,
+		});
+		expect(await new Bun.Image(fs.readFileSync(sized.details!.imagePaths[0]!)).metadata()).toMatchObject({
 			width: 1024,
 			height: 1536,
 		});

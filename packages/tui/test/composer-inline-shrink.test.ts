@@ -734,15 +734,12 @@ describe("composer inline shrink (#11007)", () => {
 			h.composer.ui.requestRender();
 			await h.scheduler.advance(h.terminal, 300);
 			const editorRow = h.terminal.getViewport().findIndex(row => row.includes("EDITOR"));
-			expect(editorRow).toBeLessThan(rows - 1);
-			expect(editorRow).toBeGreaterThanOrEqual(0);
-			expect(blankBand(h.terminal)).toBeLessThanOrEqual(2);
+			expect(editorRow).toBe(rows - 1 - widget.rows);
 			expect(history()).toEqual(expected);
 			for (let frame = 0; frame < 3; frame++) {
 				h.composer.ui.requestRender();
 				await h.scheduler.advance(h.terminal, 300);
 				expect(h.terminal.getViewport().findIndex(row => row.includes("EDITOR"))).toBe(editorRow);
-				expect(blankBand(h.terminal)).toBeLessThanOrEqual(2);
 				expect(history()).toEqual(expected);
 			}
 
@@ -753,7 +750,6 @@ describe("composer inline shrink (#11007)", () => {
 			await h.scheduler.settle(h.terminal);
 			await h.scheduler.advance(h.terminal, 300);
 			expect(h.terminal.getViewport().findIndex(row => row.includes("EDITOR"))).toBe(rows - 1);
-			expect(blankBand(h.terminal)).toBeLessThanOrEqual(2);
 			expect(history()).toEqual([...expected, ...next]);
 			h.composer.stop();
 		});
@@ -809,9 +805,7 @@ describe("composer inline shrink (#11007)", () => {
 					h.composer.ui.requestRender();
 					await h.scheduler.advance(h.terminal, 300);
 					const editorRow = h.terminal.getViewport().findIndex(row => row.includes("EDITOR"));
-					expect(editorRow).toBeGreaterThanOrEqual(0);
-					expect(editorRow).toBeLessThan(rows - 1);
-					expect(blankBand(h.terminal)).toBeLessThanOrEqual(2);
+					expect(editorRow).toBe(rows - 1 - widget.rows);
 					expect(history()).toEqual(expected);
 					h.composer.ui.requestRender();
 					await h.scheduler.advance(h.terminal, 300);

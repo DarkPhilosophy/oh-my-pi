@@ -650,7 +650,7 @@ export class TranscriptContainer extends Container {
 		const entry = this.#entries[index]!;
 		if (entry.state === "committed" || entry.emitted > 0 || entry.split !== undefined) return -1;
 		// A commit protects its boundary block too when it carries rows of it:
-		// a split's head, or a streaming block's stable rows (completeScrollback).
+		// a split's head, or a streaming block's stable rows .
 		const offered = this.#offered;
 		const carriesBoundary = offered?.kind === "commit" && (offered.split || offered.headEmittedEnd !== undefined);
 		if (offered?.kind === "commit" && index < offered.end + (carriesBoundary ? 1 : 0)) return -1;
@@ -1202,14 +1202,6 @@ export class TranscriptContainer extends Container {
 		return true;
 	}
 
-	/**
-	 * With `completeScrollback`, a streaming block's rows that no longer fit go
-	 * to scrollback as soon as they are stable, even when that commits a few
-	 * rows still on screen; otherwise those rows are clipped off the top of the
-	 * viewport, with no copy in scrollback, until they retire.
-	 */
-	completeScrollback = false;
-
 	/** Offers explicitly ready parts, or the finalized prefix required by actual capacity. */
 	peekFinalizedBatch(width: number, capacity: number): HistoryBatch | undefined {
 		return this.#peekBatch(width, capacity, "pressure");
@@ -1404,7 +1396,7 @@ export class TranscriptContainer extends Container {
 			const { rows, emittedEnd } =
 				this.#measuredAppendBatch(appendHead, width, overflow) ??
 				this.#renderedAppendBatch(appendHead, width, overflow);
-			if (this.completeScrollback && rows.length < overflow) this.#lockStreamingLayout(appendHead);
+			if (rows.length < overflow) this.#lockStreamingLayout(appendHead);
 			if (emittedEnd > appendHead.emitted) {
 				const batch: HistoryBatch = {
 					id: this.#nextBatchId++,
@@ -1450,7 +1442,6 @@ export class TranscriptContainer extends Container {
 		if (end === this.#frontier && split === undefined) {
 			if (policy === "pressure") {
 				this.#notePinnedFrontier();
-				// Floor-free compositors also need stable table widths before overflow leaves the viewport.
 				if (keep > 0) this.#lockStreamingLayout(live[keep - 1]!.entry);
 			}
 			return undefined;
@@ -1482,12 +1473,12 @@ export class TranscriptContainer extends Container {
 		} finally {
 			popLoopPhase();
 		}
-		// With `completeScrollback`, a streaming block left at the top edge sends
+		// A streaming block left at the top edge sends
 		// the stable rows that no longer fit along with the blocks above it.
 		// Offered on the next frame instead, they would be clipped off the top
 		// of this frame's viewport with no copy in scrollback.
 		let streamingHead: AppendBatch | undefined;
-		if (this.completeScrollback && policy === "pressure" && split === undefined && keep > 0) {
+		if (policy === "pressure" && split === undefined && keep > 0) {
 			const boundary = live[keep - 1]!;
 			const entry = boundary.entry;
 			if (
@@ -1913,7 +1904,7 @@ export class TranscriptContainer extends Container {
 		if (offered?.kind === "commit" && offered.split !== undefined && offered.end === index) {
 			return this.#splitRowCount(entry, offered.split, width);
 		}
-		// A commit can carry the streaming head's rows too (completeScrollback).
+		// A commit can carry the streaming head's rows too .
 		if (
 			offered?.kind === "commit" &&
 			offered.headEmittedEnd !== undefined &&
@@ -2025,7 +2016,7 @@ export class TranscriptContainer extends Container {
 		if (start === undefined) return undefined;
 		let emittedEnd = entry.emitted;
 		let end = start;
-		while (emittedEnd < target && !(this.completeScrollback && end - start >= overflow)) {
+		while (emittedEnd < target && end - start < overflow) {
 			const next = counts.get(emittedEnd + 1);
 			if (next === undefined) return undefined;
 			if (next <= start) {
@@ -2034,7 +2025,6 @@ export class TranscriptContainer extends Container {
 				}
 				break;
 			}
-			if (!this.completeScrollback && next - start > overflow) break;
 			end = next;
 			emittedEnd += 1;
 		}
@@ -2043,24 +2033,15 @@ export class TranscriptContainer extends Container {
 
 	/**
 	 * Size a progressive-append batch by rendering each further stable prefix,
-	 * stopping early at a prefix that adds no row or changes earlier bytes (freezing
-	 * the block when that is the very next prefix). Pressure limits it to displaced
-	 * rows; eager semantic publishers use an infinite limit. By default the batch
-	 * stays within `overflow`, the rows that left the screen: a prefix still partly on
-	 * screen stays live, because committing it would strand those rows above the live
-	 * tail, where a later shrink of the chrome below opens a band no frame can fill.
-	 * With `completeScrollback` the batch is the shortest prefix that covers
-	 * `overflow`, since a prefix held back is clipped off the top of the viewport
-	 * with no copy anywhere.
+	 * stopping early at a prefix that adds no row or stops extending the emitted one
+	 * (freezing the block if that is the next prefix). Pressure reads the shortest
+	 * prefix covering displaced rows; an eager publisher offers all available rows.
 	 */
 	#renderedAppendBatch(entry: TranscriptEntry, width: number, overflow: number): AppendBatch {
 		const before = this.#renderStablePrefix(entry, entry.emitted, width);
 		let emittedEnd = entry.emitted;
 		let after = before;
-		while (
-			emittedEnd < entry.stableRows.length &&
-			!(this.completeScrollback && after.length - before.length >= overflow)
-		) {
+		while (emittedEnd < entry.stableRows.length && after.length - before.length < overflow) {
 			const next = this.#renderStablePrefix(entry, emittedEnd + 1, width);
 			if (!isRowPrefix(before, next) || next.length === before.length) {
 				if (emittedEnd === entry.emitted) {
@@ -2068,7 +2049,6 @@ export class TranscriptContainer extends Container {
 				}
 				break;
 			}
-			if (!this.completeScrollback && next.length - before.length > overflow) break;
 			after = next;
 			emittedEnd += 1;
 		}
