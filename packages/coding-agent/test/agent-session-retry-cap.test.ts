@@ -2123,8 +2123,8 @@ describe("AgentSession retry delay cap", () => {
 				mock.push(
 					requestedModels.length === 1
 						? {
-							throw: "429 Weekly usage limit reached. type=GoUsageLimitError retry-after-ms=3242000",
-						}
+								throw: "429 Weekly usage limit reached. type=GoUsageLimitError retry-after-ms=3242000",
+							}
 						: { content: ["recovered after sibling unblock"], stopReason: "stop" },
 				);
 				return mock.stream(requestedModel, context, options);

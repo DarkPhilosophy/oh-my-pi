@@ -86,7 +86,10 @@ export class MnemopiEmbedClient {
 	#idleMs: number;
 	#idleTimer: Timer | undefined;
 
-	constructor(connect: ConnectEmbed = (spec, receive, close) => new InferConnection(spec, receive, close), idleMs = EMBED_CLIENT_IDLE_MS) {
+	constructor(
+		connect: ConnectEmbed = (spec, receive, close) => new InferConnection(spec, receive, close),
+		idleMs = EMBED_CLIENT_IDLE_MS,
+	) {
 		this.#connect = connect;
 		this.#idleMs = idleMs;
 	}
@@ -133,9 +136,17 @@ export class MnemopiEmbedClient {
 	}
 
 	/** Send one batch at a time, so the daemon's timeout starts for work rather than time queued behind it. */
-	embed(model: MnemopiEmbedModelId, cacheDir: string | undefined, texts: string[], batchSize: number | undefined): Promise<number[][]> {
+	embed(
+		model: MnemopiEmbedModelId,
+		cacheDir: string | undefined,
+		texts: string[],
+		batchSize: number | undefined,
+	): Promise<number[][]> {
 		const run = this.#requestTail.then(() => this.#embedNow(model, cacheDir, texts, batchSize));
-		this.#requestTail = run.then(() => undefined, () => undefined);
+		this.#requestTail = run.then(
+			() => undefined,
+			() => undefined,
+		);
 		return run;
 	}
 

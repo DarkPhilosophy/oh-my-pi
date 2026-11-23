@@ -18,9 +18,13 @@ function connectRecorder(tunnels: FakeTunnel[]) {
 			send(message) {
 				if (tunnel.closed) throw new Error("Cannot send to a released lease");
 				tunnel.sent.push(message);
-				queueMicrotask(() => receive(message.type === "init"
-					? { type: "ready", id: message.id }
-					: { type: "vectors", id: message.id, vectors: [[1, 2, 3]] }));
+				queueMicrotask(() =>
+					receive(
+						message.type === "init"
+							? { type: "ready", id: message.id }
+							: { type: "vectors", id: message.id, vectors: [[1, 2, 3]] },
+					),
+				);
 			},
 			async close() {
 				tunnel.closed = true;

@@ -7,10 +7,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import { MnemopiEmbedClient } from "@oh-my-pi/pi-coding-agent/mnemopi/embed-client";
-import type {
-	MnemopiEmbedCall,
-	MnemopiEmbedWorkerOutbound,
-} from "@oh-my-pi/pi-coding-agent/mnemopi/embed-protocol";
+import type { MnemopiEmbedCall, MnemopiEmbedWorkerOutbound } from "@oh-my-pi/pi-coding-agent/mnemopi/embed-protocol";
 
 describe("mnemopi embed client under a queued rebuild", () => {
 	it("sends the next batch only after the previous daemon request settles", async () => {
@@ -18,7 +15,12 @@ describe("mnemopi embed client under a queued rebuild", () => {
 		let reply: ((msg: MnemopiEmbedWorkerOutbound) => void) | undefined;
 		const client = new MnemopiEmbedClient((_spec, onMessage) => {
 			reply = onMessage;
-			return { send: msg => { sent.push(msg); }, close: async () => {} };
+			return {
+				send: msg => {
+					sent.push(msg);
+				},
+				close: async () => {},
+			};
 		});
 		try {
 			const first = client.embed("model", "/tmp/cache", ["first"], undefined);
