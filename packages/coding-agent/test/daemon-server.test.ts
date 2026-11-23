@@ -4,24 +4,24 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { postmortem } from "@oh-my-pi/pi-utils";
-import * as buildStamp from "../src/daemon/build-stamp";
-import { DaemonClient } from "../src/daemon/client";
+import * as buildStamp from "../src/session-daemon/build-stamp";
+import { DaemonClient } from "../src/session-daemon/client";
 import {
 	DAEMON_MAX_FRAME_BYTES,
 	DAEMON_PROTOCOL_MAJOR,
 	type DaemonFrame,
 	decodeDaemonFrame,
 	encodeDaemonFrame,
-} from "../src/daemon/protocol";
-import { DaemonServer, startDaemonServerFromEnvironment } from "../src/daemon/server";
-import { DaemonSessionRegistry } from "../src/daemon/session-registry";
+} from "../src/session-daemon/protocol";
+import { DaemonServer, startDaemonServerFromEnvironment } from "../src/session-daemon/server";
+import { DaemonSessionRegistry } from "../src/session-daemon/session-registry";
 import type {
 	DaemonSessionCreateOverrides,
 	DaemonSessionRuntime,
 	DaemonSessionRuntimeFactory,
 	DaemonSessionSnapshot,
 	HostedServerControls,
-} from "../src/daemon/session-runtime";
+} from "../src/session-daemon/session-runtime";
 import * as sdk from "../src/sdk";
 import type { AgentSessionEventListener } from "../src/session/agent-session";
 import { RemoteSessionHandle } from "../src/session/session-handle";

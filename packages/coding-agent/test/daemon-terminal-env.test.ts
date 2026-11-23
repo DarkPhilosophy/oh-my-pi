@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { clientTerminalEnvSnapshot } from "../src/daemon/terminal-bridge";
+import { clientTerminalEnvSnapshot } from "../src/session-daemon/terminal-bridge";
 
 describe("clientTerminalEnvSnapshot", () => {
 	test("forwards only terminal-identity env, never secrets", () => {

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { AttachmentEventStream, OrderedEventLog } from "../src/daemon/event-log";
+import { AttachmentEventStream, OrderedEventLog } from "../src/session-daemon/event-log";
 
 type E = { type: string; value: number };
 

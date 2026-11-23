@@ -1,78 +1,32 @@
-// The embed client owns the worker subprocess lifetime. A session that
-// embedded once used to hold that worker — and its loaded model — until the
-// session ended, so every concurrent session paid the model's address space
-// again. These tests pin the replacement contract: the worker is spawned on
-// demand, reaped after an idle window, and transparently respawned (with the
-// model/cacheDir replayed) by the next request.
+// The daemon owns the worker; this client owns its tunnel and lease. Test that
+// idleness releases the lease and the next request replays the model and cache.
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
-import { MnemopiEmbedClient } from "../src/mnemopi/embed-client";
+import { MnemopiEmbedClient, type MnemopiEmbedTransport } from "../src/mnemopi/embed-client";
+import type { MnemopiEmbedCall, MnemopiEmbedWorkerOutbound } from "../src/mnemopi/embed-protocol";
 
-interface FakeWorker {
-	sent: Array<{ type: string; id: string; model?: string; cacheDir?: string }>;
-	terminated: boolean;
-	referenced: boolean;
-	handle: unknown;
-	reply(message: unknown): void;
+interface FakeTunnel {
+	sent: MnemopiEmbedCall[];
+	closed: boolean;
 }
 
-/** Worker that answers every request after a microtask, like the real IPC round-trip. */
-function makeFakeWorker(): FakeWorker {
-	const worker: FakeWorker = {
-		sent: [] as FakeWorker["sent"],
-		terminated: false,
-		referenced: false,
-		handle: null as unknown,
-		reply: () => {},
+/** One tunnel per lease, with replies taking a normal asynchronous round-trip. */
+function connectRecorder(tunnels: FakeTunnel[]) {
+	return (_spec: unknown, receive: (message: MnemopiEmbedWorkerOutbound) => void): MnemopiEmbedTransport => {
+		const tunnel: FakeTunnel = { sent: [], closed: false };
+		tunnels.push(tunnel);
+		return {
+			send(message) {
+				if (tunnel.closed) throw new Error("Cannot send to a released lease");
+				tunnel.sent.push(message);
+				queueMicrotask(() => receive(message.type === "init"
+					? { type: "ready", id: message.id }
+					: { type: "vectors", id: message.id, vectors: [[1, 2, 3]] }));
+			},
+			async close() {
+				tunnel.closed = true;
+			},
+		};
 	};
-	const handlers = new Set<(message: unknown) => void>();
-	worker.handle = {
-		ref() {
-			worker.referenced = true;
-		},
-		unref() {
-			worker.referenced = false;
-		},
-		send(message: FakeWorker["sent"][number]) {
-			if (!worker.referenced) throw new Error("Pending embedding work must keep its transport referenced");
-			worker.sent.push(message);
-			queueMicrotask(() =>
-				worker.reply(
-					message.type === "init"
-						? { type: "ready", id: message.id }
-						: { type: "vectors", id: message.id, vectors: [[1, 2, 3]] },
-				),
-			);
-		},
-		onMessage(handler: (message: unknown) => void) {
-			handlers.add(handler);
-			return () => handlers.delete(handler);
-		},
-		onError() {
-			return () => {};
-		},
-		async terminate() {
-			worker.terminated = true;
-			handlers.clear();
-		},
-	};
-	worker.reply = (message: unknown) => {
-		for (const handler of handlers) handler(message);
-	};
-	return worker;
-}
-
-function spawnRecorder(spawned: FakeWorker[]): () => never {
-	return () => {
-		const worker = makeFakeWorker();
-		spawned.push(worker);
-		return worker.handle as never;
-	};
-}
-
-async function drain(iterable: AsyncIterable<number[][]>): Promise<number[][]> {
-	const rows: number[][] = [];
-	for await (const batch of iterable) rows.push(...batch);
-	return rows;
 }
 
 beforeEach(() => {
@@ -83,50 +37,38 @@ afterEach(() => {
 	vi.useRealTimers();
 });
 
-describe("MnemopiEmbedClient worker lifetime", () => {
-	test("spawns no worker until the first request, then reaps it when idle", async () => {
-		const spawned: FakeWorker[] = [];
-		const client = new MnemopiEmbedClient(spawnRecorder(spawned), 5_000, 30);
-
-		expect(spawned).toHaveLength(0);
-
-		const model = await client.initialize("fast-bge-base-en-v1.5", "/tmp/cache");
-		expect(model).not.toBeNull();
-		expect(spawned).toHaveLength(1);
-		expect(await drain(model!.embed(["a"]))).toEqual([[1, 2, 3]]);
-		expect(spawned[0]!.referenced).toBe(false);
-		expect(spawned[0]!.terminated).toBe(false);
-
-		// Idle past the TTL: the worker (and its loaded model) is released.
-		vi.advanceTimersByTime(31);
-		expect(spawned[0]!.terminated).toBe(true);
-
-		// The next request respawns and replays model + cacheDir, so the fresh
-		// worker reloads without another `initialize` call.
-		expect(await drain(model!.embed(["b"]))).toEqual([[1, 2, 3]]);
-		expect(spawned).toHaveLength(2);
-		expect(spawned[1]!.sent[0]).toMatchObject({
-			type: "embed",
-			model: "fast-bge-base-en-v1.5",
-			cacheDir: "/tmp/cache",
-		});
-
-		await client.terminate();
-		expect(spawned[1]!.terminated).toBe(true);
+describe("MnemopiEmbedClient tunnel lifetime", () => {
+	test("opens no lease until the first request, releases it when idle, and replays the next embed", async () => {
+		const tunnels: FakeTunnel[] = [];
+		const client = new MnemopiEmbedClient(connectRecorder(tunnels), 30);
+		try {
+			expect(tunnels).toHaveLength(0);
+			await client.load("model", "/tmp/cache");
+			expect(await client.embed("model", "/tmp/cache", ["a"], undefined)).toEqual([[1, 2, 3]]);
+			expect(tunnels[0]!.closed).toBe(false);
+			vi.advanceTimersByTime(31);
+			expect(tunnels[0]!.closed).toBe(true);
+			expect(await client.embed("model", "/tmp/cache", ["b"], undefined)).toEqual([[1, 2, 3]]);
+			expect(tunnels).toHaveLength(2);
+			expect(tunnels[1]!.sent[0]).toMatchObject({ type: "embed", model: "model", cacheDir: "/tmp/cache" });
+		} finally {
+			await client.terminate();
+		}
 	});
 
-	test("keeps a worker that is used again inside the idle window", async () => {
-		const spawned: FakeWorker[] = [];
-		const client = new MnemopiEmbedClient(spawnRecorder(spawned), 5_000, 60);
-
-		const model = await client.initialize("fast-bge-base-en-v1.5", "/tmp/cache");
-		for (let i = 0; i < 4; i++) {
-			vi.advanceTimersByTime(20);
-			expect(await drain(model!.embed([`text ${i}`]))).toEqual([[1, 2, 3]]);
+	test("keeps a lease that is used again inside the idle window", async () => {
+		const tunnels: FakeTunnel[] = [];
+		const client = new MnemopiEmbedClient(connectRecorder(tunnels), 60);
+		try {
+			await client.load("model", "/tmp/cache");
+			for (let i = 0; i < 4; i++) {
+				vi.advanceTimersByTime(20);
+				expect(await client.embed("model", "/tmp/cache", [`text ${i}`], undefined)).toEqual([[1, 2, 3]]);
+			}
+			expect(tunnels).toHaveLength(1);
+			expect(tunnels[0]!.closed).toBe(false);
+		} finally {
+			await client.terminate();
 		}
-
-		expect(spawned).toHaveLength(1);
-		expect(spawned[0]!.terminated).toBe(false);
-		await client.terminate();
 	});
 });

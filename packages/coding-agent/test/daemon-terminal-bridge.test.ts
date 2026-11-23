@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { Terminal, TerminalAppearance, TerminalStartOptions } from "@oh-my-pi/pi-tui";
-import { ClientTerminalBridge, HostedTerminal } from "../src/daemon/terminal-bridge";
+import { ClientTerminalBridge, HostedTerminal } from "../src/session-daemon/terminal-bridge";
 
 class FakeTerminal implements Terminal {
 	readonly writes: string[] = [];

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { parseDaemonLifecycleArgv } from "@oh-my-pi/pi-coding-agent/daemon/lifecycle";
+import { parseDaemonLifecycleArgv } from "@oh-my-pi/pi-coding-agent/session-daemon/lifecycle";
 
 describe("root daemon lifecycle controls", () => {
 	it("keeps bare --daemon on the interactive route", () => {

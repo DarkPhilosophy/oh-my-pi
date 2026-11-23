@@ -9,12 +9,12 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getActiveProfile, getConfigRootDir, getProfileRootDir } from "@oh-my-pi/pi-utils";
 import { Args, Command, Flags } from "@oh-my-pi/pi-utils/cli";
-import { createDaemonClient, type DaemonClient } from "../daemon/client";
-import { startDaemonBackground } from "../daemon/interactive-bootstrap";
-import { daemonRuntimeDir } from "../daemon/paths";
-import type { DaemonOperation, DaemonServerStatus } from "../daemon/protocol";
+import { createDaemonClient, type DaemonClient } from "../session-daemon/client";
+import { startDaemonBackground } from "../session-daemon/interactive-bootstrap";
+import { daemonRuntimeDir } from "../session-daemon/paths";
+import type { DaemonOperation, DaemonServerStatus } from "../session-daemon/protocol";
 import type { DaemonSessionDisplay } from "@oh-my-pi/pi-tui/chrome/daemon-status";
-import { formatDaemonSessions } from "../daemon/session-display";
+import { formatDaemonSessions } from "../session-daemon/session-display";
 import { formatDaemonServerStatus } from "@oh-my-pi/pi-tui/chrome/daemon-status";
 
 type DaemonAction = "status" | "sessions" | "reconnect" | "start" | "bgjob" | "kill" | "refresh" | "stop";

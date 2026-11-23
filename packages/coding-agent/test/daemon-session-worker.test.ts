@@ -7,9 +7,9 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { DaemonClient } from "../src/daemon/client";
-import { DaemonServer } from "../src/daemon/server";
-import { createWorkerSessionRuntime } from "../src/daemon/session-worker";
+import { DaemonClient } from "../src/session-daemon/client";
+import { DaemonServer } from "../src/session-daemon/server";
+import { createWorkerSessionRuntime } from "../src/session-daemon/session-worker";
 import { RemoteSessionHandle } from "../src/session/session-handle";
 
 const FIXTURE_URL = new URL("./fixtures/daemon-session-worker-fixture.ts", import.meta.url).href;

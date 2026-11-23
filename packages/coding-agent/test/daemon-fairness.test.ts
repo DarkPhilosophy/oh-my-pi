@@ -14,9 +14,9 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { summarizeLatencies } from "../scripts/daemon-bench";
-import { DaemonClient } from "../src/daemon/client";
-import { DaemonServer } from "../src/daemon/server";
-import type { DaemonSessionRuntime, DaemonSessionSnapshot } from "../src/daemon/session-runtime";
+import { DaemonClient } from "../src/session-daemon/client";
+import { DaemonServer } from "../src/session-daemon/server";
+import type { DaemonSessionRuntime, DaemonSessionSnapshot } from "../src/session-daemon/session-runtime";
 import type { AgentSessionEventListener } from "../src/session/agent-session";
 import { RemoteSessionHandle } from "../src/session/session-handle";
 

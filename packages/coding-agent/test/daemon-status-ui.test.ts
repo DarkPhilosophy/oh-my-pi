@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { formatDaemonSessions } from "@oh-my-pi/pi-coding-agent/daemon/session-display";
+import { formatDaemonSessions } from "@oh-my-pi/pi-coding-agent/session-daemon/session-display";
 import {
 	type DaemonConnectionSnapshot,
 	formatDaemonServerStatus,

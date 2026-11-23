@@ -18,7 +18,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Subprocess } from "bun";
-import { createDaemonClient, type DaemonClient } from "../src/daemon/client";
+import { createDaemonClient, type DaemonClient } from "../src/session-daemon/client";
 import { resolveWorkerSpawnCmd, workerEnvFromParent } from "../src/subprocess/worker-client";
 
 export interface ProcessSample {

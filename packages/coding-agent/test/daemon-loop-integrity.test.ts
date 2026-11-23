@@ -19,9 +19,9 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { summarizeLatencies } from "../scripts/daemon-bench";
-import type { DaemonClient } from "../src/daemon/client";
-import { DaemonServer } from "../src/daemon/server";
-import type { DaemonSessionRuntime, DaemonSessionSnapshot } from "../src/daemon/session-runtime";
+import type { DaemonClient } from "../src/session-daemon/client";
+import { DaemonServer } from "../src/session-daemon/server";
+import type { DaemonSessionRuntime, DaemonSessionSnapshot } from "../src/session-daemon/session-runtime";
 import type { AgentSessionEventListener } from "../src/session/agent-session";
 import { RemoteSessionHandle } from "../src/session/session-handle";
 
@@ -112,7 +112,7 @@ async function startHarness(): Promise<Harness> {
 	const server = new DaemonServer({ profile: "test", runtimeDir, token: "secret", runtimeFactory });
 	await server.run();
 	const clients: DaemonClient[] = [];
-	const { DaemonClient: ClientCtor } = await import("../src/daemon/client");
+	const { DaemonClient: ClientCtor } = await import("../src/session-daemon/client");
 	const newClient = (): DaemonClient => {
 		const client = new ClientCtor({ profile: "test", runtimeDir, token: "secret" });
 		clients.push(client);

@@ -1,6 +1,7 @@
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import type { ImageTokenization } from "@oh-my-pi/pi-catalog/compat/image-tokenization";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import type { Viewport } from "puppeteer-core";
 import type { FrontTabSource } from "./native-windows";
 import type { HiddenFrame } from "./relay/protocol";
 
@@ -105,7 +106,7 @@ export type WorkerInitPayload =
 			uploadDir: string;
 			/** Keep the page tied to an OMP-owned worker without pinning a visible window's layout viewport. */
 			emulateViewport?: boolean;
-			viewport?: { width: number; height: number; deviceScaleFactor?: number };
+			viewport?: Viewport;
 			dialogs?: "accept" | "dismiss";
 			/** Hostname patterns allowed for every page request. */
 			allowedDomains?: string[];
@@ -136,7 +137,7 @@ export type WorkerInitPayload =
 			page: AttachPage;
 			targetMatcher?: string;
 			/** Optional viewport requested for the initial Firefox WebDriver BiDi tab. */
-			viewport?: { width: number; height: number; deviceScaleFactor?: number };
+			viewport?: Viewport;
 			dialogs?: "accept" | "dismiss";
 			/** Hostname patterns allowed for every page request. */
 			allowedDomains?: string[];
@@ -262,6 +263,11 @@ export interface RunErrorPayload {
 	 * (`target_closed`, `canceled_by_user`): after a user cancel the relay hides the tab, otherwise it is re-adopted.
 	 */
 	debuggerDetached?: { when: "during" | "before"; reason: string };
+	/**
+	 * The page's Puppeteer session went stale (main frame detached, CDP session closed) `during` this run, after its
+	 * code started, or `before` it, so nothing ran; the supervisor reattaches the target on a new worker.
+	 */
+	pageLost?: { when: "during" | "before" };
 }
 
 export type WorkerOutbound =

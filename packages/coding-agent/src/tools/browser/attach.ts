@@ -697,19 +697,19 @@ function isAdoptableRelayEntry(entry: RelayJsonEntry): boolean {
 	);
 }
 
-/** One of the user's Chrome tabs as `browser.targets()` lists it: its `target` (the URL) adopts it. */
-export interface RelayTarget {
+/** A page of a CDP browser (the relay's Chrome, an attached endpoint) as `browser.targets()` lists it: its `target` (the URL) adopts it. */
+export interface CdpTarget {
 	/** The page URL, as `target` takes it (a URL/title substring). */
 	target: string;
 	title: string;
 	url: string;
-	/** Whether it is the active tab of its Chrome window. */
-	shown: boolean;
+	/** Whether it is the active tab of its Chrome window; only the relay reports it. */
+	shown?: boolean;
 }
 
-/** The adoptable pages among relay `/json` entries; malformed, discarded, and internal entries are skipped. */
-export function relayTargets(entries: readonly unknown[]): RelayTarget[] {
-	const targets: RelayTarget[] = [];
+/** The adoptable pages among CDP `/json` entries; malformed, discarded, and internal entries are skipped. */
+export function cdpTargets(entries: readonly unknown[]): CdpTarget[] {
+	const targets: CdpTarget[] = [];
 	for (const raw of entries) {
 		if (!isRecord(raw) || raw.type !== "page" || typeof raw.url !== "string") continue;
 		const entry: RelayJsonEntry = {
@@ -721,25 +721,27 @@ export function relayTargets(entries: readonly unknown[]): RelayTarget[] {
 			discarded: typeof raw.discarded === "string" ? raw.discarded : undefined,
 		};
 		if (!isAdoptableRelayEntry(entry)) continue;
-		targets.push({ target: entry.url, title: entry.title, url: entry.url, shown: entry.active === "true" });
+		const target: CdpTarget = { target: entry.url, title: entry.title, url: entry.url };
+		if (entry.active !== undefined) target.shown = entry.active === "true";
+		targets.push(target);
 	}
 	return targets;
 }
 
-/** The `browser.targets()` listing of relay pages: `- "Title" https://… (active)`. */
-export function describeRelayTargets(targets: readonly RelayTarget[]): string {
-	if (targets.length === 0) return "The relay lists no Chrome pages to adopt.";
+/** The `browser.targets()` listing: `<source> (adopt one …):` then `- "Title" https://… (active)`. */
+export function describeCdpTargets(targets: readonly CdpTarget[], source: string): string {
+	if (targets.length === 0) return `${source}: none to adopt.`;
 	const list = targets
 		.map(entry => `- ${JSON.stringify(entry.title)} ${entry.url}${entry.shown ? " (active)" : ""}`)
 		.join("\n");
-	return `Chrome pages via the relay (adopt one with target set to its URL or a title substring):\n${list}`;
+	return `${source} (adopt one with target set to its URL or a title substring):\n${list}`;
 }
 
-/** The pages of the user's Chrome the relay at `relayJson` can adopt. */
-export async function listRelayTargets(relayJson: string, signal?: AbortSignal): Promise<RelayTarget[]> {
-	const entries = await fetchRelayEntries(relayJson, signal);
-	if (!entries) throw new ToolError(`omp browser relay at ${relayJson} did not list its pages (GET /json failed).`);
-	return relayTargets(entries);
+/** The pages of the CDP browser at `cdpUrl` (its HTTP discovery endpoint, the relay's included) `target` can adopt. */
+export async function listCdpTargets(cdpUrl: string, signal?: AbortSignal): Promise<CdpTarget[]> {
+	const entries = await fetchRelayEntries(cdpUrl, signal);
+	if (!entries) throw new ToolError(`The browser at ${cdpUrl} did not list its pages (GET /json failed).`);
+	return cdpTargets(entries);
 }
 
 function relayEntryMatches(entry: RelayJsonEntry, matcher: string): boolean {

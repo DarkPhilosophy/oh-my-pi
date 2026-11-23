@@ -1,789 +1,291 @@
-/** Versioned, authenticated daemon wire protocol. */
-import type { DaemonProfile, DaemonShard } from "./status";
+/**
+ * Wire protocol and client surface of the single per-user omp daemon.
+ *
+ * One daemon owns every background process omp shares between sessions. It
+ * listens on one endpoint (Unix socket / named pipe, or TCP when
+ * {@link DAEMON_TCP_ENV} is set). Every connection starts in control mode:
+ * LF-delimited JSON, first line a {@link DaemonHello}. A successful `attach`
+ * turns that connection into a raw byte tunnel to one unit.
+ *
+ * Implementations: `server.ts` (daemon), `client.ts` ({@link DaemonClient}).
+ */
+import type { DaemonRestartPolicy, ProcSpec, UnitPolicy, UnitScope, UnitSnapshot } from "@oh-my-pi/pi-tui/tools/daemon";
 
-export type { DaemonProfile, DaemonShard } from "./status";
+export type { DaemonRestartPolicy, ProcSpec, UnitPolicy, UnitScope, UnitSnapshot };
 
-export const DAEMON_PROTOCOL_MAJOR = 2;
-export const DAEMON_MAX_FRAME_BYTES = 1024 * 1024;
-const DAEMON_SNAPSHOT_CHUNK_BYTES = 512 * 1024;
-const DAEMON_TERMINAL_OUTPUT_CHUNK_CODE_UNITS = 128 * 1024;
+/** Bumped only for incompatible control-protocol changes; ops are otherwise additive. */
+export const DAEMON_PROTOCOL_VERSION = 1;
+/** Hidden CLI selector that runs the daemon. */
+export const DAEMON_WORKER_ARG = "__omp_worker_daemon";
+/** `host:port`; makes the daemon listen on, and clients dial, loopback TCP instead of the local IPC endpoint. */
+export const DAEMON_TCP_ENV = "OMP_DAEMON_TCP";
+/** Runtime directory override, for smoke tests and isolated consumers. */
+export const DAEMON_DIR_ENV = "OMP_DAEMON_DIR";
+/** Set by a re-exec'ing daemon for its successor: path of nothing, presence means "restore from the store". */
+export const DAEMON_RESUME_ENV = "OMP_DAEMON_RESUME";
+/** Fixed dimensions negotiated with every supervised PTY. */
+export const DAEMON_PTY_COLUMNS = 120;
+export const DAEMON_PTY_ROWS = 40;
+/** Readiness and wait regexes match line anchors within accumulated output. */
+export const DAEMON_OUTPUT_PATTERN_FLAGS = "mu";
+/** How long restored units wait for their clients to reconnect before idle timers resume. */
+export const DAEMON_RESUME_LEASE_GRACE_MS = 15_000;
 
-export type DaemonEncodedSnapshotChunk = Readonly<{
-	encoding: "base64-json";
-	data: string;
-}>;
+export type DaemonSignal = "SIGINT" | "SIGTERM" | "SIGHUP" | "SIGQUIT" | "SIGKILL";
 
-export type DaemonCapability = "snapshot" | "events" | "server_status" | "shutdown_force" | (string & {});
+/** A unit by id, or by its identity triple. */
+export type UnitRef = string | { kind: string; scope: UnitScope; key: string };
 
-export type DaemonEventDelivery = "all" | "terminal";
-
-export type DaemonErrorCode =
-	| "invalid_frame"
-	| "invalid_version"
-	| "unsupported_version"
-	| "authentication_failed"
-	| "invalid_request"
-	| "not_found"
-	| "session_busy"
-	| "unavailable"
-	| "internal";
-
-const DAEMON_ERROR_CODES: Record<DaemonErrorCode, true> = {
-	invalid_frame: true,
-	invalid_version: true,
-	unsupported_version: true,
-	authentication_failed: true,
-	invalid_request: true,
-	not_found: true,
-	session_busy: true,
-	unavailable: true,
-	internal: true,
-};
-
-function isDaemonErrorCode(value: string): value is DaemonErrorCode {
-	return value in DAEMON_ERROR_CODES;
-}
-
-export type DaemonError = {
-	code: DaemonErrorCode;
-	message: string;
-	retryable?: boolean;
-};
-
-export type DaemonHello = {
+/** First line of every connection. */
+export interface DaemonHello {
 	v: number;
-	tag: "hello";
-	requestId: string;
-	profile: DaemonProfile;
 	token: string;
-};
+	client: {
+		pid: number;
+		/** omp `VERSION` of the client. */
+		build: string;
+		/** Command that re-enters the client's build (`resolveCliEntryCmd()`); the daemon re-execs it on `upgrade`. */
+		exe: string[];
+		session?: string;
+		project?: string;
+	};
+}
 
-export type DaemonHelloOk = {
+/** Reply to {@link DaemonHello}. */
+export interface DaemonWelcome {
 	v: number;
-	tag: "hello_ok";
-	requestId: string;
-	daemonId: string;
-	serverVersion: string;
-	protocolVersion: number;
-	shard: DaemonShard;
-	capabilities: DaemonCapability[];
-	/**
-	 * Client↔server build pairing identity (see build-stamp.ts). Optional on
-	 * the wire: a daemon predating the field parses as `undefined`, which
-	 * connecting clients treat as a mismatch (stale build).
-	 */
-	buildStamp?: string;
-};
+	daemon: { pid: number; build: string; startedAt: number };
+	/** Module kind -> module protocol version. */
+	caps: Record<string, number>;
+}
 
-export type DaemonSessionCreateOverrides = {
-	provider?: string;
-	model?: string;
-	thinkingLevel?: string;
-	steeringMode?: "all" | "one-at-a-time" | "coalescing";
-	followUpMode?: "all" | "one-at-a-time" | "coalescing";
-	argv?: string[];
-	/** Terminal-identity env of the creating client (never the full env). */
-	clientEnv?: Record<string, string>;
-};
-export type DaemonOperation =
+/** Find-or-start request. `(kind, scope, key)` is the identity; concurrent opens converge on one unit. */
+export interface OpenRequest {
+	kind: string;
+	scope: UnitScope;
+	key: string;
+	label?: string;
+	/** `proc` units: the command. Module kinds ignore it. */
+	proc?: ProcSpec;
+	/** Module-specific launch parameters, read only when the unit is created. */
+	params?: unknown;
+	/** Overrides of the kind's default policy. */
+	policy?: Partial<UnitPolicy>;
+	owner?: string;
+	/** Stop a live unit with this identity and start a new one. */
+	replace?: boolean;
+	/** `false` answers once the unit launches; follow with `wait`. Default true. */
+	awaitReady?: boolean;
+	/** Take a connection-bound lease. Default true; released by `release` or when the connection closes. */
+	lease?: boolean;
+}
+
+export interface OpenResult {
+	unit: UnitSnapshot;
+	/** Present when a lease was taken. */
+	lease?: string;
+	/** The request created the unit rather than adopting a live one. */
+	created: boolean;
+}
+
+/** Control-mode operations. */
+export type DaemonOp =
 	| { op: "ping" }
-	| { op: "server_status" }
+	| { op: "list"; scope?: UnitScope; kind?: string }
+	| { op: "describe"; unit: UnitRef }
+	/** Subscribe this connection to {@link DaemonUnitEvent}s. */
+	| { op: "watch" }
+	| ({ op: "open" } & OpenRequest)
+	| { op: "release"; lease: string }
+	| { op: "stop"; unit: UnitRef; timeoutMs: number; generation?: string }
+	| { op: "restart"; unit: UnitRef }
+	| { op: "mode"; unit: UnitRef; mode: "persist" | "session" | "detached" }
 	| {
-			op: "session_create";
-			sessionId?: string;
-			cwd: string;
-			overrides?: DaemonSessionCreateOverrides;
-			/** Drop this newly created session if this connection disappears before its first attachment. */
-			closeOnDisconnectBeforeAttach?: boolean;
+			op: "logs";
+			unit: UnitRef;
+			lines: number;
+			head: boolean;
+			grep?: string;
+			follow: boolean;
+			cursor?: number;
+			timeoutMs: number;
 	  }
-	| { op: "session_list" }
-	| { op: "session_load"; sessionId: string }
-	| { op: "session_resume"; sessionId: string }
-	| { op: "session_close"; sessionId: string }
+	| { op: "wait"; unit: UnitRef; for: "ready" | "exit"; pattern?: string; timeoutMs: number }
+	| { op: "send"; unit: UnitRef; data?: string; signal?: DaemonSignal }
+	/** Abort this connection's in-flight `wait`/follow-`logs` request. */
+	| { op: "cancel"; requestId: string }
+	/** Module RPC that needs no byte stream. */
+	| { op: "call"; module: string; method: string; params?: unknown; unit?: UnitRef }
+	/** On success the connection leaves control mode: every later byte is tunnelled to the unit. */
+	| { op: "attach"; unit: UnitRef; channel?: string }
+	/** List a process this client owns on the board; removed when the connection closes. */
+	| { op: "register"; kind: string; scope: UnitScope; key: string; label: string; pid: number }
+	/**
+	 * Remove a unit this connection `register`ed. An unknown unit resolves with `removed: false`;
+	 * any other unit, including another connection's registration, is refused.
+	 */
+	| { op: "unregister"; unit: UnitRef }
+	/** Subscribe to completion/notify events for services owned by `owners`. */
 	| {
-			op: "attach";
-			sessionId: string;
-			attachmentId: string;
-			mode: "interactive" | "observe";
-			lastSeq?: number;
-			delivery?: DaemonEventDelivery;
+			op: "subscribe";
+			subscriptionId: string;
+			owners: string[];
+			detachedOwners?: string[];
+			acks?: string[];
+			replays?: string[];
+			unsubscribes?: string[];
 	  }
-	| { op: "detach"; sessionId: string; attachmentId: string }
-	| { op: "session_command"; sessionId: string; attachmentId: string; command: unknown }
-	| { op: "snapshot_ack"; sessionId: string; attachmentId: string; seq: number }
-	| { op: "shutdown"; force?: boolean };
+	/** Re-exec the daemon into the client's newer build, keeping its `survive: "exec"` units. */
+	| { op: "upgrade" }
+	| { op: "shutdown" };
 
-export type DaemonRequest = {
-	v: number;
-	tag: "request";
-	requestId: string;
-	operation: DaemonOperation;
-};
-
-export type DaemonResponse =
-	| { v: number; tag: "response"; requestId: string; ok: true; result: unknown }
-	| { v: number; tag: "response"; requestId: string; ok: false; error: DaemonError };
-
-export type DaemonEvent = {
-	v: number;
-	tag: "event";
-	sessionId: string;
-	seq: number;
-	event: unknown;
-};
-
-export type DaemonServerStatus = {
-	daemonId: string;
-	serverVersion: string;
-	protocolVersion: number;
-	shard: DaemonShard;
-	sessionCount: number;
-	activeSessionCount: number;
-	idleSessionCount: number;
-	attachmentCount: number;
-	connectionCount: number;
-	protectedJobCount: number;
-	pid: number;
-	socketPath?: string;
-	uptimeMs: number;
-	/** Build pairing identity; absent on daemons predating the field. */
-	buildStamp?: string;
-};
-export type DaemonServerStatusFrame = {
-	v: number;
-	tag: "server_status";
-	status: DaemonServerStatus;
-};
-
-export type DaemonSnapshotBegin = {
-	v: number;
-	tag: "snapshot_begin";
-	sessionId: string;
-	attachmentId: string;
-	barrierSeq: number;
-};
-
-export type DaemonSnapshotChunk = {
-	v: number;
-	tag: "snapshot_chunk";
-	sessionId: string;
-	attachmentId: string;
-	barrierSeq: number;
-	index: number;
-	chunk: unknown;
-};
-
-export type DaemonSnapshotEnd = {
-	v: number;
-	tag: "snapshot_end";
-	sessionId: string;
-	attachmentId: string;
-	barrierSeq: number;
-	nextSeq: number;
-};
-
-export type DaemonSnapshotRestart = {
-	v: number;
-	tag: "snapshot_restart";
-	sessionId: string;
-	attachmentId: string;
-	previousBarrierSeq: number;
-	reason: "overflow" | "gap";
-};
-
-export type DaemonSnapshotFrame = DaemonSnapshotBegin | DaemonSnapshotChunk | DaemonSnapshotEnd | DaemonSnapshotRestart;
-
-export type DaemonFrame =
-	| DaemonHello
-	| DaemonHelloOk
-	| DaemonRequest
-	| DaemonResponse
-	| DaemonEvent
-	| DaemonServerStatusFrame
-	| DaemonSnapshotFrame;
-
-export class DaemonProtocolError extends Error {
-	readonly code: DaemonErrorCode;
-
-	constructor(code: DaemonErrorCode, message: string) {
-		super(message);
-		this.name = "DaemonProtocolError";
-		this.code = code;
-	}
+export interface DaemonLogs {
+	text: string;
+	/** PTY output replayed into rendered terminal rows; empty for non-PTY units. */
+	terminalOutput: string;
+	cursor: number;
+	unit: UnitSnapshot;
 }
 
-function record(value: unknown, label: string): Record<string, unknown> {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) {
-		throw new DaemonProtocolError("invalid_frame", `${label} must be an object`);
-	}
-	return value as Record<string, unknown>;
+/** Result of each operation, keyed by `op`. */
+export interface DaemonResults {
+	ping: { pid: number; build: string };
+	list: { units: UnitSnapshot[] };
+	describe: { unit: UnitSnapshot; proc?: ProcSpec };
+	watch: Record<string, never>;
+	open: OpenResult;
+	release: Record<string, never>;
+	stop: { unit: UnitSnapshot };
+	restart: { unit: UnitSnapshot };
+	mode: { unit: UnitSnapshot };
+	logs: DaemonLogs;
+	wait: { unit: UnitSnapshot; matched: boolean; match?: string };
+	send: { unit: UnitSnapshot };
+	cancel: { cancelled: boolean };
+	call: { result: unknown };
+	attach: { unit: UnitSnapshot };
+	register: { unit: UnitSnapshot };
+	unregister: { removed: boolean };
+	subscribe: Record<string, never>;
+	upgrade: { reexec: boolean };
+	shutdown: Record<string, never>;
 }
 
-function requiredString(value: unknown, label: string): string {
-	if (typeof value !== "string" || value.length === 0) {
-		throw new DaemonProtocolError("invalid_frame", `${label} must be a non-empty string`);
-	}
-	return value;
+export type DaemonResult<O extends DaemonOp["op"]> = DaemonResults[O];
+
+/** Control request line. */
+export type DaemonRequest = { id: string } & DaemonOp;
+/** Control response line. */
+export type DaemonResponse = { id: string; ok: true; result: unknown } | { id: string; ok: false; error: string };
+
+/** Sent to `watch`ing connections on every unit transition. */
+export interface DaemonUnitEvent {
+	ev: "unit";
+	unit: UnitSnapshot;
+	/** The unit left the board. */
+	removed?: boolean;
 }
 
-function requiredNumber(value: unknown, label: string): number {
-	if (typeof value !== "number" || !Number.isFinite(value)) {
-		throw new DaemonProtocolError("invalid_frame", `${label} must be a finite number`);
-	}
-	return value;
+/** Terminal completion of an owned service; redelivered until acked through `subscribe`. */
+export interface DaemonCompletionEvent {
+	ev: "completed";
+	completionId: string;
+	owner: string;
+	unit: UnitSnapshot;
 }
 
-function integer(value: unknown, label: string): number {
-	const number = requiredNumber(value, label);
-	if (!Number.isInteger(number) || number < 0) {
-		throw new DaemonProtocolError("invalid_frame", `${label} must be a non-negative integer`);
-	}
-	return number;
+/** Output lines matching an owned service's `notify` regex. Best effort, never replayed. */
+export interface DaemonNotifyEvent {
+	ev: "notify";
+	owner: string;
+	unit: UnitSnapshot;
+	pattern: string;
+	lines: string[];
+	omitted: number;
+	/** The unit matched too often: last report until it is started again. */
+	stopped: boolean;
 }
 
-function requiredBoolean(value: unknown, label: string): boolean {
-	if (typeof value !== "boolean") throw new DaemonProtocolError("invalid_frame", `${label} must be a boolean`);
-	return value;
+export type DaemonEvent = DaemonUnitEvent | DaemonCompletionEvent | DaemonNotifyEvent;
+
+/** Raw byte stream to one unit, after `attach`. */
+export interface DaemonTunnel {
+	readonly unit: UnitSnapshot;
+	/** False once more than 1 MiB is unwritten; await {@link drained}. */
+	send(data: string | Uint8Array): boolean;
+	drained(): Promise<void>;
+	/** Call once; chunks received earlier are buffered. */
+	start(onData: (chunk: Uint8Array) => void, onClose: (reason: string | null) => void): void;
+	close(): void;
+	/** Keep the event loop alive while open (default). */
+	ref(): void;
+	/** Let the process exit while this tunnel is open and idle. */
+	unref(): void;
 }
 
-function exact(source: Record<string, unknown>, allowed: readonly string[], label: string): void {
-	const allowedSet = new Set(allowed);
-	for (const key of Object.keys(source)) {
-		if (!allowedSet.has(key)) throw new DaemonProtocolError("invalid_frame", `${label} has unknown field ${key}`);
-	}
+export interface DaemonCompletionUnregisterOptions {
+	/** Detach this process without deleting daemon-persisted pending notifications. */
+	preservePending?: boolean;
 }
 
-function version(source: Record<string, unknown>): number {
-	const value = source.v;
-	if (typeof value !== "number" || !Number.isInteger(value)) {
-		throw new DaemonProtocolError("invalid_version", "protocol major must be a numeric integer");
-	}
-	if (value !== DAEMON_PROTOCOL_MAJOR) {
-		throw new DaemonProtocolError("unsupported_version", `unsupported protocol major ${String(value)}`);
-	}
-	return value;
+/**
+ * Process-wide connection to the daemon, from `daemonClient()` in `client.ts`.
+ * It spawns the daemon when none answers, asks an older daemon to `upgrade`,
+ * and reconnects (re-opening nothing: leases are the caller's to retake) when
+ * the daemon restarts.
+ */
+export interface DaemonClient {
+	readonly welcome: DaemonWelcome;
+	request<O extends DaemonOp>(operation: O, signal?: AbortSignal): Promise<DaemonResult<O["op"]>>;
+	/** Find-or-start; the returned lease dies with this client's connection. */
+	open(request: OpenRequest, signal?: AbortSignal): Promise<OpenResult>;
+	release(lease: string): Promise<void>;
+	call<T>(
+		module: string,
+		method: string,
+		params?: unknown,
+		options?: { unit?: UnitRef; signal?: AbortSignal },
+	): Promise<T>;
+	/** Dial a second connection and turn it into a tunnel to `unit`. */
+	attach(unit: UnitRef, channel?: string, signal?: AbortSignal): Promise<DaemonTunnel>;
+	onCompletion(
+		owner: string,
+		sink: (event: DaemonCompletionEvent) => Promise<void> | void,
+	): (options?: DaemonCompletionUnregisterOptions) => void;
+	onNotify(owner: string, sink: (event: DaemonNotifyEvent) => void): () => void;
+	/** Board subscription; sends `watch` on first use. */
+	onUnit(sink: (event: DaemonUnitEvent) => void): () => void;
+	/** Fires after the connection was re-established to a (possibly new) daemon; leases are gone. */
+	onReconnect(sink: () => void): () => void;
+	close(): void;
 }
 
-function profile(value: unknown, label: string): DaemonProfile {
-	if (value === null) return null;
-	const namedProfile = requiredString(value, label);
-	if (namedProfile === "default") {
-		throw new DaemonProtocolError("invalid_frame", `${label}: unnamed profile must be null`);
-	}
-	return namedProfile;
+/** Scope of the project containing `dir`; `dir` must already be canonical (`canonicalProjectDir`). */
+export function projectScope(dir: string): UnitScope {
+	return { kind: "project", dir };
 }
 
-function shard(value: unknown, label: string): DaemonShard {
-	const source = record(value, label);
-	exact(source, ["profile"], label);
-	return {
-		profile: profile(source.profile, `${label}.profile`),
-	};
+export const GLOBAL_SCOPE: UnitScope = { kind: "global" };
+
+/** Split a build identity `VERSION+<stamp>` (see `build.ts`); a missing or malformed stamp is 0. */
+export function parseDaemonBuild(build: string): { version: string; stamp: number } {
+	const plus = build.indexOf("+");
+	if (plus < 0) return { version: build, stamp: 0 };
+	const stamp = Number(build.slice(plus + 1));
+	return { version: build.slice(0, plus), stamp: Number.isSafeInteger(stamp) && stamp > 0 ? stamp : 0 };
 }
 
-function hello(value: unknown): DaemonHello {
-	const source = record(value, "hello");
-	const v = version(source);
-	exact(source, ["v", "tag", "requestId", "profile", "token"], "hello");
-	if (source.tag !== "hello") throw new DaemonProtocolError("invalid_frame", "frame tag must be hello");
-	return {
-		v,
-		tag: "hello",
-		requestId: requiredString(source.requestId, "hello.requestId"),
-		profile: profile(source.profile, "hello.profile"),
-		token: requiredString(source.token, "hello.token"),
-	};
+/** Order two build identities: `VERSION` by semver first, then the stamp. Positive when `left` is newer. */
+export function compareDaemonBuilds(left: string, right: string): number {
+	const a = parseDaemonBuild(left);
+	const b = parseDaemonBuild(right);
+	const byVersion = Bun.semver.order(a.version, b.version);
+	if (byVersion !== 0) return byVersion;
+	return Math.sign(a.stamp - b.stamp);
 }
 
-function helloOk(value: unknown): DaemonHelloOk {
-	const source = record(value, "hello_ok");
-	const v = version(source);
-	exact(
-		source,
-		["v", "tag", "requestId", "daemonId", "serverVersion", "protocolVersion", "shard", "capabilities", "buildStamp"],
-		"hello_ok",
-	);
-	if (source.tag !== "hello_ok") throw new DaemonProtocolError("invalid_frame", "frame tag must be hello_ok");
-	const capabilities = source.capabilities;
-	if (!Array.isArray(capabilities) || capabilities.some(item => typeof item !== "string" || item.length === 0))
-		throw new DaemonProtocolError("invalid_frame", "hello_ok.capabilities must be strings");
-	return {
-		v,
-		tag: "hello_ok",
-		requestId: requiredString(source.requestId, "hello_ok.requestId"),
-		daemonId: requiredString(source.daemonId, "hello_ok.daemonId"),
-		serverVersion: requiredString(source.serverVersion, "hello_ok.serverVersion"),
-		protocolVersion: integer(source.protocolVersion, "hello_ok.protocolVersion"),
-		shard: shard(source.shard, "hello_ok.shard"),
-		capabilities: capabilities as DaemonCapability[],
-		...(source.buildStamp === undefined
-			? {}
-			: { buildStamp: requiredString(source.buildStamp, "hello_ok.buildStamp") }),
-	};
-}
-
-function operation(value: unknown): DaemonOperation {
-	function sessionCreate(source: Record<string, unknown>): DaemonOperation {
-		exact(source, ["op", "sessionId", "cwd", "overrides", "closeOnDisconnectBeforeAttach"], "operation");
-		const overridesValue = source.overrides;
-		let overrides: DaemonSessionCreateOverrides | undefined;
-		if (overridesValue !== undefined) {
-			const overrideSource = record(overridesValue, "operation.overrides");
-			exact(
-				overrideSource,
-				["provider", "model", "thinkingLevel", "steeringMode", "followUpMode", "argv", "clientEnv"],
-				"operation.overrides",
-			);
-			const clientEnvValue = overrideSource.clientEnv;
-			if (clientEnvValue !== undefined) {
-				const clientEnvSource = record(clientEnvValue, "operation.overrides.clientEnv");
-				for (const key in clientEnvSource) {
-					if (typeof clientEnvSource[key] !== "string")
-						throw new DaemonProtocolError(
-							"invalid_request",
-							"operation.overrides.clientEnv values must be strings",
-						);
-				}
-			}
-			const steeringMode = overrideSource.steeringMode;
-			const followUpMode = overrideSource.followUpMode;
-			if (
-				steeringMode !== undefined &&
-				steeringMode !== "all" &&
-				steeringMode !== "one-at-a-time" &&
-				steeringMode !== "coalescing"
-			)
-				throw new DaemonProtocolError("invalid_request", "operation.overrides.steeringMode is invalid");
-			if (
-				followUpMode !== undefined &&
-				followUpMode !== "all" &&
-				followUpMode !== "one-at-a-time" &&
-				followUpMode !== "coalescing"
-			)
-				throw new DaemonProtocolError("invalid_request", "operation.overrides.followUpMode is invalid");
-			const argvValue = overrideSource.argv;
-			if (
-				argvValue !== undefined &&
-				(!Array.isArray(argvValue) || argvValue.some(argument => typeof argument !== "string"))
-			) {
-				throw new DaemonProtocolError("invalid_request", "operation.overrides.argv must be an array of strings");
-			}
-			overrides = {
-				...(overrideSource.provider === undefined
-					? {}
-					: { provider: requiredString(overrideSource.provider, "operation.overrides.provider") }),
-				...(overrideSource.model === undefined
-					? {}
-					: { model: requiredString(overrideSource.model, "operation.overrides.model") }),
-				...(overrideSource.thinkingLevel === undefined
-					? {}
-					: {
-							thinkingLevel: requiredString(overrideSource.thinkingLevel, "operation.overrides.thinkingLevel"),
-						}),
-				...(steeringMode === undefined ? {} : { steeringMode }),
-				...(followUpMode === undefined ? {} : { followUpMode }),
-				...(argvValue === undefined ? {} : { argv: argvValue as string[] }),
-				...(overrideSource.clientEnv === undefined
-					? {}
-					: { clientEnv: overrideSource.clientEnv as Record<string, string> }),
-			};
-		}
-		const closeOnDisconnectBeforeAttach =
-			source.closeOnDisconnectBeforeAttach === undefined
-				? undefined
-				: requiredBoolean(source.closeOnDisconnectBeforeAttach, "operation.closeOnDisconnectBeforeAttach");
-		return {
-			op: "session_create",
-			...(source.sessionId === undefined
-				? {}
-				: { sessionId: requiredString(source.sessionId, "operation.sessionId") }),
-			cwd: requiredString(source.cwd, "operation.cwd"),
-			...(overrides === undefined ? {} : { overrides }),
-			...(closeOnDisconnectBeforeAttach === undefined ? {} : { closeOnDisconnectBeforeAttach }),
-		};
-	}
-
-	const source = record(value, "operation");
-	const op = requiredString(source.op, "operation.op");
-	switch (op) {
-		case "ping":
-		case "server_status":
-		case "session_list":
-			exact(source, ["op"], "operation");
-			return { op };
-		case "shutdown": {
-			exact(source, ["op", "force"], "operation");
-			const force = source.force === undefined ? undefined : requiredBoolean(source.force, "operation.force");
-			return { op, ...(force === undefined ? {} : { force }) };
-		}
-		case "session_create":
-			return sessionCreate(source);
-		case "session_load":
-		case "session_resume":
-		case "session_close":
-			exact(source, ["op", "sessionId"], "operation");
-			return { op, sessionId: requiredString(source.sessionId, "operation.sessionId") };
-		case "attach": {
-			exact(source, ["op", "sessionId", "attachmentId", "mode", "lastSeq", "delivery"], "operation");
-			const mode = source.mode;
-			if (mode !== "interactive" && mode !== "observe")
-				throw new DaemonProtocolError("invalid_request", "operation.mode must be interactive or observe");
-			const delivery = source.delivery;
-			if (delivery !== undefined && delivery !== "all" && delivery !== "terminal")
-				throw new DaemonProtocolError("invalid_request", "operation.delivery must be all or terminal");
-			return {
-				op,
-				sessionId: requiredString(source.sessionId, "operation.sessionId"),
-				attachmentId: requiredString(source.attachmentId, "operation.attachmentId"),
-				mode,
-				...(source.lastSeq === undefined ? {} : { lastSeq: integer(source.lastSeq, "operation.lastSeq") }),
-				...(delivery === undefined ? {} : { delivery }),
-			};
-		}
-		case "detach":
-			exact(source, ["op", "sessionId", "attachmentId"], "operation");
-			return {
-				op,
-				sessionId: requiredString(source.sessionId, "operation.sessionId"),
-				attachmentId: requiredString(source.attachmentId, "operation.attachmentId"),
-			};
-		case "session_command":
-			exact(source, ["op", "sessionId", "attachmentId", "command"], "operation");
-			if (source.command === undefined)
-				throw new DaemonProtocolError("invalid_request", "operation.command is required");
-			return {
-				op,
-				sessionId: requiredString(source.sessionId, "operation.sessionId"),
-				attachmentId: requiredString(source.attachmentId, "operation.attachmentId"),
-				command: source.command,
-			};
-		case "snapshot_ack":
-			exact(source, ["op", "sessionId", "attachmentId", "seq"], "operation");
-			return {
-				op,
-				sessionId: requiredString(source.sessionId, "operation.sessionId"),
-				attachmentId: requiredString(source.attachmentId, "operation.attachmentId"),
-				seq: integer(source.seq, "operation.seq"),
-			};
-		default:
-			throw new DaemonProtocolError("invalid_request", `unsupported operation ${op}`);
-	}
-}
-
-function request(value: unknown): DaemonRequest {
-	const source = record(value, "request");
-	const v = version(source);
-	exact(source, ["v", "tag", "requestId", "operation"], "request");
-	if (source.tag !== "request") throw new DaemonProtocolError("invalid_frame", "frame tag must be request");
-	return {
-		v,
-		tag: "request",
-		requestId: requiredString(source.requestId, "request.requestId"),
-		operation: operation(source.operation),
-	};
-}
-
-function daemonError(value: unknown): DaemonError {
-	const source = record(value, "response.error");
-	exact(source, ["code", "message", "retryable"], "response.error");
-	const rawCode = requiredString(source.code, "response.error.code");
-	if (!isDaemonErrorCode(rawCode))
-		throw new DaemonProtocolError("invalid_frame", `unknown response error code ${rawCode}`);
-	return {
-		code: rawCode,
-		message: requiredString(source.message, "response.error.message"),
-		...(source.retryable === undefined
-			? {}
-			: { retryable: requiredBoolean(source.retryable, "response.error.retryable") }),
-	};
-}
-
-function response(value: unknown): DaemonResponse {
-	const source = record(value, "response");
-	const v = version(source);
-	exact(source, ["v", "tag", "requestId", "ok", "result", "error"], "response");
-	if (source.tag !== "response") throw new DaemonProtocolError("invalid_frame", "frame tag must be response");
-	const requestId = requiredString(source.requestId, "response.requestId");
-	if (source.ok === true) {
-		if (!("result" in source) || "error" in source)
-			throw new DaemonProtocolError("invalid_frame", "successful response must contain result only");
-		return { v, tag: "response", requestId, ok: true, result: source.result };
-	}
-	if (source.ok !== false || !("error" in source) || "result" in source)
-		throw new DaemonProtocolError("invalid_frame", "failed response must contain error only");
-	return { v, tag: "response", requestId, ok: false, error: daemonError(source.error) };
-}
-function snapshotBegin(value: unknown): DaemonSnapshotBegin {
-	const source = record(value, "snapshot_begin");
-	const v = version(source);
-	exact(source, ["v", "tag", "sessionId", "attachmentId", "barrierSeq"], "snapshot_begin");
-	if (source.tag !== "snapshot_begin")
-		throw new DaemonProtocolError("invalid_frame", "frame tag must be snapshot_begin");
-	return {
-		v,
-		tag: "snapshot_begin",
-		sessionId: requiredString(source.sessionId, "snapshot_begin.sessionId"),
-		attachmentId: requiredString(source.attachmentId, "snapshot_begin.attachmentId"),
-		barrierSeq: integer(source.barrierSeq, "snapshot_begin.barrierSeq"),
-	};
-}
-
-function snapshotChunk(value: unknown): DaemonSnapshotChunk {
-	const source = record(value, "snapshot_chunk");
-	const v = version(source);
-	exact(source, ["v", "tag", "sessionId", "attachmentId", "barrierSeq", "index", "chunk"], "snapshot_chunk");
-	if (source.tag !== "snapshot_chunk")
-		throw new DaemonProtocolError("invalid_frame", "frame tag must be snapshot_chunk");
-	if (!("chunk" in source)) throw new DaemonProtocolError("invalid_frame", "snapshot_chunk.chunk is required");
-	return {
-		v,
-		tag: "snapshot_chunk",
-		sessionId: requiredString(source.sessionId, "snapshot_chunk.sessionId"),
-		attachmentId: requiredString(source.attachmentId, "snapshot_chunk.attachmentId"),
-		barrierSeq: integer(source.barrierSeq, "snapshot_chunk.barrierSeq"),
-		index: integer(source.index, "snapshot_chunk.index"),
-		chunk: source.chunk,
-	};
-}
-
-function snapshotEnd(value: unknown): DaemonSnapshotEnd {
-	const source = record(value, "snapshot_end");
-	const v = version(source);
-	exact(source, ["v", "tag", "sessionId", "attachmentId", "barrierSeq", "nextSeq"], "snapshot_end");
-	if (source.tag !== "snapshot_end") throw new DaemonProtocolError("invalid_frame", "frame tag must be snapshot_end");
-	return {
-		v,
-		tag: "snapshot_end",
-		sessionId: requiredString(source.sessionId, "snapshot_end.sessionId"),
-		attachmentId: requiredString(source.attachmentId, "snapshot_end.attachmentId"),
-		barrierSeq: integer(source.barrierSeq, "snapshot_end.barrierSeq"),
-		nextSeq: integer(source.nextSeq, "snapshot_end.nextSeq"),
-	};
-}
-
-function snapshotRestart(value: unknown): DaemonSnapshotRestart {
-	const source = record(value, "snapshot_restart");
-	const v = version(source);
-	exact(source, ["v", "tag", "sessionId", "attachmentId", "previousBarrierSeq", "reason"], "snapshot_restart");
-	if (source.tag !== "snapshot_restart")
-		throw new DaemonProtocolError("invalid_frame", "frame tag must be snapshot_restart");
-	if (source.reason !== "overflow" && source.reason !== "gap")
-		throw new DaemonProtocolError("invalid_frame", "snapshot_restart.reason must be overflow or gap");
-	return {
-		v,
-		tag: "snapshot_restart",
-		sessionId: requiredString(source.sessionId, "snapshot_restart.sessionId"),
-		attachmentId: requiredString(source.attachmentId, "snapshot_restart.attachmentId"),
-		previousBarrierSeq: integer(source.previousBarrierSeq, "snapshot_restart.previousBarrierSeq"),
-		reason: source.reason,
-	};
-}
-
-function event(value: unknown): DaemonEvent {
-	const source = record(value, "event");
-	const v = version(source);
-	exact(source, ["v", "tag", "sessionId", "seq", "event"], "event");
-	if (source.tag !== "event") throw new DaemonProtocolError("invalid_frame", "frame tag must be event");
-	if (!("event" in source)) throw new DaemonProtocolError("invalid_frame", "event.event is required");
-	return {
-		v,
-		tag: "event",
-		sessionId: requiredString(source.sessionId, "event.sessionId"),
-		seq: integer(source.seq, "event.seq"),
-		event: source.event,
-	};
-}
-
-function status(value: unknown): DaemonServerStatus {
-	const source = record(value, "server_status.status");
-	exact(
-		source,
-		[
-			"daemonId",
-			"serverVersion",
-			"protocolVersion",
-			"shard",
-			"sessionCount",
-			"activeSessionCount",
-			"idleSessionCount",
-			"attachmentCount",
-			"connectionCount",
-			"protectedJobCount",
-			"pid",
-			"socketPath",
-			"uptimeMs",
-			"buildStamp",
-		],
-		"server_status.status",
-	);
-	return {
-		daemonId: requiredString(source.daemonId, "status.daemonId"),
-		serverVersion: requiredString(source.serverVersion, "status.serverVersion"),
-		protocolVersion: integer(source.protocolVersion, "status.protocolVersion"),
-		shard: shard(source.shard, "status.shard"),
-		sessionCount: integer(source.sessionCount, "status.sessionCount"),
-		activeSessionCount: integer(source.activeSessionCount, "status.activeSessionCount"),
-		idleSessionCount: integer(source.idleSessionCount, "status.idleSessionCount"),
-		attachmentCount: integer(source.attachmentCount, "status.attachmentCount"),
-		connectionCount: integer(source.connectionCount, "status.connectionCount"),
-		protectedJobCount: integer(source.protectedJobCount, "status.protectedJobCount"),
-		pid: integer(source.pid, "status.pid"),
-		...(source.socketPath === undefined
-			? {}
-			: { socketPath: requiredString(source.socketPath, "status.socketPath") }),
-		uptimeMs: integer(source.uptimeMs, "status.uptimeMs"),
-		...(source.buildStamp === undefined
-			? {}
-			: { buildStamp: requiredString(source.buildStamp, "status.buildStamp") }),
-	};
-}
-
-function serverStatus(value: unknown): DaemonServerStatusFrame {
-	const source = record(value, "server_status");
-	const v = version(source);
-	exact(source, ["v", "tag", "status"], "server_status");
-	if (source.tag !== "server_status")
-		throw new DaemonProtocolError("invalid_frame", "frame tag must be server_status");
-	return { v, tag: "server_status", status: status(source.status) };
-}
-
-/** Strictly decode one protocol frame. */
-export function parseDaemonFrame(value: unknown): DaemonFrame {
-	const source = record(value, "frame");
-	const tag = source.tag;
-	switch (tag) {
-		case "hello":
-			return hello(source);
-		case "hello_ok":
-			return helloOk(source);
-		case "request":
-			return request(source);
-		case "response":
-			return response(source);
-		case "event":
-			return event(source);
-		case "snapshot_begin":
-			return snapshotBegin(source);
-		case "snapshot_chunk":
-			return snapshotChunk(source);
-		case "snapshot_end":
-			return snapshotEnd(source);
-		case "snapshot_restart":
-			return snapshotRestart(source);
-		case "server_status":
-			return serverStatus(source);
-		default:
-			throw new DaemonProtocolError("invalid_frame", `unknown frame tag ${String(tag)}`);
-	}
-}
-
-/** Encode one frame as exactly one bounded NDJSON line. */
-export function encodeDaemonFrame(frame: DaemonFrame): string {
-	const parsed = parseDaemonFrame(frame);
-	const line = `${JSON.stringify(parsed)}\n`;
-	if (Buffer.byteLength(line, "utf8") > DAEMON_MAX_FRAME_BYTES)
-		throw new DaemonProtocolError("invalid_frame", "frame exceeds maximum size");
-	return line;
-}
-
-/** Decode one complete NDJSON line. */
-export function decodeDaemonFrame(line: string): DaemonFrame {
-	if (Buffer.byteLength(line, "utf8") > DAEMON_MAX_FRAME_BYTES)
-		throw new DaemonProtocolError("invalid_frame", "frame exceeds maximum size");
-	if (line.length === 0 || line.includes("\n") || line.includes("\r"))
-		throw new DaemonProtocolError("invalid_frame", "frame must contain exactly one line");
-	let value: unknown;
-	try {
-		value = JSON.parse(line) as unknown;
-	} catch (error) {
-		throw new DaemonProtocolError(
-			"invalid_frame",
-			`invalid JSON: ${error instanceof Error ? error.message : String(error)}`,
-		);
-	}
-	return parseDaemonFrame(value);
-}
-
-/** Split terminal writes without breaking UTF-16 surrogate pairs or the frame byte budget. */
-export function splitDaemonTerminalOutput(data: string): readonly string[] {
-	const chunks: string[] = [];
-	let start = 0;
-	while (start < data.length) {
-		let end = Math.min(start + DAEMON_TERMINAL_OUTPUT_CHUNK_CODE_UNITS, data.length);
-		if (
-			end < data.length &&
-			data.charCodeAt(end - 1) >= 0xd800 &&
-			data.charCodeAt(end - 1) <= 0xdbff &&
-			data.charCodeAt(end) >= 0xdc00 &&
-			data.charCodeAt(end) <= 0xdfff
-		)
-			end--;
-		chunks.push(data.slice(start, end));
-		start = end;
-	}
-	return chunks.length > 0 ? chunks : [data];
-}
-
-/** Split an arbitrarily large snapshot into independently bounded wire payloads. */
-export function encodeDaemonSnapshotChunks(snapshot: unknown): readonly DaemonEncodedSnapshotChunk[] {
-	const serialized = Buffer.from(JSON.stringify(snapshot), "utf8");
-	const chunks: DaemonEncodedSnapshotChunk[] = [];
-	for (let offset = 0; offset < serialized.byteLength; offset += DAEMON_SNAPSHOT_CHUNK_BYTES) {
-		chunks.push({
-			encoding: "base64-json",
-			data: serialized.subarray(offset, offset + DAEMON_SNAPSHOT_CHUNK_BYTES).toString("base64"),
-		});
-	}
-	return chunks;
-}
-
-/** Reassemble encoded snapshot chunks while accepting legacy single-value snapshots. */
-export function decodeDaemonSnapshotChunks(chunks: readonly unknown[]): unknown {
-	const encoded = chunks.filter(
-		(chunk): chunk is DaemonEncodedSnapshotChunk =>
-			typeof chunk === "object" &&
-			chunk !== null &&
-			!Array.isArray(chunk) &&
-			"encoding" in chunk &&
-			chunk.encoding === "base64-json" &&
-			"data" in chunk &&
-			typeof chunk.data === "string",
-	);
-	if (encoded.length === 0) return chunks.at(-1);
-	if (encoded.length !== chunks.length)
-		throw new DaemonProtocolError("invalid_frame", "snapshot mixes encoded and legacy chunks");
-	try {
-		return JSON.parse(
-			Buffer.concat(encoded.map(chunk => Buffer.from(chunk.data, "base64"))).toString("utf8"),
-		) as unknown;
-	} catch (error) {
-		throw new DaemonProtocolError(
-			"invalid_frame",
-			`invalid snapshot JSON: ${error instanceof Error ? error.message : String(error)}`,
-		);
-	}
-}
-/** Parse one hello frame. */
-export function parseDaemonHello(value: unknown): DaemonHello {
-	return hello(value);
-}
-
-/** Parse one hello response frame. */
-export function parseDaemonHelloOk(value: unknown): DaemonHelloOk {
-	return helloOk(value);
-}
-
-/** Parse one request frame. */
-export function parseDaemonRequest(value: unknown): DaemonRequest {
-	return request(value);
-}
-
-/** Parse one response frame. */
-export function parseDaemonResponse(value: unknown): DaemonResponse {
-	return response(value);
-}
-
-/** Parse one authoritative server status payload. */
-export function parseDaemonServerStatus(value: unknown): DaemonServerStatus {
-	return status(value);
+/** Stable text form of a scope, for keys and display. */
+export function scopeKey(scope: UnitScope): string {
+	if (scope.kind === "global") return "global";
+	return scope.kind === "project" ? `project:${scope.dir}` : `session:${scope.id}`;
 }

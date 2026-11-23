@@ -19,7 +19,7 @@ import { Agent } from "@oh-my-pi/pi-agent-core";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
-import { HostedTerminal } from "../src/daemon/terminal-bridge";
+import { HostedTerminal } from "../src/session-daemon/terminal-bridge";
 import { Composer } from "@oh-my-pi/pi-tui/prompt/composer";
 import { InteractiveMode } from "../src/modes/interactive-mode";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";

@@ -1,5 +1,5 @@
 import { statSync } from "node:fs";
-import "../../src/launch/broker";
+import "../../src/daemon/server";
 
 const paths = Object.keys(require.cache)
 	.filter(modulePath => modulePath.replaceAll("\\", "/").includes("/packages/utils/src/vterm"))

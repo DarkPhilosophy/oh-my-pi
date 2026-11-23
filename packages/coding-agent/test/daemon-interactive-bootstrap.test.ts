@@ -4,8 +4,8 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { commands } from "../src/cli-commands";
-import { daemonBuildStamp } from "../src/daemon/build-stamp";
-import { createDaemonClient } from "../src/daemon/client";
+import { daemonBuildStamp } from "../src/session-daemon/build-stamp";
+import { createDaemonClient } from "../src/session-daemon/client";
 import {
 	bootstrapDaemonInteractive,
 	type DaemonInteractiveBootstrapOptions,
@@ -13,9 +13,9 @@ import {
 	isDaemonModeOptedIn,
 	isDefaultInteractiveArgv,
 	resolveDaemonInteractiveResume,
-} from "../src/daemon/interactive-bootstrap";
-import { isDaemonControlArgv } from "../src/daemon/interactive-route";
-import { DaemonServer } from "../src/daemon/server";
+} from "../src/session-daemon/interactive-bootstrap";
+import { isDaemonControlArgv } from "../src/session-daemon/interactive-route";
+import { DaemonServer } from "../src/session-daemon/server";
 import type { RpcSessionState } from "../src/modes/rpc/rpc-types";
 import * as sessionListing from "../src/session/session-listing";
 

@@ -6,8 +6,8 @@
 //
 // argv: <runtimeDir> <token>
 // stdout: "READY <endpoint>\n" once the listener is bound.
-import { DaemonServer } from "../../src/daemon/server";
-import type { DaemonSessionRuntime, DaemonSessionSnapshot } from "../../src/daemon/session-runtime";
+import { DaemonServer } from "../../src/session-daemon/server";
+import type { DaemonSessionRuntime, DaemonSessionSnapshot } from "../../src/session-daemon/session-runtime";
 import type { AgentSessionEventListener } from "../../src/session/agent-session";
 
 const [runtimeDir, token] = Bun.argv.slice(2);

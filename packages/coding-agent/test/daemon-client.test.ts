@@ -4,15 +4,15 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { runLifecycle } from "../src/commands/daemon";
-import { DaemonClient, type DaemonConnectionSnapshot } from "../src/daemon/client";
-import { daemonRuntimeDir } from "../src/daemon/paths";
+import { DaemonClient, type DaemonConnectionSnapshot } from "../src/session-daemon/client";
+import { daemonRuntimeDir } from "../src/session-daemon/paths";
 import {
 	DAEMON_PROTOCOL_MAJOR,
 	type DaemonHelloOk,
 	type DaemonResponse,
 	type DaemonShard,
 	encodeDaemonFrame,
-} from "../src/daemon/protocol";
+} from "../src/session-daemon/protocol";
 
 const shard: DaemonShard = { profile: "work" };
 

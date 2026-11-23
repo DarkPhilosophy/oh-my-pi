@@ -183,7 +183,7 @@ it.each(["box", "pi", "claude"])(
 		expect(viewport.join("\n")).not.toContain("completion-only");
 		const footerRow = viewport.findIndex(line => line.includes("EXTENSION BELOW INPUT"));
 		expect(footerRow).toBeGreaterThan(0);
-		const editorRows = editor.render(80, true);
+		const editorRows = editor.render(80);
 		const inputRow = editorRows.findIndex(line => line.includes(CURSOR_MARKER));
 		const screenInputRow = footerRow - editorRows.length + inputRow;
 		expect(viewport[screenInputRow]).toContain("Search model");

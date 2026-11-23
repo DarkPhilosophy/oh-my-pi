@@ -6,8 +6,8 @@
  * caller can verify ordered delivery resumes afterwards.
  */
 import type { AgentSessionEventListener } from "../../src/session/agent-session";
-import type { DaemonSessionRuntime } from "../../src/daemon/session-runtime";
-import { runDaemonSessionWorker } from "../../src/daemon/session-worker";
+import type { DaemonSessionRuntime } from "../../src/session-daemon/session-runtime";
+import { runDaemonSessionWorker } from "../../src/session-daemon/session-worker";
 
 type FixtureCommand =
 	| { type: "block"; ms: number }

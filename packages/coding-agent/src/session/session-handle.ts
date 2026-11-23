@@ -2,13 +2,13 @@ import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { isSessionSettled } from "./session-settle";
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "../session-daemon/client";
 import {
 	type DaemonEvent,
 	type DaemonEventDelivery,
 	type DaemonSnapshotFrame,
 	decodeDaemonSnapshotChunks,
-} from "../daemon/protocol";
+} from "../session-daemon/protocol";
 import type { BashResult } from "../exec/bash-executor";
 import type {
 	RpcAvailableSlashCommand,
@@ -32,7 +32,6 @@ import { calculateTokensPerSecond } from "../utils/token-rate";
 import type {
 	AgentSession,
 	AgentSessionEvent,
-	HandoffResult,
 	ModelCycleResult,
 	QueueMode,
 	SessionStats,
@@ -347,8 +346,8 @@ export class LocalSessionHandle implements SessionHandle {
 		if (!(await this.#session.setSessionName(name, "user"))) throw new Error("Session name cannot be empty");
 	}
 	async handoff(customInstructions?: string): Promise<{ savedPath?: string } | null> {
-		const result: HandoffResult | undefined = await this.#session.handoff(customInstructions);
-		return result ? { savedPath: result.savedPath } : null;
+		await this.#session.compact(customInstructions, { mode: "handoff" });
+		return {};
 	}
 	getMessages(): Promise<unknown[]> {
 		return Promise.resolve(this.#session.messages);

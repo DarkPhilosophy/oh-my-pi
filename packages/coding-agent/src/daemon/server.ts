@@ -1,1398 +1,559 @@
-import * as crypto from "node:crypto";
+/**
+ * The single per-user omp daemon process (`__omp_worker_daemon`): one
+ * listener, hello/token auth, control-op dispatch into the {@link UnitTable},
+ * raw tunnels after `attach`, board/completion fan-out, idle exit, and in-place
+ * re-exec into a newer client's build on `upgrade`.
+ */
 import * as fs from "node:fs/promises";
-import * as net from "node:net";
-import * as path from "node:path";
-import type { AuthStorage } from "@oh-my-pi/pi-ai";
-import { getActiveProfile, logger, popLoopPhase, postmortem, pushLoopPhase, VERSION } from "@oh-my-pi/pi-utils";
-import { ModelRegistry } from "../config/model-registry";
-import { MCPManagerPool } from "../mcp";
-import { type CreateAgentSessionOptions, discoverAuthStorage } from "../sdk";
-import { daemonBuildStamp } from "./build-stamp";
-import { daemonEndpoint, daemonRuntimeDir, ensureDaemonRuntimeDir, readOrCreateDaemonToken } from "./paths";
+import { execReplace, FileLock, type IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
+import { isEnoent, isRecord, logger, postmortem, setProcessName } from "@oh-my-pi/pi-utils";
+import { daemonBuildId } from "./build";
+import { isSameProcess, processStartTime } from "./children";
+import type { ModuleClient, ModuleTunnel } from "./module";
+import { DAEMON_MODULES } from "./modules";
 import {
-	DAEMON_MAX_FRAME_BYTES,
-	DAEMON_PROTOCOL_MAJOR,
-	type DaemonErrorCode,
-	type DaemonFrame,
+	daemonDbPath,
+	daemonDir,
+	daemonEndpoint,
+	daemonHandoverPath,
+	daemonLockPath,
+	daemonTcpAddress,
+	daemonTokenPath,
+} from "./paths";
+import {
+	compareDaemonBuilds,
+	DAEMON_PROTOCOL_VERSION,
+	DAEMON_RESUME_ENV,
+	DAEMON_WORKER_ARG,
+	type DaemonEvent,
 	type DaemonHello,
-	type DaemonOperation,
-	DaemonProtocolError,
+	type DaemonOp,
 	type DaemonRequest,
-	type DaemonServerStatus,
-	decodeDaemonFrame,
-	encodeDaemonFrame,
+	type DaemonResults,
+	type DaemonWelcome,
 } from "./protocol";
-import { DaemonSessionRegistry, RegistryError } from "./session-registry";
-import { createWorkerSessionRuntime } from "./session-worker";
-import {
-	createAgentSessionRuntime,
-	type DaemonSessionRuntimeFactory,
-	type HostedServerControls,
-} from "./session-runtime";
-import { formatDaemonSessions } from "./session-display";
-import type { DaemonProfile } from "./status";
+import { DaemonStore } from "./store";
+import { type UnitConnection, UnitTable } from "./units";
 
-const DEFAULT_MAX_CLIENTS = 64;
-const MAX_CONNECTION_QUEUE_BYTES = 8 * DAEMON_MAX_FRAME_BYTES;
-const MAX_DRAIN_WRITE_BYTES = DAEMON_MAX_FRAME_BYTES;
-const OWNER_FILE = "daemon.owner";
-/** How long a contender waits out a live-but-unbound owner (starting or draining). */
-const OWNER_LEASE_WAIT_MS = 10_000;
-const DEFAULT_IDLE_SHUTDOWN_GRACE_MS = 30_000;
-const TAKEOVER_FILE = "daemon.takeover";
-const SKIP_DISPATCH = Symbol("skip daemon dispatch");
-class DaemonEndpointOwnedError extends Error {}
+/** Grace after the last connection closes (and no unit holds the daemon) before it exits. */
+const IDLE_EXIT_GRACE_MS = 3_000;
+/** Control lines carry whole launch environments; tunnels are unframed. */
+const MAX_FRAME_BYTES = 16 * 1024 * 1024;
+const LISTEN_OPTIONS = { framing: "lines", maxFrameBytes: MAX_FRAME_BYTES } as const;
+/** How long a re-exec'd image (or one whose exec failed) retries for the lock a stepping-aside daemon briefly holds. */
+const LOCK_HANDOVER_TIMEOUT_MS = 10_000;
+/** A handover record older than this is stale even when its pid is alive. */
+const HANDOVER_MAX_AGE_MS = 60_000;
 
-type PendingWrite = {
-	data: string;
-	bytes: number;
-};
-
-type Connection = {
-	socket: net.Socket;
-	buffer: string;
-	authenticated: boolean;
-	attachments: Set<string>;
-	requestIds: Set<string>;
-	provisionalSessions: Set<string>;
-	closed: boolean;
-	generation: number;
-	outboundQueue: PendingWrite[];
-	outboundQueueIndex: number;
-	outboundQueueBytes: number;
-	waitingForDrain: boolean;
-	drainWaiters: Set<() => void>;
-	attachmentSendQueueBytes: number;
-	attachmentSendQueue: Promise<void>;
-};
-
-type DaemonOwnerLease = {
-	pid: number;
-	daemonId: string;
-	startedAt: number;
-};
-type DaemonOwnerIdentity = "match" | "mismatch" | "unknown";
-
-export type DaemonServerOptions = {
-	profile: DaemonProfile;
-	runtimeDir?: string;
-	endpoint?: string;
-	token?: string;
-	daemonId?: string;
-	serverVersion?: string;
-	/** Build pairing identity override (tests); defaults to daemonBuildStamp(). */
-	buildStamp?: string;
-	/** Lease patience override (tests); defaults to OWNER_LEASE_WAIT_MS. */
-	ownerLeaseWaitMs?: number;
-	/** Grace period before an unconnected, session-free daemon exits. */
-	idleShutdownGraceMs?: number;
-	/** Process identity override for isolated owner-takeover tests. */
-	ownerProcessVerifier?: (
-		owner: Readonly<{ pid: number; daemonId: string; startedAt: number }>,
-	) => boolean | undefined | Promise<boolean | undefined>;
-	runtimeFactory?: DaemonSessionRuntimeFactory;
-	/**
-	 * Where hosted sessions run. `worker` (default) gives every session its own
-	 * thread so a stalled session cannot freeze other clients; `inline` keeps
-	 * the historical single-loop hosting. Injected `runtimeFactory` is always inline.
-	 */
-	sessionIsolation?: "worker" | "inline";
-	registry?: DaemonSessionRegistry;
-	now?: () => number;
-	maxClients?: number;
-	sessionDir?: string;
-};
-
-export type DaemonShutdownResult = {
-	shutdown: boolean;
-	blockers: Array<"clients" | "sessions" | "protected_jobs">;
-};
-
-function unknownErrorMessage(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
-}
-
-function errorCode(error: unknown): DaemonErrorCode {
-	if (error instanceof RegistryError) return error.code;
-	if (error instanceof DaemonProtocolError) return error.code;
-	return "internal";
-}
-
-function requestIdOf(value: unknown): string | undefined {
-	if (typeof value !== "object" || value === null || Array.isArray(value) || !("requestId" in value)) return undefined;
-	const requestId = value.requestId;
-	return typeof requestId === "string" && requestId.length > 0 ? requestId : undefined;
-}
-
-function constantTimeTokenEquals(expected: string, provided: string): boolean {
-	const left = Buffer.from(expected, "utf8");
-	const right = Buffer.from(provided, "utf8");
-	return left.length === right.length && crypto.timingSafeEqual(left, right);
-}
-
-function frameType(value: unknown): string | undefined {
-	if (typeof value !== "object" || value === null || Array.isArray(value) || !("type" in value)) return undefined;
-	const type = value.type;
-	return typeof type === "string" ? type : undefined;
-}
-
-function attachmentFrameBytes(frame: unknown): number {
-	if (
-		typeof frame === "object" &&
-		frame !== null &&
-		!Array.isArray(frame) &&
-		"event" in frame &&
-		typeof frame.event === "object" &&
-		frame.event !== null &&
-		!Array.isArray(frame.event) &&
-		"type" in frame.event &&
-		frame.event.type === "terminal_output" &&
-		"data" in frame.event &&
-		typeof frame.event.data === "string"
-	)
-		return Buffer.byteLength(frame.event.data, "utf8");
-	return 1024;
-}
-
-function frameSeq(value: unknown): number | undefined {
-	if (typeof value !== "object" || value === null || Array.isArray(value) || !("seq" in value)) return undefined;
-	const seq = value.seq;
-	return typeof seq === "number" && Number.isInteger(seq) ? seq : undefined;
-}
-
-/** Authenticated per-profile Unix socket daemon. */
-export class DaemonServer {
-	readonly profile: DaemonProfile;
-	readonly #runtimeDirOverride: string | undefined;
-	readonly #endpointOverride: string | undefined;
-	readonly #tokenOverride: string | undefined;
-	readonly #daemonId: string;
-	readonly #serverVersion: string;
-	readonly #buildStampOverride: string | undefined;
-	#buildStamp: string | undefined;
-	readonly #runtimeFactory: DaemonSessionRuntimeFactory;
-	readonly #registryOverride: DaemonSessionRegistry | undefined;
-	readonly #ownerLeaseWaitMs: number;
-	readonly #idleShutdownGraceMs: number;
-	readonly #ownerProcessVerifier:
-		| ((owner: Readonly<DaemonOwnerLease>) => boolean | undefined | Promise<boolean | undefined>)
-		| undefined;
-	readonly #now: () => number;
-	readonly #maxClients: number;
-	readonly #sessionIsolation: "worker" | "inline" | undefined;
-	readonly #sessionDir: string | undefined;
-	readonly #usesDefaultRuntimeFactory: boolean;
-	readonly #startedAt: number;
-	readonly #connections = new Set<Connection>();
-	readonly #provisionalSessionOwners = new Map<string, Connection>();
-	/**
-	 * Every accepted kernel socket, including pre-handshake and half-closed
-	 * ones already released from #connections. net.Server.close() waits for
-	 * ALL of them; shutdown destroys the set so one lingering peer cannot
-	 * park the daemon exit forever.
-	 */
-	readonly #rawSockets = new Set<net.Socket>();
-	/** Per-session serialization chains for lifecycle ops (see {@link #serializationKey}). */
-	#lifecycleQueues = new Map<string, Promise<void>>();
-	/** Every in-flight lifecycle op; shutdown drains these before registry dispose. */
-	#inflightLifecycle = new Set<Promise<unknown>>();
-	#registry: DaemonSessionRegistry | undefined;
-	#server: net.Server | undefined;
-	#runtimeDir: string | undefined;
-	#endpoint: string | undefined;
-	#ownsEndpoint = false;
-	#token: string | undefined;
+/** Daemon side of one tunnelled connection. */
+class ConnectionTunnel implements ModuleTunnel {
+	readonly client: ModuleClient;
+	readonly #connection: IpcConnection;
+	#pending: Uint8Array[] = [];
+	#onData: ((chunk: Uint8Array) => void) | undefined;
+	#onClose: (() => void) | undefined;
 	#closed = false;
-	#ownerHandle: fs.FileHandle | undefined;
-	#ownerPath: string | undefined;
-	#postmortemCancel: (() => void) | undefined;
-	#shutdownPromise: Promise<DaemonShutdownResult> | undefined;
-	#sharedAuthStorage: AuthStorage | undefined;
-	#sharedMcpManagerPool: MCPManagerPool | undefined;
-	#sessionBaseOptions: CreateAgentSessionOptions | undefined;
-	readonly #runtimeReady = Promise.withResolvers<void>();
-	#runPromise: Promise<this> | undefined;
-	#idleShutdownTimer: NodeJS.Timeout | undefined;
 
-	constructor(options: DaemonServerOptions) {
-		this.profile = options.profile;
-		this.#runtimeDirOverride = options.runtimeDir;
-		this.#endpointOverride = options.endpoint;
-		this.#tokenOverride = options.token;
-		this.#daemonId = options.daemonId ?? crypto.randomUUID();
-		this.#serverVersion = options.serverVersion ?? VERSION;
-		this.#buildStampOverride = options.buildStamp;
-		this.#ownerLeaseWaitMs =
-			Number.isFinite(options.ownerLeaseWaitMs) && options.ownerLeaseWaitMs! >= 1
-				? Math.floor(options.ownerLeaseWaitMs!)
-				: OWNER_LEASE_WAIT_MS;
-		this.#idleShutdownGraceMs =
-			Number.isFinite(options.idleShutdownGraceMs) && options.idleShutdownGraceMs! >= 0
-				? Math.floor(options.idleShutdownGraceMs!)
-				: DEFAULT_IDLE_SHUTDOWN_GRACE_MS;
-		this.#ownerProcessVerifier = options.ownerProcessVerifier;
-		this.#runtimeFactory = options.runtimeFactory ?? createAgentSessionRuntime;
-		this.#usesDefaultRuntimeFactory = options.runtimeFactory === undefined;
-		this.#registryOverride = options.registry;
-		this.#now = options.now ?? Date.now;
-		this.#sessionIsolation = options.sessionIsolation;
-		this.#maxClients = Math.max(1, Math.trunc(options.maxClients ?? DEFAULT_MAX_CLIENTS));
-		this.#sessionDir = options.sessionDir;
-		this.#startedAt = this.#now();
+	constructor(client: ModuleClient, connection: IpcConnection) {
+		this.client = client;
+		this.#connection = connection;
 	}
 
-	get registry(): DaemonSessionRegistry {
-		if (!this.#registry) throw new Error("daemon server is not running");
-		return this.#registry;
+	push(chunk: Uint8Array): void {
+		if (this.#onData) this.#onData(chunk);
+		else this.#pending.push(chunk);
 	}
 
-	get endpoint(): string | undefined {
-		return this.#endpoint;
+	ended(): void {
+		if (this.#closed) return;
+		this.#closed = true;
+		this.#onClose?.();
 	}
 
-	get token(): string | undefined {
-		return this.#token;
+	send(data: string | Uint8Array): boolean {
+		return this.#connection.send(data);
+	}
+
+	drained(): Promise<void> {
+		return this.#connection.drained();
+	}
+
+	start(onData: (chunk: Uint8Array) => void, onClose: () => void): void {
+		if (this.#onData) throw new Error("Tunnel already started");
+		this.#onData = onData;
+		this.#onClose = onClose;
+		const pending = this.#pending;
+		this.#pending = [];
+		for (const chunk of pending) onData(chunk);
+		if (this.#closed) onClose();
+	}
+
+	close(): void {
+		this.#connection.end();
+		// The peer may keep its write half open; the unit's close handler must not wait for it.
+		queueMicrotask(() => this.ended());
+	}
+}
+
+/** One accepted connection. */
+class DaemonConnection implements UnitConnection {
+	readonly connection: IpcConnection;
+	client: ModuleClient;
+	hello: DaemonHello | undefined;
+	/** Set once the connection became a tunnel; control lines are no longer read or written. */
+	tunnel: ConnectionTunnel | undefined;
+	readonly inFlight = new Map<string, AbortController>();
+
+	constructor(connection: IpcConnection) {
+		this.connection = connection;
+		this.client = { connectionId: crypto.randomUUID(), pid: 0, build: "" };
 	}
 
 	get closed(): boolean {
-		return this.#closed;
+		return this.connection.closed;
 	}
 
-	/** Start listening after runtime/token/socket permissions are established. */
-	async run(): Promise<this> {
-		this.#runPromise ??= this.#start();
-		return this.#runPromise;
-	}
-
-	async #start(): Promise<this> {
-		this.#runtimeDir = this.#runtimeDirOverride ?? daemonRuntimeDir();
-		this.#endpoint = this.#endpointOverride ?? daemonEndpoint(this.#runtimeDir);
-		await ensureDaemonRuntimeDir(this.#runtimeDir);
-		this.#token = this.#tokenOverride ?? (await readOrCreateDaemonToken(this.#runtimeDir));
-		await this.#acquireOwnerLease();
-		try {
-			// The pairing identity MUST exist before the socket accepts a single
-			// `hello`: `hello_ok` omits an unset stamp, and a client that reads no
-			// stamp classifies this daemon as a pre-pairing build and shuts it
-			// down — including the replacement it just spawned itself, which is a
-			// `connect ENOENT` loop until the client's start deadline expires.
-			this.#buildStamp = this.#buildStampOverride ?? (await daemonBuildStamp());
-			for (;;) {
-				const server = net.createServer(socket => this.#accept(socket));
-				server.on("error", error => logger.error("Daemon server error", { error: unknownErrorMessage(error) }));
-				this.#server = server;
-				const listening = Promise.withResolvers<void>();
-				const onError = (error: Error): void => listening.reject(error);
-				server.once("error", onError);
-				server.listen(this.#endpoint, () => {
-					server.off("error", onError);
-					listening.resolve();
-				});
-				try {
-					await listening.promise;
-					this.#ownsEndpoint = true;
-					break;
-				} catch (error) {
-					server.off("error", onError);
-					this.#server = undefined;
-					if (error instanceof Error && "code" in error && error.code === "EADDRINUSE") {
-						if (await this.#probeEndpoint())
-							throw new DaemonEndpointOwnedError(`daemon endpoint is already owned: ${this.#endpoint}`);
-						await fs.rm(this.#endpoint, { force: true });
-						continue;
-					}
-					throw error;
-				}
-			}
-			await fs.chmod(this.#endpoint, 0o600);
-			this.#postmortemCancel = postmortem.register("daemon-server", async () => {
-				await this.shutdown(true);
-			});
-
-			if (this.#usesDefaultRuntimeFactory) {
-				this.#sharedAuthStorage = await discoverAuthStorage();
-				const modelRegistry = new ModelRegistry(this.#sharedAuthStorage);
-				this.#sharedMcpManagerPool = new MCPManagerPool();
-				this.#sessionBaseOptions = {
-					authStorage: this.#sharedAuthStorage,
-					modelRegistry,
-					mcpManagerPool: this.#sharedMcpManagerPool,
-				};
-			}
-			const baseRuntimeFactory: DaemonSessionRuntimeFactory = this.#usesDefaultRuntimeFactory
-				? options => this.#runtimeFactory({ ...options, baseOptions: this.#sessionBaseOptions })
-				: this.#runtimeFactory;
-			const serverControls: HostedServerControls = {
-				getSnapshot: () => ({ ...this.status(), state: "connected" }),
-				sessions: () => formatDaemonSessions(this.registry.list()),
-				stop: force => this.requestShutdownFromControl(force === true, "terminate"),
-				kill: force => this.requestShutdownFromControl(force === true, "terminate"),
-				refresh: force => this.requestShutdownFromControl(force === true, "replace"),
-			};
-			const isolateSessions = this.#usesDefaultRuntimeFactory && this.#sessionIsolation !== "inline";
-			const runtimeFactory: DaemonSessionRuntimeFactory = options =>
-				isolateSessions
-					? createWorkerSessionRuntime({ ...options, serverControls })
-					: baseRuntimeFactory({ ...options, serverControls });
-			this.#registry =
-				this.#registryOverride ??
-				new DaemonSessionRegistry({
-					runtimeFactory,
-					sessionDir: this.#sessionDir,
-				});
-			this.#runtimeReady.resolve();
-			this.#scheduleIdleShutdown();
-			return this;
-		} catch (error) {
-			this.#closed = true;
-			for (const socket of this.#rawSockets) socket.destroy();
-			const server = this.#server;
-			this.#server = undefined;
-			if (server) {
-				const closed = Promise.withResolvers<void>();
-				server.close(() => closed.resolve());
-				await closed.promise;
-			}
-			this.#postmortemCancel?.();
-			this.#postmortemCancel = undefined;
-			if (this.#ownsEndpoint && (await this.#ownsCurrentLease()) && this.#endpoint) {
-				await fs.rm(this.#endpoint, { force: true });
-				this.#ownsEndpoint = false;
-			}
-			await this.#disposeSharedResources();
-			await this.#releaseOwnerLease();
-			throw error;
-		}
-	}
-	async #acquireOwnerLease(): Promise<void> {
-		const ownerPath = path.join(this.#runtimeDir!, OWNER_FILE);
-		this.#ownerPath = ownerPath;
-		// A live owner without a responsive endpoint is initially transient: it
-		// may still be starting or draining. Every stale-owner mutation is
-		// serialized by an owner-generation-specific takeover lease.
-		const deadline = Date.now() + this.#ownerLeaseWaitMs;
-		for (;;) {
-			try {
-				const handle = await fs.open(ownerPath, "wx", 0o600);
-				await handle.writeFile(
-					JSON.stringify({ pid: process.pid, daemonId: this.#daemonId, startedAt: this.#startedAt }),
-					"utf8",
-				);
-				this.#ownerHandle = handle;
-				return;
-			} catch (error) {
-				const code = error instanceof Error && "code" in error ? error.code : undefined;
-				if (code !== "EEXIST") throw error;
-				if (await this.#probeEndpoint())
-					throw new DaemonEndpointOwnedError(`daemon endpoint is already owned: ${this.#endpoint}`);
-				const owner = await this.#readOwnerLease(ownerPath);
-				const outcome = await this.#takeOverUnresponsiveOwner(ownerPath, owner, Date.now() >= deadline);
-				if (outcome === "owned") return;
-				if (outcome === "unsafe")
-					throw new Error(`daemon owner is still starting or draining; replacement is unsafe: ${this.#endpoint}`);
-				await Bun.sleep(100);
-			}
-		}
-	}
-
-	async #takeOverUnresponsiveOwner(
-		ownerPath: string,
-		expectedOwner: DaemonOwnerLease | undefined,
-		replaceLiveOwner: boolean,
-	): Promise<"owned" | "waiting" | "unsafe"> {
-		const generation = expectedOwner?.daemonId ?? "invalid";
-		const takeoverPath = path.join(this.#runtimeDir!, `${TAKEOVER_FILE}.${generation}`);
-		let takeoverHandle: fs.FileHandle;
-		try {
-			takeoverHandle = await fs.open(takeoverPath, "wx", 0o600);
-			await takeoverHandle.writeFile(
-				JSON.stringify({ pid: process.pid, daemonId: this.#daemonId, startedAt: this.#startedAt }),
-				"utf8",
-			);
-		} catch (error) {
-			const code = error instanceof Error && "code" in error ? error.code : undefined;
-			if (code !== "EEXIST") throw error;
-			const contender = await this.#readOwnerLease(takeoverPath);
-			if (!contender) return "waiting";
-			const contenderAlive = this.#processAlive(contender.pid);
-			const contenderIdentity = contenderAlive ? await this.#ownerProcessIdentity(contender) : "mismatch";
-			if (contenderAlive && contenderIdentity !== "mismatch") return "waiting";
-			const current = await this.#readOwnerLease(takeoverPath);
-			if (
-				current?.pid === contender.pid &&
-				current.daemonId === contender.daemonId &&
-				current.startedAt === contender.startedAt
-			) {
-				await fs.rm(takeoverPath, { force: true });
-			}
-			return "waiting";
-		}
-		try {
-			if (await this.#probeEndpoint()) return "waiting";
-			const owner = await this.#readOwnerLease(ownerPath);
-			if (expectedOwner && (owner?.pid !== expectedOwner.pid || owner.daemonId !== expectedOwner.daemonId)) {
-				return "waiting";
-			}
-			if (!expectedOwner && owner) return "waiting";
-			if (owner && this.#processAlive(owner.pid)) {
-				if (!replaceLiveOwner) return "waiting";
-				const identity = await this.#ownerProcessIdentity(owner);
-				// Once the endpoint has remained unresponsive for the complete
-				// lease grace period, a verified daemon owner is wedged. Kill
-				// that exact process before reclaiming its lease; unlinking a
-				// live owner's files would let two daemons mutate shared state.
-				if (identity === "match" && owner.pid !== process.pid) {
-					process.kill(owner.pid, "SIGKILL");
-					for (let attempts = 0; attempts < 50 && this.#processAlive(owner.pid); attempts++) {
-						await Bun.sleep(20);
-					}
-					if (this.#processAlive(owner.pid)) return "unsafe";
-				} else if (identity !== "mismatch") {
-					return "unsafe";
-				}
-			}
-			const current = await this.#readOwnerLease(ownerPath);
-			if (
-				(owner === undefined && current === undefined) ||
-				(owner !== undefined && current?.pid === owner.pid && current.daemonId === owner.daemonId)
-			) {
-				await fs.rm(ownerPath, { force: true });
-			} else {
-				return "waiting";
-			}
-			try {
-				const handle = await fs.open(ownerPath, "wx", 0o600);
-				await handle.writeFile(
-					JSON.stringify({ pid: process.pid, daemonId: this.#daemonId, startedAt: this.#startedAt }),
-					"utf8",
-				);
-				this.#ownerHandle = handle;
-				return "owned";
-			} catch (error) {
-				const code = error instanceof Error && "code" in error ? error.code : undefined;
-				if (code === "EEXIST") return "waiting";
-				throw error;
-			}
-		} finally {
-			await takeoverHandle.close().catch(() => undefined);
-			await fs.rm(takeoverPath, { force: true });
-		}
-	}
-
-	async #readOwnerLease(ownerPath: string): Promise<DaemonOwnerLease | undefined> {
-		try {
-			const owner = JSON.parse(await Bun.file(ownerPath).text()) as Partial<DaemonOwnerLease>;
-			if (
-				typeof owner.pid !== "number" ||
-				!Number.isInteger(owner.pid) ||
-				owner.pid <= 0 ||
-				typeof owner.daemonId !== "string" ||
-				owner.daemonId.length === 0 ||
-				typeof owner.startedAt !== "number" ||
-				!Number.isFinite(owner.startedAt)
-			) {
-				return undefined;
-			}
-			return { pid: owner.pid, daemonId: owner.daemonId, startedAt: owner.startedAt };
-		} catch {
-			return undefined;
-		}
-	}
-
-	#processAlive(pid: number): boolean {
-		try {
-			process.kill(pid, 0);
-			return true;
-		} catch (error) {
-			const code = error instanceof Error && "code" in error ? error.code : undefined;
-			return code !== "ESRCH";
-		}
-	}
-
-	async #ownerProcessIdentity(owner: DaemonOwnerLease): Promise<DaemonOwnerIdentity> {
-		if (this.#ownerProcessVerifier) {
-			const matches = await this.#ownerProcessVerifier(owner);
-			return matches === undefined ? "unknown" : matches ? "match" : "mismatch";
-		}
-		if (process.platform !== "linux") return "unknown";
-		try {
-			const [processStat, commandLine] = await Promise.all([
-				fs.stat(`/proc/${owner.pid}`),
-				Bun.file(`/proc/${owner.pid}/cmdline`).text(),
-			]);
-			// A recycled PID belongs to a process created after this lease. The
-			// proc directory ctime is the process creation time on Linux. The
-			// worker selector additionally distinguishes an OMP daemon host from
-			// an unrelated process that later inherited the same PID.
-			if (processStat.ctimeMs > owner.startedAt + 1_000) return "mismatch";
-			return commandLine.split("\0").includes("__omp_worker_daemon_server") ? "match" : "mismatch";
-		} catch {
-			return "unknown";
-		}
-	}
-
-	async #ownsCurrentLease(): Promise<boolean> {
-		if (!this.#ownerPath) return false;
-		const owner = await this.#readOwnerLease(this.#ownerPath);
-		return owner?.pid === process.pid && owner.daemonId === this.#daemonId;
-	}
-
-	async #probeEndpoint(): Promise<boolean> {
-		const endpoint = this.#endpoint;
-		const token = this.#token;
-		if (!endpoint || !token) return false;
-		const { promise, resolve } = Promise.withResolvers<boolean>();
-		const socket = net.createConnection({ path: endpoint });
-		let buffer = "";
-		let settled = false;
-		const finish = (healthy: boolean): void => {
-			if (settled) return;
-			settled = true;
-			socket.destroy();
-			resolve(healthy);
-		};
-		const timer = setTimeout(() => finish(false), 250);
-		socket.setEncoding("utf8");
-		socket.on("connect", () => {
-			socket.write(
-				encodeDaemonFrame({
-					v: DAEMON_PROTOCOL_MAJOR,
-					tag: "hello",
-					requestId: `probe-${this.#daemonId}`,
-					profile: this.profile,
-					token,
-				}),
-			);
-		});
-		socket.on("data", chunk => {
-			buffer += String(chunk);
-			const newline = buffer.indexOf("\n");
-			if (newline < 0) return;
-			clearTimeout(timer);
-			try {
-				const frame = decodeDaemonFrame(buffer.slice(0, newline));
-				finish(frame.tag === "hello_ok");
-			} catch {
-				finish(false);
-			}
-		});
-		socket.once("error", () => {
-			clearTimeout(timer);
-			finish(false);
-		});
-		socket.once("close", () => {
-			clearTimeout(timer);
-			finish(false);
-		});
-		return promise;
-	}
-
-	async #releaseOwnerLease(): Promise<void> {
-		const handle = this.#ownerHandle;
-		const ownerPath = this.#ownerPath;
-		this.#ownerHandle = undefined;
-		this.#ownerPath = undefined;
-		if (!handle || !ownerPath) return;
-		await handle.close().catch(() => undefined);
-		try {
-			const owner = JSON.parse(await Bun.file(ownerPath).text()) as { daemonId?: unknown };
-			if (owner.daemonId === this.#daemonId) await fs.rm(ownerPath, { force: true });
-		} catch {
-			// A stale-owner contender or external cleanup may already have removed it.
-		}
-	}
-
-	status(): DaemonServerStatus {
-		const counts = this.#registry?.status() ?? {
-			sessionCount: 0,
-			activeSessionCount: 0,
-			idleSessionCount: 0,
-			attachmentCount: 0,
-			protectedJobCount: 0,
-		};
-		return {
-			daemonId: this.#daemonId,
-			serverVersion: this.#serverVersion,
-			protocolVersion: DAEMON_PROTOCOL_MAJOR,
-			shard: {
-				profile: this.profile,
-			},
-			sessionCount: counts.sessionCount,
-			activeSessionCount: counts.activeSessionCount,
-			idleSessionCount: counts.idleSessionCount,
-			attachmentCount: counts.attachmentCount,
-			connectionCount: this.#connections.size,
-			protectedJobCount: counts.protectedJobCount,
-			pid: process.pid,
-			...(this.#endpoint === undefined ? {} : { socketPath: this.#endpoint }),
-			uptimeMs: Math.max(0, this.#now() - this.#startedAt),
-			...(this.#buildStamp === undefined ? {} : { buildStamp: this.#buildStamp }),
-		};
-	}
-
-	idleShutdownEligible(): boolean {
-		return (
-			this.#connections.size === 0 &&
-			this.#inflightLifecycle.size === 0 &&
-			!this.#registry?.hasLiveSessions &&
-			(this.#registry?.protectedJobCount ?? 0) === 0
-		);
-	}
-
-	#cancelIdleShutdown(): void {
-		if (this.#idleShutdownTimer === undefined) return;
-		clearTimeout(this.#idleShutdownTimer);
-		this.#idleShutdownTimer = undefined;
-	}
-
-	#scheduleIdleShutdown(): void {
-		if (this.#closed || this.#connections.size > 0 || this.#idleShutdownTimer !== undefined) return;
-		this.#idleShutdownTimer = setTimeout(() => {
-			this.#idleShutdownTimer = undefined;
-			if (this.#closed || this.#connections.size > 0) return;
-			if (this.idleShutdownEligible()) {
-				void this.shutdown(true).catch(error => {
-					logger.error("Daemon idle shutdown failed", { error: unknownErrorMessage(error) });
-				});
-				return;
-			}
-			// Parked sessions and protected jobs can outlive their last client.
-			// Recheck after another grace period so the daemon exits once they
-			// settle without requiring a new client to kick the lifecycle.
-			this.#scheduleIdleShutdown();
-		}, this.#idleShutdownGraceMs);
-	}
-
-	async #disposeSharedResources(): Promise<void> {
-		const mcpManagerPool = this.#sharedMcpManagerPool;
-		const authStorage = this.#sharedAuthStorage;
-		this.#sharedMcpManagerPool = undefined;
-		this.#sharedAuthStorage = undefined;
-		this.#sessionBaseOptions = undefined;
-		try {
-			await mcpManagerPool?.dispose();
-		} finally {
-			authStorage?.close();
-		}
-	}
-
-	/** Request lifecycle shutdown from a hosted slash command.
-	 *
-	 * The slash handler runs inside the daemon, so it cannot use the protocol
-	 * client's special "exclude requester" blocker path. A safe request checks
-	 * active work, then schedules the same forced teardown used by the CLI.
-	 */
-	requestShutdownFromControl(force = false, intent: "terminate" | "replace" = "replace"): DaemonShutdownResult {
-		if (!force && this.#registry?.hasActiveWork) return { shutdown: false, blockers: ["sessions"] };
-		if (!force && (this.#registry?.protectedJobCount ?? 0) > 0)
-			return { shutdown: false, blockers: ["protected_jobs"] };
-		setTimeout(() => {
-			// Re-check at fire time for the safe path: work may have started
-			// between the synchronous precheck and this teardown (TOCTOU). Force
-			// is the operator's explicit bypass and skips the recheck.
-			if (!force && this.#registry?.hasActiveWork) return;
-			if (!force && (this.#registry?.protectedJobCount ?? 0) > 0) return;
-			if (intent === "terminate") this.#registry?.requestClientExit();
-			void this.shutdown(true);
-		}, 0);
-		return { shutdown: true, blockers: [] };
-	}
-
-	async shutdown(force = false): Promise<DaemonShutdownResult> {
-		if (this.#shutdownPromise) return this.#shutdownPromise;
-		const blockers = this.#shutdownBlockers();
-		if (blockers.length > 0 && !force) return { shutdown: false, blockers };
-		this.#cancelIdleShutdown();
-		this.#shutdownPromise = (async () => {
-			this.#closed = true;
-			for (const connection of this.#connections) {
-				connection.socket.destroy();
-				this.#releaseConnection(connection);
-			}
-			// Half-closed or handshake-orphaned sockets may already be out of
-			// #connections while net.Server still counts them; a single lingering
-			// socket parks server.close() — and this shutdown — forever.
-			for (const socket of this.#rawSockets) socket.destroy();
-			try {
-				// Drain in-flight lifecycle ops (bounded): a session_create whose
-				// runtime factory is mid-await would otherwise install into a
-				// disposed registry and leak the runtime.
-				if (this.#inflightLifecycle.size > 0) {
-					await Promise.race([Promise.allSettled(this.#inflightLifecycle), Bun.sleep(5_000)]);
-				}
-				await this.#registry?.dispose();
-				const server = this.#server;
-				this.#server = undefined;
-				if (server) {
-					await new Promise<void>(resolve => {
-						let settled = false;
-						const finish = (): void => {
-							if (settled) return;
-							settled = true;
-							clearTimeout(timer);
-							resolve();
-						};
-						const timer = setTimeout(() => {
-							// Deterministic exit beats a perfect close: destroy
-							// whatever lingers and stop waiting. close() settles
-							// later on its own; nothing awaits it anymore.
-							for (const socket of this.#rawSockets) socket.destroy();
-							finish();
-						}, 2_000);
-						server.close(() => finish());
-					});
-				}
-				if (this.#ownsEndpoint && this.#endpoint && (await this.#ownsCurrentLease())) {
-					await fs.rm(this.#endpoint, { force: true });
-					this.#ownsEndpoint = false;
-				}
-				return { shutdown: true, blockers: [] };
-			} finally {
-				try {
-					await this.#disposeSharedResources();
-				} finally {
-					try {
-						await this.#releaseOwnerLease();
-					} finally {
-						const cancel = this.#postmortemCancel;
-						this.#postmortemCancel = undefined;
-						cancel?.();
-					}
-				}
-			}
-		})();
-		return this.#shutdownPromise;
-	}
-
-	#shutdownBlockers(excluded?: Connection): Array<"clients" | "sessions" | "protected_jobs"> {
-		const blockers: Array<"clients" | "sessions" | "protected_jobs"> = [];
-		if ([...this.#connections].some(connection => connection !== excluded)) blockers.push("clients");
-		// In-flight lifecycle ops count as live sessions: a mid-create session
-		// is about to exist and must not be shut down out from under.
-		if (this.#registry?.hasLiveSessions || this.#inflightLifecycle.size > 0) blockers.push("sessions");
-		if ((this.#registry?.protectedJobCount ?? 0) > 0) blockers.push("protected_jobs");
-		return blockers;
-	}
-
-	#accept(socket: net.Socket): void {
-		this.#cancelIdleShutdown();
-		this.#rawSockets.add(socket);
-		socket.on("close", () => this.#rawSockets.delete(socket));
-		if (this.#closed || this.#connections.size >= this.#maxClients) {
-			socket.destroy();
-			return;
-		}
-		const connection: Connection = {
-			socket,
-			buffer: "",
-			authenticated: false,
-			attachments: new Set(),
-			requestIds: new Set(),
-			provisionalSessions: new Set(),
-			closed: false,
-			generation: 0,
-			outboundQueue: [],
-			outboundQueueIndex: 0,
-			outboundQueueBytes: 0,
-			waitingForDrain: false,
-			attachmentSendQueue: Promise.resolve(),
-			drainWaiters: new Set(),
-			attachmentSendQueueBytes: 0,
-		};
-		this.#connections.add(connection);
-		socket.setEncoding("utf8");
-		socket.on("data", chunk => this.#onData(connection, typeof chunk === "string" ? chunk : chunk.toString("utf8")));
-		socket.on("error", () => undefined);
-		socket.on("end", () => this.#releaseConnection(connection));
-		socket.on("close", () => this.#releaseConnection(connection));
-	}
-
-	#releaseConnection(connection: Connection): void {
-		if (connection.closed) return;
-		connection.closed = true;
-		connection.generation++;
-		connection.outboundQueue.length = 0;
-		connection.outboundQueueIndex = 0;
-		connection.outboundQueueBytes = 0;
-		connection.waitingForDrain = false;
-		for (const resolve of connection.drainWaiters) resolve();
-		connection.drainWaiters.clear();
-		// A half-close ('end') removes the connection from tracking while the
-		// kernel socket stays open; net.Server.close() would wait on it forever.
-		connection.socket.destroy();
-		const registry = this.#registry;
-		if (registry) {
-			for (const sessionId of connection.provisionalSessions) {
-				const pending = this.#serializeKeyed(`session:${sessionId}`, async () => {
-					if (this.#provisionalSessionOwners.get(sessionId) !== connection) return;
-					this.#provisionalSessionOwners.delete(sessionId);
-					connection.provisionalSessions.delete(sessionId);
-					await registry.close(sessionId);
-				});
-				this.#inflightLifecycle.add(pending);
-				void pending.catch(() => undefined).finally(() => this.#inflightLifecycle.delete(pending));
-			}
-		}
-		for (const key of connection.attachments) {
-			const separator = key.indexOf("\0");
-			if (separator > 0) this.#registry?.disconnect(key.slice(0, separator), key.slice(separator + 1));
-		}
-		connection.attachments.clear();
-		this.#connections.delete(connection);
-		this.#scheduleIdleShutdown();
-	}
-	#onData(connection: Connection, chunk: string): void {
-		connection.buffer += chunk;
-		if (Buffer.byteLength(connection.buffer, "utf8") > DAEMON_MAX_FRAME_BYTES && !connection.buffer.includes("\n")) {
-			connection.socket.destroy();
-			return;
-		}
-		for (;;) {
-			const newline = connection.buffer.indexOf("\n");
-			if (newline < 0) return;
-			const line = connection.buffer.slice(0, newline).replace(/\r$/, "");
-			connection.buffer = connection.buffer.slice(newline + 1);
-			if (!line) continue;
-			this.#onLine(connection, line);
-			if (connection.socket.destroyed) return;
-		}
-	}
-
-	#onLine(connection: Connection, line: string): void {
-		let frame: DaemonFrame;
-		try {
-			frame = decodeDaemonFrame(line);
-		} catch (error) {
-			this.#sendProtocolError(connection, requestIdOf(this.#parseRaw(line)), error);
-			connection.socket.destroy();
-			return;
-		}
-		if (!connection.authenticated) {
-			if (frame.tag !== "hello") {
-				this.#sendError(
-					connection,
-					requestIdOf(frame),
-					"authentication_failed",
-					"hello is required before requests",
-				);
-				connection.socket.destroy();
-				return;
-			}
-			void this.#hello(connection, frame);
-			return;
-		}
-		if (frame.tag !== "request") {
-			this.#sendError(connection, requestIdOf(frame), "invalid_request", "request frame required");
-			return;
-		}
-		if (connection.requestIds.has(frame.requestId)) {
-			this.#sendError(connection, frame.requestId, "invalid_request", "duplicate requestId");
-			return;
-		}
-		connection.requestIds.add(frame.requestId);
-		const generation = connection.generation;
-		void this.#dispatch(connection, frame, generation).finally(() => connection.requestIds.delete(frame.requestId));
-	}
-
-	async #hello(connection: Connection, hello: DaemonHello): Promise<void> {
-		const profileMatches = hello.profile === this.profile;
-		const tokenMatches = typeof this.#token === "string" && constantTimeTokenEquals(this.#token, hello.token);
-		if (!profileMatches || !tokenMatches) {
-			const reason = !profileMatches ? "profile mismatch" : "token mismatch";
-			this.#sendError(
-				connection,
-				hello.requestId,
-				"authentication_failed",
-				`daemon authentication failed: ${reason}`,
-			);
-			connection.socket.destroy();
-			return;
-		}
-		connection.authenticated = true;
-		this.#send(connection, {
-			v: DAEMON_PROTOCOL_MAJOR,
-			tag: "hello_ok",
-			requestId: hello.requestId,
-			daemonId: this.#daemonId,
-			serverVersion: this.#serverVersion,
-			protocolVersion: DAEMON_PROTOCOL_MAJOR,
-			shard: { profile: this.profile },
-			capabilities: ["snapshot", "events", "server_status", "shutdown_force"],
-			...(this.#buildStamp === undefined ? {} : { buildStamp: this.#buildStamp }),
-		});
-	}
-	/**
-	 * Route an operation to its serialization domain. ONE global chain used to
-	 * order EVERY request, so one slow awaited task — a session_create doing
-	 * network I/O during runtime init, a long-running session command — stalled
-	 * ping/attach/commands for EVERY connected instance (observed live: all
-	 * instances frozen behind the first session's first web request).
-	 *
-	 * - Session lifecycle ops serialize PER SESSION ID: check-then-install
-	 *   windows in the registry span awaits, so same-id create/load/close must
-	 *   not interleave — but different sessions never wait on each other.
-	 * - An id-less create gets no key: its identity is decided by the runtime
-	 *   it builds, and `#install` is the atomic final guard.
-	 * - Everything else runs directly: commands are already serialized per
-	 *   session record by the registry, and reads are synchronous snapshots.
-	 */
-	#serializationKey(operation: DaemonOperation): string | undefined {
-		switch (operation.op) {
-			case "session_create":
-			case "session_load":
-			case "session_resume":
-			case "session_close":
-			case "attach":
-			case "detach":
-				return "sessionId" in operation && typeof operation.sessionId === "string"
-					? `session:${operation.sessionId}`
-					: undefined;
-			default:
-				return undefined;
-		}
-	}
-
-	/** Lifecycle ops mutate registry state across awaits; shutdown must drain them. */
-	#isLifecycleOp(operation: DaemonOperation): boolean {
-		switch (operation.op) {
-			case "session_create":
-			case "session_load":
-			case "session_resume":
-			case "session_close":
-			case "attach":
-			case "detach":
-				return true;
-			default:
-				return false;
-		}
-	}
-
-	async #dispatch(connection: Connection, request: DaemonRequest, generation: number): Promise<void> {
-		if (!this.#connectionActive(connection, generation)) return;
-		try {
-			const run = (): Promise<unknown | typeof SKIP_DISPATCH> => {
-				if (!this.#connectionActive(connection, generation)) return Promise.resolve(SKIP_DISPATCH);
-				return this.#execute(connection, request.operation, generation);
-			};
-			const key = this.#serializationKey(request.operation);
-			const pending = key === undefined ? run() : this.#serializeKeyed(key, run);
-			if (this.#isLifecycleOp(request.operation)) {
-				this.#inflightLifecycle.add(pending);
-				void pending.catch(() => undefined).finally(() => this.#inflightLifecycle.delete(pending));
-			}
-			const result = await pending;
-			if (result === SKIP_DISPATCH || !this.#connectionActive(connection, generation)) return;
-			this.#send(connection, {
-				v: DAEMON_PROTOCOL_MAJOR,
-				tag: "response",
-				requestId: request.requestId,
-				ok: true,
-				result,
-			});
-		} catch (error) {
-			if (this.#connectionActive(connection, generation)) {
-				this.#sendError(connection, request.requestId, errorCode(error), unknownErrorMessage(error));
-			}
-		}
-	}
-
-	async #execute(
-		connection: Connection,
-		operation: DaemonOperation,
-		generation: number,
-	): Promise<unknown | typeof SKIP_DISPATCH> {
-		if (!this.#connectionActive(connection, generation)) return SKIP_DISPATCH;
-		if (operation.op === "ping") return { ok: true, daemonId: this.#daemonId };
-		if (operation.op === "server_status") return this.status();
-		await this.#runtimeReady.promise;
-		if (!this.#connectionActive(connection, generation)) return SKIP_DISPATCH;
-		const registry = this.registry;
-		switch (operation.op) {
-			case "session_create": {
-				const created = await registry.create(operation.sessionId, operation.cwd, operation.overrides);
-				if (!operation.closeOnDisconnectBeforeAttach) return created;
-				if (!this.#connectionActive(connection, generation)) {
-					await registry.close(created.sessionId);
-					return SKIP_DISPATCH;
-				}
-				this.#provisionalSessionOwners.set(created.sessionId, connection);
-				connection.provisionalSessions.add(created.sessionId);
-				return created;
-			}
-			case "session_list":
-				return registry.list();
-			case "session_load":
-				return registry.load(operation.sessionId);
-			case "session_resume":
-				return registry.resume(operation.sessionId);
-			case "session_close": {
-				const owner = this.#provisionalSessionOwners.get(operation.sessionId);
-				owner?.provisionalSessions.delete(operation.sessionId);
-				this.#provisionalSessionOwners.delete(operation.sessionId);
-				return registry.close(operation.sessionId);
-			}
-			case "attach": {
-				const key = `${operation.sessionId}\0${operation.attachmentId}`;
-				const attachmentReady = Promise.withResolvers<void>();
-				const attached = await registry.attach(
-					operation.sessionId,
-					operation.attachmentId,
-					operation.mode,
-					async frame => {
-						await attachmentReady.promise;
-						await this.#queueAttachmentFrame(connection, operation.sessionId, operation.attachmentId, frame);
-					},
-					operation.lastSeq,
-					operation.delivery,
-				);
-				if (!this.#connectionActive(connection, generation)) {
-					attachmentReady.resolve();
-					registry.disconnect(operation.sessionId, operation.attachmentId);
-					return SKIP_DISPATCH;
-				}
-				connection.attachments.add(key);
-				for (const frame of attached.frames) {
-					this.#sendAttachmentFrame(connection, operation.sessionId, operation.attachmentId, frame);
-					if (connection.outboundQueueBytes >= MAX_DRAIN_WRITE_BYTES) {
-						await this.#waitForConnectionDrain(connection);
-						if (!this.#connectionActive(connection, generation)) {
-							registry.disconnect(operation.sessionId, operation.attachmentId);
-							return SKIP_DISPATCH;
-						}
-					}
-				}
-				attachmentReady.resolve();
-				return {
-					sessionId: attached.sessionId,
-					attachmentId: attached.attachmentId,
-					mode: attached.mode,
-					barrierSeq: attached.barrierSeq,
-				};
-			}
-			case "detach": {
-				this.#requireAttachmentOwnership(connection, operation.sessionId, operation.attachmentId);
-				const detached = registry.detach(operation.sessionId, operation.attachmentId);
-				connection.attachments.delete(`${operation.sessionId}\0${operation.attachmentId}`);
-				return detached;
-			}
-			case "session_command":
-				this.#requireAttachmentOwnership(connection, operation.sessionId, operation.attachmentId);
-				return registry.command(operation.sessionId, operation.attachmentId, operation.command);
-			case "snapshot_ack": {
-				this.#requireAttachmentOwnership(connection, operation.sessionId, operation.attachmentId);
-				const acknowledged = registry.snapshotAck(operation.sessionId, operation.attachmentId, operation.seq);
-				const owner = this.#provisionalSessionOwners.get(operation.sessionId);
-				owner?.provisionalSessions.delete(operation.sessionId);
-				this.#provisionalSessionOwners.delete(operation.sessionId);
-				return acknowledged;
-			}
-			case "shutdown": {
-				// A force request is an explicit lifecycle decision from the local
-				// operator. It intentionally bypasses blockers and tears down every
-				// session/client on this daemon, unlike the legacy graceful request.
-				if (operation.force === true) {
-					setTimeout(() => {
-						void this.shutdown(true);
-					}, 0);
-					return { shutdown: true, blockers: [] };
-				}
-				const blockers = this.#shutdownBlockers(connection);
-				if (blockers.length > 0) return { shutdown: false, blockers };
-				setTimeout(() => {
-					// Re-check at fire time: a new client/session may have appeared
-					// between the synchronous precheck and this teardown (TOCTOU).
-					// The requester itself is excluded so its still-open connection
-					// does not count as a "clients" blocker; shutdown(true) then runs
-					// the real teardown only when the world is still quiet.
-					if (this.#shutdownBlockers(connection).length > 0) return;
-					void this.shutdown(true);
-				}, 0);
-				return { shutdown: true, blockers: [] };
-			}
-		}
-	}
-
-	#connectionActive(connection: Connection, generation: number): boolean {
-		return (
-			!connection.closed &&
-			connection.generation === generation &&
-			this.#connections.has(connection) &&
-			!connection.socket.destroyed
-		);
-	}
-
-	#requireAttachmentOwnership(connection: Connection, sessionId: string, attachmentId: string): void {
-		if (!connection.attachments.has(`${sessionId}\0${attachmentId}`))
-			throw new RegistryError("not_found", `attachment ${attachmentId} is not owned by this connection`);
-	}
-
-	async #serializeKeyed<T>(key: string, task: () => Promise<T>): Promise<T> {
-		const previous = this.#lifecycleQueues.get(key) ?? Promise.resolve();
-		const deferred = Promise.withResolvers<T>();
-		const next = previous.then(async () => {
-			try {
-				deferred.resolve(await task());
-			} catch (error) {
-				deferred.reject(error);
-			}
-		});
-		this.#lifecycleQueues.set(key, next);
-		void next.finally(() => {
-			if (this.#lifecycleQueues.get(key) === next) this.#lifecycleQueues.delete(key);
-		});
-		return deferred.promise;
-	}
-
-	#queueAttachmentFrame(
-		connection: Connection,
-		sessionId: string,
-		attachmentId: string,
-		frame: unknown,
-	): Promise<void> {
-		const frameBytes = attachmentFrameBytes(frame);
-		connection.attachmentSendQueueBytes += frameBytes;
-		const send = async () => {
-			try {
-				if (connection.waitingForDrain || connection.outboundQueueBytes >= MAX_DRAIN_WRITE_BYTES)
-					await this.#waitForConnectionDrain(connection);
-				if (connection.closed || connection.socket.destroyed) return;
-				this.#sendAttachmentFrame(connection, sessionId, attachmentId, frame);
-			} finally {
-				connection.attachmentSendQueueBytes -= frameBytes;
-			}
-		};
-		const pending = connection.attachmentSendQueue.then(send);
-		connection.attachmentSendQueue = pending.catch(() => undefined);
-		return pending;
-	}
-
-	#sendAttachmentFrame(connection: Connection, sessionId: string, attachmentId: string, frame: unknown): void {
-		if (connection.socket.destroyed) return;
-		const type = frameType(frame);
-		if (!type) return;
-		try {
-			this.#sendAttachmentFrameInner(connection, sessionId, attachmentId, frame, type);
-		} catch (error) {
-			// A frame that cannot encode (oversized, unserializable) would throw
-			// SYNCHRONOUSLY through the session's subscribe listener and wedge the
-			// whole event pipeline. Registry-level bounding makes this unreachable
-			// for session events; if anything else slips through, surface it as an
-			// observable disconnect so the client reattaches and replays cleanly.
-			logger.warn("Dropping unencodable attachment frame; recycling connection", {
-				sessionId,
-				attachmentId,
-				frameType: type,
-				error: String(error),
-			});
-			connection.socket.destroy();
-		}
-	}
-
-	#sendAttachmentFrameInner(
-		connection: Connection,
-		sessionId: string,
-		attachmentId: string,
-		frame: unknown,
-		type: string,
-	): void {
-		if (type === "event") {
-			const seq = frameSeq(frame);
-			if (
-				seq === undefined ||
-				typeof frame !== "object" ||
-				frame === null ||
-				Array.isArray(frame) ||
-				!("event" in frame)
-			)
-				return;
-			this.#send(connection, { v: DAEMON_PROTOCOL_MAJOR, tag: "event", sessionId, seq, event: frame.event });
-			return;
-		}
-		if (typeof frame !== "object" || frame === null || Array.isArray(frame)) return;
-		const barrierSeq = "barrierSeq" in frame && typeof frame.barrierSeq === "number" ? frame.barrierSeq : undefined;
-		if (type !== "snapshot_restart" && barrierSeq === undefined) return;
-		if (type === "snapshot_begin") {
-			this.#send(connection, {
-				v: DAEMON_PROTOCOL_MAJOR,
-				tag: "snapshot_begin",
-				barrierSeq: barrierSeq ?? 0,
-				sessionId,
-				attachmentId,
-			});
-		} else if (type === "snapshot_chunk" && "index" in frame && typeof frame.index === "number" && "chunk" in frame) {
-			this.#send(connection, {
-				v: DAEMON_PROTOCOL_MAJOR,
-				tag: "snapshot_chunk",
-				barrierSeq: barrierSeq ?? 0,
-				sessionId,
-				attachmentId,
-				index: frame.index,
-				chunk: frame.chunk,
-			});
-		} else if (type === "snapshot_end" && "nextSeq" in frame && typeof frame.nextSeq === "number") {
-			this.#send(connection, {
-				v: DAEMON_PROTOCOL_MAJOR,
-				tag: "snapshot_end",
-				barrierSeq: barrierSeq ?? 0,
-				sessionId,
-				attachmentId,
-				nextSeq: frame.nextSeq,
-			});
-		} else if (
-			type === "snapshot_restart" &&
-			"reason" in frame &&
-			(frame.reason === "overflow" || frame.reason === "gap") &&
-			"previousBarrierSeq" in frame &&
-			typeof frame.previousBarrierSeq === "number"
-		) {
-			this.#send(connection, {
-				v: DAEMON_PROTOCOL_MAJOR,
-				tag: "snapshot_restart",
-				sessionId,
-				attachmentId,
-				previousBarrierSeq: frame.previousBarrierSeq,
-				reason: frame.reason,
-			});
-		}
-	}
-
-	#resolveDrainWaiters(connection: Connection): void {
-		for (const resolve of connection.drainWaiters) resolve();
-		connection.drainWaiters.clear();
-	}
-
-	async #waitForConnectionDrain(connection: Connection): Promise<void> {
-		if (connection.closed || connection.socket.destroyed || !connection.waitingForDrain) return;
-		const { promise, resolve } = Promise.withResolvers<void>();
-		connection.drainWaiters.add(resolve);
-		await promise;
-	}
-
-	#send(connection: Connection, frame: DaemonFrame): void {
-		if (connection.closed || connection.socket.destroyed) return;
-		const eventType =
-			frame.tag === "event" && typeof frame.event === "object" && frame.event !== null && "type" in frame.event
-				? String(frame.event.type).slice(0, 128)
-				: undefined;
-		pushLoopPhase(eventType ? `daemon:send:event:${eventType}` : `daemon:send:${frame.tag}`);
-		try {
-			const data = encodeDaemonFrame(frame);
-			const bytes = Buffer.byteLength(data, "utf8");
-			const bufferedBytes = connection.socket.writableLength + connection.outboundQueueBytes;
-			if (bufferedBytes + bytes > MAX_CONNECTION_QUEUE_BYTES) {
-				logger.warn("Disconnecting slow daemon client with saturated output queue", {
-					bufferedBytes,
-					frameBytes: bytes,
-					maxBufferedBytes: MAX_CONNECTION_QUEUE_BYTES,
-				});
-				this.#releaseConnection(connection);
-				return;
-			}
-			if (!connection.waitingForDrain) {
-				if (!connection.socket.write(data)) this.#waitForDrain(connection);
-				return;
-			}
-			connection.outboundQueue.push({ data, bytes });
-			connection.outboundQueueBytes += bytes;
-		} finally {
-			popLoopPhase();
-		}
-	}
-
-	#waitForDrain(connection: Connection): void {
-		connection.waitingForDrain = true;
-		const saturationTimer = setTimeout(() => {
-			if (
-				!connection.closed &&
-				connection.waitingForDrain &&
-				connection.attachmentSendQueueBytes >= MAX_CONNECTION_QUEUE_BYTES
-			) {
-				logger.warn("Disconnecting slow daemon client with saturated attachment queue", {
-					bufferedBytes: connection.attachmentSendQueueBytes,
-					maxBufferedBytes: MAX_CONNECTION_QUEUE_BYTES,
-				});
-				this.#releaseConnection(connection);
-			}
-		}, 500);
-		saturationTimer.unref?.();
-		connection.socket.once("drain", () => {
-			if (connection.closed || connection.socket.destroyed) return;
-			connection.waitingForDrain = false;
-			this.#resolveDrainWaiters(connection);
-			while (connection.outboundQueueIndex < connection.outboundQueue.length) {
-				const pending = connection.outboundQueue[connection.outboundQueueIndex++]!;
-				let data = pending.data;
-				let bytes = pending.bytes;
-				while (connection.outboundQueueIndex < connection.outboundQueue.length) {
-					const next = connection.outboundQueue[connection.outboundQueueIndex]!;
-					if (bytes + next.bytes > MAX_DRAIN_WRITE_BYTES) break;
-					connection.outboundQueueIndex++;
-					data += next.data;
-					bytes += next.bytes;
-				}
-				connection.outboundQueueBytes -= bytes;
-				if (!connection.socket.write(data)) {
-					this.#waitForDrain(connection);
-					return;
-				}
-			}
-			connection.outboundQueue.length = 0;
-			connection.outboundQueueIndex = 0;
-			connection.outboundQueueBytes = 0;
-			this.#resolveDrainWaiters(connection);
-		});
-	}
-
-	#sendError(connection: Connection, requestId: string | undefined, code: DaemonErrorCode, message: string): void {
-		if (!requestId) return;
-		this.#send(connection, {
-			v: DAEMON_PROTOCOL_MAJOR,
-			tag: "response",
-			requestId,
-			ok: false,
-			error: { code, message },
-		});
-	}
-
-	#sendProtocolError(connection: Connection, requestId: string | undefined, error: unknown): void {
-		this.#sendError(connection, requestId, errorCode(error), unknownErrorMessage(error));
-	}
-
-	#parseRaw(line: string): unknown {
-		try {
-			return JSON.parse(line) as unknown;
-		} catch {
-			return undefined;
-		}
+	send(event: DaemonEvent): void {
+		if (this.tunnel || this.connection.closed) return;
+		this.connection.send(JSON.stringify(event));
 	}
 }
 
-export type StartDaemonServerOptions = Omit<DaemonServerOptions, "profile"> & {
-	profile?: DaemonProfile;
-};
+function errorMessage(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
 
-/** Hidden-worker entrypoint used by cli.ts. */
-export async function startDaemonServerFromEnvironment(
-	options: StartDaemonServerOptions = {},
-): Promise<DaemonServer | undefined> {
-	const profile = options.profile === undefined ? (getActiveProfile() ?? null) : options.profile;
-	const runtimeDir = options.runtimeDir ?? process.env.OMP_DAEMON_RUNTIME_DIR;
-	const server = new DaemonServer({ ...options, profile, runtimeDir });
+function parseHello(line: string): DaemonHello {
+	const value: unknown = JSON.parse(line);
+	if (!isRecord(value) || typeof value.v !== "number" || typeof value.token !== "string" || !isRecord(value.client)) {
+		throw new Error("Malformed daemon hello");
+	}
+	const client = value.client;
+	if (
+		typeof client.pid !== "number" ||
+		typeof client.build !== "string" ||
+		!Array.isArray(client.exe) ||
+		!client.exe.every(part => typeof part === "string")
+	) {
+		throw new Error("Malformed daemon hello client");
+	}
+	return value as unknown as DaemonHello;
+}
+
+function parseRequest(value: unknown): DaemonRequest {
+	if (!isRecord(value) || typeof value.id !== "string" || typeof value.op !== "string") {
+		throw new Error("Malformed daemon request");
+	}
+	return value as unknown as DaemonRequest;
+}
+
+async function readOrCreateToken(): Promise<string> {
+	const tokenPath = daemonTokenPath();
 	try {
-		await server.run();
-		return server;
+		const token = (await fs.readFile(tokenPath, "utf8")).trim();
+		if (token) return token;
 	} catch (error) {
-		// Concurrent CLI launches may both decide that the daemon needs to be
-		// spawned. The owner lease elects one winner; the losing hidden worker
-		// has completed successfully and must not leak an expected stack trace.
-		if (error instanceof DaemonEndpointOwnedError) return undefined;
+		if (!isEnoent(error)) throw error;
+	}
+	const token = crypto.randomUUID().replaceAll("-", "") + crypto.randomUUID().replaceAll("-", "");
+	try {
+		await fs.writeFile(tokenPath, token, { mode: 0o600, flag: "wx" });
+		return token;
+	} catch (error) {
+		// A client wrote it concurrently: theirs wins.
+		const existing = (await fs.readFile(tokenPath, "utf8")).trim();
+		if (existing) return existing;
 		throw error;
 	}
 }
 
-/** Start one shard server when the caller owns the process lifecycle. */
-export async function ensureDaemonServer(options: DaemonServerOptions): Promise<DaemonServer> {
-	const server = new DaemonServer(options);
-	await server.run();
-	return server;
+class Daemon {
+	readonly #token: string;
+	#lock: FileLock;
+	readonly #store: DaemonStore;
+	readonly #units: UnitTable;
+	readonly #startedAt = Date.now();
+	readonly #connections = new Set<DaemonConnection>();
+	readonly #finished = Promise.withResolvers<void>();
+	#server: IpcServer | undefined;
+	#idleTimer: NodeJS.Timeout | undefined;
+	/** `upgrade` or `shutdown` began: new requests are rejected. */
+	#closing = false;
+	#shutdown: Promise<void> | undefined;
+
+	constructor(token: string, lock: FileLock, store: DaemonStore, resumed: boolean) {
+		this.#token = token;
+		this.#lock = lock;
+		this.#store = store;
+		this.#units = new UnitTable({
+			store,
+			modules: DAEMON_MODULES,
+			resumed,
+			onLivenessChange: () => this.#scheduleIdleExit(),
+		});
+	}
+
+	async run(): Promise<void> {
+		await this.#units.start();
+		await this.#listen();
+		this.#scheduleIdleExit();
+		await this.#finished.promise;
+	}
+
+	async #listen(): Promise<void> {
+		const tcp = daemonTcpAddress();
+		const accept = (connection: IpcConnection): void => this.#accept(connection);
+		this.#server = tcp
+			? await IpcServer.listenTcp(tcp.host, tcp.port, LISTEN_OPTIONS, accept)
+			: await IpcServer.listen(daemonEndpoint(), LISTEN_OPTIONS, accept);
+		logger.debug("omp daemon listening", { pid: process.pid, build: daemonBuildId(), tcp });
+	}
+
+	/** Stop every non-detached unit, close everything, and let the process exit. */
+	shutdown(): Promise<void> {
+		this.#shutdown ??= (async () => {
+			this.#closing = true;
+			clearTimeout(this.#idleTimer);
+			this.#idleTimer = undefined;
+			try {
+				await this.#units.shutdown();
+			} catch (error) {
+				logger.error("Daemon unit shutdown failed", { error: errorMessage(error) });
+			}
+			await this.#closeTransport();
+			this.#store.close();
+			this.#lock.release();
+			this.#finished.resolve();
+		})();
+		return this.#shutdown;
+	}
+
+	async #closeTransport(): Promise<void> {
+		await this.#server?.close();
+		this.#server = undefined;
+		for (const connection of this.#connections) connection.connection.destroy();
+		this.#connections.clear();
+	}
+
+	#accept(connection: IpcConnection): void {
+		const state = new DaemonConnection(connection);
+		this.#connections.add(state);
+		clearTimeout(this.#idleTimer);
+		this.#idleTimer = undefined;
+		connection.start(
+			line => void this.#onLine(state, line),
+			() => this.#onClose(state),
+		);
+	}
+
+	#onClose(state: DaemonConnection): void {
+		this.#connections.delete(state);
+		for (const controller of state.inFlight.values()) controller.abort();
+		state.inFlight.clear();
+		state.tunnel?.ended();
+		if (state.hello) this.#units.disconnected(state);
+		this.#scheduleIdleExit();
+	}
+
+	async #onLine(state: DaemonConnection, line: string): Promise<void> {
+		if (state.tunnel) return;
+		if (!state.hello) {
+			try {
+				const hello = parseHello(line);
+				if (hello.v !== DAEMON_PROTOCOL_VERSION) {
+					throw new Error(`Daemon protocol ${DAEMON_PROTOCOL_VERSION} does not match client protocol ${hello.v}`);
+				}
+				if (hello.token !== this.#token) throw new Error("Daemon authentication failed");
+				if (this.#closing) throw new Error("Daemon is shutting down");
+				state.hello = hello;
+				state.client = {
+					connectionId: state.client.connectionId,
+					pid: hello.client.pid,
+					build: hello.client.build,
+					session: hello.client.session,
+					project: hello.client.project,
+				};
+				const welcome: DaemonWelcome = {
+					v: DAEMON_PROTOCOL_VERSION,
+					daemon: { pid: process.pid, build: daemonBuildId(), startedAt: this.#startedAt },
+					caps: this.#units.caps(),
+				};
+				state.connection.send(JSON.stringify(welcome));
+			} catch (error) {
+				state.connection.send(JSON.stringify({ error: errorMessage(error) }));
+				state.connection.end();
+			}
+			return;
+		}
+		let id = "unknown";
+		try {
+			const decoded: unknown = JSON.parse(line);
+			// Correlate before validating so a request this build cannot parse still fails its caller.
+			if (isRecord(decoded) && typeof decoded.id === "string") id = decoded.id;
+			const request = parseRequest(decoded);
+			if (this.#closing) throw new Error("Daemon is restarting");
+			if (request.op === "attach") {
+				await this.#attach(state, request);
+				return;
+			}
+			const abortable = request.op === "wait" || request.op === "logs";
+			const controller = abortable ? new AbortController() : undefined;
+			if (controller) state.inFlight.set(id, controller);
+			let result: unknown;
+			try {
+				result = await this.#dispatch(state, request, controller?.signal);
+			} finally {
+				if (controller && state.inFlight.get(id) === controller) state.inFlight.delete(id);
+			}
+			state.connection.send(JSON.stringify({ id, ok: true, result }));
+			if (request.op === "shutdown") setTimeout(() => void this.shutdown(), 10);
+			if (request.op === "upgrade" && (result as DaemonResults["upgrade"]).reexec) {
+				void this.#replace(state.hello).catch(error => {
+					logger.error("Daemon replacement failed", { error: errorMessage(error) });
+					process.exit(1);
+				});
+			}
+		} catch (error) {
+			if (!state.connection.closed)
+				state.connection.send(JSON.stringify({ id, ok: false, error: errorMessage(error) }));
+		}
+	}
+
+	async #attach(state: DaemonConnection, request: Extract<DaemonRequest, { op: "attach" }>): Promise<void> {
+		const unit = await this.#units.attachable(request.unit);
+		const tunnel = new ConnectionTunnel(state.client, state.connection);
+		const result: DaemonResults["attach"] = { unit };
+		state.connection.send(JSON.stringify({ id: request.id, ok: true, result }));
+		// Leave control mode synchronously after the reply: every later byte belongs to the unit.
+		state.tunnel = tunnel;
+		state.connection.upgradeRaw(chunk => tunnel.push(chunk));
+		try {
+			await this.#units.attach(request.unit, request.channel, tunnel);
+		} catch (error) {
+			logger.warn("Daemon unit rejected a tunnel", { error: errorMessage(error) });
+			tunnel.close();
+		}
+	}
+
+	async #dispatch(state: DaemonConnection, request: DaemonOp, signal: AbortSignal | undefined): Promise<unknown> {
+		const units = this.#units;
+		switch (request.op) {
+			case "ping":
+				return { pid: process.pid, build: daemonBuildId() } satisfies DaemonResults["ping"];
+			case "list":
+				return units.list(request);
+			case "describe":
+				return units.describe(request);
+			case "watch":
+				return units.watch(state);
+			case "open": {
+				const { op: _op, ...open } = request;
+				return units.open(state, open);
+			}
+			case "release":
+				return units.release(state, request.lease);
+			case "stop":
+				return units.stop(request);
+			case "restart":
+				return units.restart(request);
+			case "mode":
+				return units.mode(request);
+			case "logs":
+				return units.logs(request, signal);
+			case "wait":
+				return units.wait(request, signal);
+			case "send":
+				return units.send(request);
+			case "cancel": {
+				const controller = state.inFlight.get(request.requestId);
+				if (!controller) return { cancelled: false } satisfies DaemonResults["cancel"];
+				state.inFlight.delete(request.requestId);
+				controller.abort();
+				return { cancelled: true } satisfies DaemonResults["cancel"];
+			}
+			case "call":
+				return units.call(state, request);
+			case "attach":
+				throw new Error("attach is handled before dispatch");
+			case "register":
+				return units.register(state, request);
+			case "unregister":
+				return units.unregister(state, request);
+			case "subscribe":
+				return units.subscribe(state, request);
+			case "upgrade":
+				return this.#upgrade(state);
+			case "shutdown":
+				this.#closing = true;
+				return {} satisfies DaemonResults["shutdown"];
+			default: {
+				const unknown: { op: string } = request;
+				throw new Error(`Unknown daemon operation ${unknown.op}`);
+			}
+		}
+	}
+
+	#upgrade(state: DaemonConnection): DaemonResults["upgrade"] {
+		const hello = state.hello;
+		if (!hello || hello.client.exe.length === 0) return { reexec: false };
+		if (compareDaemonBuilds(hello.client.build, daemonBuildId()) <= 0) return { reexec: false };
+		this.#closing = true;
+		return { reexec: true };
+	}
+
+	/** Become the client's newer build in place (Unix) or step aside for a respawn (Windows). */
+	async #replace(hello: DaemonHello | undefined): Promise<void> {
+		// Let the `upgrade` reply reach the client first.
+		await Promise.all(Array.from(this.#connections, connection => connection.connection.drained()));
+		if (process.platform === "win32" || !hello) {
+			await this.shutdown();
+			process.exit(0);
+		}
+		clearTimeout(this.#idleTimer);
+		this.#idleTimer = undefined;
+		await this.#units.prepareReexec();
+		await this.#closeTransport();
+		const [command, ...rest] = hello.client.exe;
+		const application = Bun.which(command) ?? command;
+		const env: Record<string, string> = {};
+		for (const name in process.env) {
+			const value = process.env[name];
+			if (value !== undefined) env[name] = value;
+		}
+		env[DAEMON_RESUME_ENV] = "1";
+		// The lock cannot cross the exec; a daemon that wins it in the gap sees this record and steps aside.
+		await Bun.write(
+			daemonHandoverPath(),
+			JSON.stringify({ pid: process.pid, startedAt: processStartTime(process.pid), at: Date.now() }),
+		);
+		// Output read from here on would have no log to land in: leave it in the pipes for the successor.
+		await this.#units.pauseOutput();
+		// Last await.
+		await this.#units.releaseLogs();
+		// From here to the exec nothing awaits: no callback of this image can run in between.
+		const keepFds = this.#units.reexecFds();
+		logger.debug("omp daemon re-exec", { from: daemonBuildId(), to: hello.client.build, keepFds });
+		try {
+			// Closed explicitly so no store fd crosses the exec, whatever its close-on-exec flag.
+			this.#store.close();
+			this.#lock.release();
+			execReplace(application, [command, ...rest, DAEMON_WORKER_ARG], env, keepFds);
+		} catch (error) {
+			logger.error("Daemon re-exec failed; resuming service", { application, error: errorMessage(error) });
+			// Idempotent; still held when the store failed to close.
+			this.#lock.release();
+			await this.#resumeAfterFailedExec();
+		}
+	}
+
+	/** `execReplace` threw: take the lock and store back, restore the units, and listen again. */
+	async #resumeAfterFailedExec(): Promise<void> {
+		const lock = await acquireDaemonLock(LOCK_HANDOVER_TIMEOUT_MS);
+		if (!lock) throw new Error("Could not retake the daemon lock after a failed re-exec");
+		this.#lock = lock;
+		this.#store.reopen();
+		await this.#units.abortReexec();
+		this.#closing = false;
+		await this.#listen();
+		this.#scheduleIdleExit();
+	}
+
+	/** Exit once nothing is connected and no unit but `hold: "detached"` ones is live. */
+	#scheduleIdleExit(): void {
+		if (this.#closing || this.#connections.size > 0 || this.#units.keepsDaemonAlive()) {
+			clearTimeout(this.#idleTimer);
+			this.#idleTimer = undefined;
+			return;
+		}
+		if (this.#idleTimer) return;
+		this.#idleTimer = setTimeout(() => {
+			this.#idleTimer = undefined;
+			if (this.#closing || this.#connections.size > 0 || this.#units.keepsDaemonAlive()) return;
+			void this.shutdown();
+		}, IDLE_EXIT_GRACE_MS);
+	}
+}
+
+interface Handover {
+	pid: number;
+	startedAt?: number;
+	at: number;
+}
+
+async function readHandover(): Promise<Handover | undefined> {
+	try {
+		const value: unknown = await Bun.file(daemonHandoverPath()).json();
+		if (!isRecord(value) || typeof value.pid !== "number" || typeof value.at !== "number") return undefined;
+		return {
+			pid: value.pid,
+			startedAt: typeof value.startedAt === "number" ? value.startedAt : undefined,
+			at: value.at,
+		};
+	} catch (error) {
+		if (!isEnoent(error)) logger.debug("Unreadable daemon handover record", { error: errorMessage(error) });
+		return undefined;
+	}
+}
+
+/**
+ * Take the single-instance lock, retrying for `retryMs`. Returns undefined when
+ * another daemon holds it, or when a live daemon released it only to re-exec
+ * (its handover record names another pid): its successor takes it back.
+ */
+async function acquireDaemonLock(retryMs: number): Promise<FileLock | undefined> {
+	const deadline = Date.now() + retryMs;
+	for (;;) {
+		const lock = FileLock.tryAcquire(daemonLockPath());
+		if (lock.acquired) {
+			const handover = await readHandover();
+			const yieldTo =
+				handover !== undefined &&
+				handover.pid !== process.pid &&
+				Date.now() - handover.at < HANDOVER_MAX_AGE_MS &&
+				isSameProcess(handover.pid, handover.startedAt);
+			if (!yieldTo) {
+				await fs.rm(daemonHandoverPath(), { force: true });
+				return lock;
+			}
+			lock.release();
+			logger.debug("Another omp daemon is re-executing; stepping aside", { pid: handover.pid });
+			return undefined;
+		}
+		if (Date.now() >= deadline) return undefined;
+		await Bun.sleep(25);
+	}
+}
+
+/** Run the daemon until it goes idle, is shut down, or replaces itself. Returns at once when another daemon holds the lock. */
+export async function startDaemonFromEnvironment(): Promise<void> {
+	const resumed = process.env[DAEMON_RESUME_ENV] !== undefined;
+	delete process.env[DAEMON_RESUME_ENV];
+	await fs.mkdir(daemonDir(), { recursive: true, mode: 0o700 });
+	// Native lock: the OS releases it however this process ends. A re-exec'd image waits out a daemon stepping aside.
+	const lock = await acquireDaemonLock(resumed ? LOCK_HANDOVER_TIMEOUT_MS : 0);
+	if (!lock) {
+		logger.debug("Another omp daemon holds the lock");
+		return;
+	}
+	setProcessName("omp daemon");
+	let store: DaemonStore | undefined;
+	let daemon: Daemon | undefined;
+	try {
+		const token = await readOrCreateToken();
+		store = DaemonStore.open(daemonDbPath());
+		daemon = new Daemon(token, lock, store, resumed);
+		const cancelCleanup = postmortem.register("omp-daemon", () => daemon?.shutdown());
+		try {
+			await daemon.run();
+		} finally {
+			cancelCleanup();
+		}
+	} catch (error) {
+		if (daemon) await daemon.shutdown();
+		else {
+			store?.close();
+			lock.release();
+		}
+		throw error;
+	}
 }

@@ -8,7 +8,7 @@ import {
 	decodeDaemonFrame,
 	encodeDaemonFrame,
 	parseDaemonFrame,
-} from "../src/daemon/protocol";
+} from "../src/session-daemon/protocol";
 
 const shard: DaemonShard = { profile: "work" };
 

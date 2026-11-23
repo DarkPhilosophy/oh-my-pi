@@ -1,69 +1,80 @@
+/** Filesystem layout of the single per-user omp daemon. */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getConfigRootDir } from "@oh-my-pi/pi-utils";
+import { ipcEndpoint } from "@oh-my-pi/pi-natives";
+import { getDaemonDir, hasFsCode, isEacces, isEisdir, isEnoent } from "@oh-my-pi/pi-utils";
+import { DAEMON_DIR_ENV, DAEMON_TCP_ENV } from "./protocol";
 
-export const DAEMON_TOKEN_FILE = "daemon.token";
-export const DAEMON_SOCKET_FILE = "daemon.sock";
+/** Runtime directory of the daemon: `OMP_DAEMON_DIR`, else the profile-independent `run/service-daemon`. */
+export function daemonDir(): string {
+	return process.env[DAEMON_DIR_ENV] || getDaemonDir();
+}
 
-/** Resolve a project root through symlinks when it exists. */
-export async function canonicalProjectRoot(projectRoot: string): Promise<string> {
-	const resolved = path.resolve(projectRoot);
+/** Unix socket or Windows named pipe the daemon listens on. */
+export function daemonEndpoint(): string {
+	return ipcEndpoint(daemonDir(), "daemon");
+}
+
+/** The daemon's sqlite store. */
+export function daemonDbPath(): string {
+	return path.join(daemonDir(), "daemon.db");
+}
+
+/** Shared secret required in every hello (mode 0600). */
+export function daemonTokenPath(): string {
+	return path.join(daemonDir(), "token");
+}
+
+/** Single-instance lock held for the daemon's whole lifetime. */
+export function daemonLockPath(): string {
+	return path.join(daemonDir(), "daemon.lock");
+}
+
+/**
+ * Written by a daemon right before it releases the lock to re-exec itself:
+ * `{ pid, startedAt }`. A daemon that wins the lock while that process is
+ * still alive steps aside so the successor image can take the lock back.
+ */
+export function daemonHandoverPath(): string {
+	return path.join(daemonDir(), "handover.json");
+}
+
+/** Output logs of one unit. */
+export function unitLogDir(id: string): string {
+	return path.join(daemonDir(), "units", id);
+}
+
+/** Private state directory of one module kind. */
+export function moduleStateDir(kind: string): string {
+	return path.join(daemonDir(), "modules", kind);
+}
+
+/** Loopback TCP address from `OMP_DAEMON_TCP=host:port`; undefined when unset. Throws when malformed. */
+export function daemonTcpAddress(): { host: string; port: number } | undefined {
+	const raw = process.env[DAEMON_TCP_ENV]?.trim();
+	if (!raw) return undefined;
+	const colon = raw.lastIndexOf(":");
+	if (colon <= 0) throw new Error(`${DAEMON_TCP_ENV} must be host:port, got ${raw}`);
+	let host = raw.slice(0, colon);
+	if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
+	const port = Number.parseInt(raw.slice(colon + 1), 10);
+	if (!Number.isInteger(port) || port < 0 || port > 65_535) {
+		throw new Error(`${DAEMON_TCP_ENV} has an invalid port: ${raw}`);
+	}
+	return { host, port };
+}
+
+/**
+ * Canonicalize a project directory the same way every client does, so project
+ * scopes agree across processes. Missing paths and permission-denied lookups
+ * resolve without realpath instead of failing.
+ */
+export async function canonicalProjectDir(projectDir: string): Promise<string> {
+	const resolved = path.resolve(projectDir);
 	try {
 		return await fs.realpath(resolved);
 	} catch (error) {
-		if (error instanceof Error && "code" in error && error.code === "ENOENT") return resolved;
+		if (isEnoent(error) || isEisdir(error) || isEacces(error) || hasFsCode(error, "EPERM")) return resolved;
 		throw error;
 	}
-}
-
-/** Resolve the private runtime directory for the active profile daemon. */
-export function daemonRuntimeDir(configRoot: string = getConfigRootDir()): string {
-	return path.join(configRoot, "run", "daemon");
-}
-
-/** Resolve the Unix socket endpoint for a shard runtime directory. */
-export function daemonEndpoint(runtimeDir: string): string {
-	return path.join(runtimeDir, DAEMON_SOCKET_FILE);
-}
-
-/** Ensure the runtime directory is private to the current user. */
-export async function ensureDaemonRuntimeDir(runtimeDir: string): Promise<void> {
-	await fs.mkdir(runtimeDir, { recursive: true, mode: 0o700 });
-	await fs.chmod(runtimeDir, 0o700);
-}
-
-/** Return the token path for a runtime directory. */
-export function daemonTokenPath(runtimeDir: string): string {
-	return path.join(runtimeDir, DAEMON_TOKEN_FILE);
-}
-
-/** Read an existing token or atomically create a private cryptographic token. */
-export async function readOrCreateDaemonToken(runtimeDir: string): Promise<string> {
-	await ensureDaemonRuntimeDir(runtimeDir);
-	const tokenPath = daemonTokenPath(runtimeDir);
-	for (let attempt = 0; attempt < 100; attempt++) {
-		try {
-			const token = (await Bun.file(tokenPath).text()).trim();
-			if (token.length > 0) {
-				await fs.chmod(tokenPath, 0o600);
-				return token;
-			}
-		} catch (error) {
-			if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
-		}
-		try {
-			const handle = await fs.open(tokenPath, "wx", 0o600);
-			try {
-				const token = `${crypto.randomUUID().replaceAll("-", "")}${crypto.randomUUID().replaceAll("-", "")}`;
-				await handle.writeFile(token, "utf8");
-				return token;
-			} finally {
-				await handle.close();
-			}
-		} catch (error) {
-			if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
-		}
-		await Bun.sleep(1);
-	}
-	throw new Error(`Timed out initializing daemon token in ${runtimeDir}`);
 }

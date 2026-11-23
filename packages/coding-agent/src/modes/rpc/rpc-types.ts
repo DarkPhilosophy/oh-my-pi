@@ -16,7 +16,7 @@ import type {
 	ThinkingContent,
 	ToolExample,
 } from "@oh-my-pi/pi-ai";
-import type { HostedTerminalDescriptor, HostedTerminalSize } from "../../daemon/terminal-bridge";
+import type { HostedTerminalDescriptor, HostedTerminalSize } from "../../session-daemon/terminal-bridge";
 import type { BashResult } from "../../exec/bash-executor";
 import type { ContextUsage } from "../../extensibility/extensions/types";
 import type { AgentSessionEvent, SessionStats } from "../../session/agent-session";

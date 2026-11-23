@@ -1,6 +1,6 @@
 import { beforeAll, expect, it } from "bun:test";
 import { Text, TUI } from "@oh-my-pi/pi-tui";
-import { HostedTerminal } from "../../../src/daemon/terminal-bridge";
+import { HostedTerminal } from "../../../src/session-daemon/terminal-bridge";
 import { EventController } from "../../../src/modes/controllers/event-controller";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
