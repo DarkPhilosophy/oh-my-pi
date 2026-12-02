@@ -5,6 +5,7 @@ import type { AssistantMessage, ImageContent, Model, Usage, UsageReport } from "
 import type {
 	Component,
 	Container,
+	Editor,
 	EditorTheme,
 	KeyId,
 	Loader,
@@ -627,6 +628,8 @@ export interface InteractiveModeContext {
 	 * own queued events will draw them.
 	 */
 	rebuildChatFromMessages(options?: { reuseSettledComponents?: boolean; sessionContext?: SessionContext }): void;
+	/** Give an editor a dialog owns the composer's clipboard routing and a cursor shape that shows its Vim mode. */
+	configureDialogEditor(editor: Editor): void;
 	setTodos(todos: TodoItem[] | TodoPhase[]): void;
 	reloadTodos(source?: AgentViewSession): Promise<void>;
 	toggleTodoExpansion(): void;

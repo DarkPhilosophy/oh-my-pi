@@ -7,6 +7,7 @@ import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controlle
 import { getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { holdBlockedStatus } from "@oh-my-pi/pi-coding-agent/utils/run-status";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CURSOR_MARKER, isFocusable, setKeybindings, type TUI } from "@oh-my-pi/pi-tui";
 
 beforeAll(async () => {
@@ -79,6 +80,8 @@ function createControllerContext() {
 		ui,
 		hookEditor: undefined,
 		closeLinkBrowser: () => {},
+		configureDialogEditor: () => {},
+		settings: Settings.isolated(),
 		rerenderInLinkBrowser: () => {},
 		rebuildTranscriptScrollback: () => {},
 		holdBlockedStatus,
