@@ -1,120 +1,104 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
-import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ReadToolGroupComponent } from "@oh-my-pi/pi-tui/chat/read-tool-group";
-import { TranscriptContainer } from "@oh-my-pi/pi-tui/chrome/transcript-container";
-import * as themeModule from "@oh-my-pi/pi-tui/theme";
-import type { Component } from "@oh-my-pi/pi-tui";
-
-import { cfgTuiHyperlinks } from "@oh-my-pi/pi-coding-agent/modes/settings";
-
-/** Minimal transcript block whose finalized state is fixed at construction. */
-class StubBlock implements Component {
-	constructor(private readonly finalized: boolean) {}
-	render(): string[] {
-		return ["below"];
-	}
-	isTranscriptBlockFinalized(): boolean {
-		return this.finalized;
-	}
-}
+/**
+ * A read group stays live (unsettled, so the terminal keeps repainting it
+ * instead of retiring it to scrollback) until the turn seals it: a parallel
+ * sibling appended below it must not freeze it at its pending row before a
+ * late read result lands.
+ */
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { isSettled, jsx } from "@oh-my-pi/pi-tui";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { ReadGroup, ReadGroupBlock } from "../src/ui/transcript/read-group";
+import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
+import { createModeTerminal } from "./helpers/mode-terminal";
 
 function successResult() {
 	return { content: [{ type: "text", text: "x" }], isError: false };
 }
 
-describe("ReadToolGroupComponent transcript freezing", () => {
+describe("read group transcript settling", () => {
 	beforeAll(async () => {
 		resetSettingsForTest();
 		await Settings.init({ inMemory: true });
-		await themeModule.initTheme(false, undefined, undefined, "dark", "light");
-	});
-
-	afterEach(() => {
-		cfgTuiHyperlinks.clearOverride(settings);
-		vi.restoreAllMocks();
 	});
 
 	afterAll(() => resetSettingsForTest());
 
-	// Regression: a parallel sibling tool finalizes the read group (breaks the
-	// run) and appends a block below it before the read's result lands. On
-	// ED3-risk terminals the container froze the group at its pending preview, so
-	// the late success result never repainted — the read stuck on "⏳ Read <path>".
-	it("repaints a late read result instead of freezing the pending preview", () => {
-		const tc = new TranscriptContainer();
-		const group = new ReadToolGroupComponent();
-		group.updateArgs({ path: "/tmp/example.ts:280-345" }, "id1");
-		tc.addChild(group);
-		tc.render(120); // Frame 1: group is the live (pending) block.
+	// Regression: a parallel sibling tool broke the read run and appended a block
+	// below it before the read's result landed; the group froze at its pending
+	// preview and the read stuck on "⏳ Read <path>".
+	it("repaints a late read result after a sibling block lands below it", () => {
+		const ctx = createInteractiveModeContext();
+		const reads = ctx.presentReadGroup();
+		reads.updateArgs({ path: "/tmp/example.ts:280-345" }, "id1");
+		ctx.present(() => jsx("text", { spans: [{ t: "below" }] }), { live: true });
 
-		// Sibling tool starts: group is closed to new entries and a non-finalized
-		// block is appended below it, all before the read result arrives.
-		group.finalize();
-		tc.addChild(new StubBlock(false));
-		tc.render(120); // Frame 2: group would cross out of the live region.
+		reads.updateResult(successResult(), false, "id1");
 
-		group.updateResult(successResult(), false, "id1"); // Late result.
-
-		const out = Bun.stripANSI(tc.render(120).join("\n"));
+		const out = renderTranscript(ctx).join("\n");
 		expect(out).toContain("Read /tmp/example.ts:280-345");
-		expect(out).toContain(themeModule.theme.status.success);
-		expect(out).not.toContain(themeModule.theme.status.pending);
+		expect(out).toContain(currentTheme().symbols.symbol("status.success"));
+		expect(out).not.toContain(currentTheme().symbols.symbol("status.pending"));
 	});
 
-	// The finalization seam the TranscriptContainer keys off of.
-	it("stays live until pending entries settle, then reports finalized", () => {
-		const group = new ReadToolGroupComponent();
-		group.updateArgs({ path: "/tmp/a.ts" }, "id1");
+	it("stays live while reads settle and settles once sealed", () => {
+		const ctx = createInteractiveModeContext();
+		const reads = ctx.presentReadGroup();
+		reads.updateArgs({ path: "/tmp/a.ts" }, "id1");
+		expect(isSettled(reads.block.node)).toBe(false);
 
-		// Open run → never finalized.
-		expect(group.isTranscriptBlockFinalized()).toBe(false);
+		// A settled read does not close the group: a later read in the run may still join.
+		reads.updateResult(successResult(), false, "id1");
+		expect(isSettled(reads.block.node)).toBe(false);
 
-		// Closed run but the read is still in flight → stay live so the result can
-		// still repaint.
-		group.finalize();
-		expect(group.isTranscriptBlockFinalized()).toBe(false);
-
-		// Result settled → safe to freeze.
-		group.updateResult(successResult(), false, "id1");
-		expect(group.isTranscriptBlockFinalized()).toBe(true);
+		reads.seal();
+		expect(isSettled(reads.block.node)).toBe(true);
 	});
 
-	it("keeps finished previews above the grouped pending footer while publishing only the completed prefix", () => {
-		const group = new ReadToolGroupComponent({ showContentPreview: true });
+	it("shows finished previews above the pending summary but publishes only a completed prefix in declaration order", async () => {
+		const term = createModeTerminal({ rows: 22 });
+		const { shell } = term.frame;
+		const group = new ReadGroup({ showContentPreview: true });
 		group.setExpanded(true);
-		for (const id of ["a", "b", "c", "d"]) group.updateArgs({ path: id + ".txt" }, id);
+		for (const id of ["a", "b", "c", "d"]) group.updateArgs({ path: `${id}.txt` }, id);
 		group.updateResult({ content: [{ type: "text", text: "LATER_RESULT" }] }, false, "b");
-		let rendered = Bun.stripANSI(group.render(120).join("\n"));
-		expect(rendered).toContain("Read (4)");
-		expect(rendered.indexOf("LATER_RESULT")).toBeLessThan(rendered.indexOf("Read (4)"));
-		expect(group.renderTranscriptStableRows(group.getTranscriptStableRows().length, 120)).toEqual([]);
-		group.updateResult({ content: [{ type: "text", text: "EARLIER_RESULT" }] }, false, "a");
-		const stable = group.renderTranscriptStableRows(group.getTranscriptStableRows().length, 120);
-		expect(Bun.stripANSI(stable.join("\n"))).toContain("EARLIER_RESULT");
-		expect(Bun.stripANSI(stable.join("\n"))).toContain("LATER_RESULT");
-		expect(stable).toEqual(group.render(120).slice(0, stable.length));
-		expect(Bun.stripANSI(stable.join("\n"))).not.toContain("Read (4)");
-		group.renameEntry("a", "renamed-a");
-		group.updateArgs({ path: "renamed-a.txt" }, "renamed-a");
-		expect(group.renderTranscriptStableRows(group.getTranscriptStableRows().length, 120)).toEqual(stable);
-		group.updateArgs({ path: "e.txt" }, "e");
-		rendered = Bun.stripANSI(group.render(120).join("\n"));
-		expect(rendered).toContain("Read (5)");
-		expect(group.renderTranscriptStableRows(2, 120)).toEqual(stable);
-		group.setToolActivityVisible(false);
-		expect(group.render(120)).toEqual([]);
-		expect(group.renderTranscriptStableRows(2, 120)).toEqual([]);
+		try {
+			await term.start();
+			shell.transcript.append(() => ReadGroupBlock({ group }));
+			await term.waitFor(rows => rows.some(row => row.includes("LATER_RESULT")));
+			const view = term.screen().join("\n");
+			expect(view).toContain("Read (4)");
+			expect(view.indexOf("LATER_RESULT")).toBeLessThan(view.indexOf("Read (4)"));
+			// A later live block makes the read group's stable prefix eligible for retirement.
+			shell.transcript.append(() => jsx("text", { text: Array(24).fill("Following output").join("\n") }));
+			await term.waitFor(rows => rows.some(row => row.includes("Following output")));
+			expect(term.scrollback().some(row => row.includes("LATER_RESULT"))).toBe(false);
+			group.updateResult({ content: [{ type: "text", text: "EARLIER_RESULT" }] }, false, "a");
+			await term.waitFor(() => term.scrollback().some(row => row.includes("LATER_RESULT")));
+			const prefix = term.scrollback().join("\n");
+			expect(prefix).toContain("EARLIER_RESULT");
+			expect(prefix.indexOf("EARLIER_RESULT")).toBeLessThan(prefix.indexOf("LATER_RESULT"));
+			expect(prefix).not.toContain("Read (4)");
+			group.renameEntry("a", "renamed-a");
+			group.updateArgs({ path: "renamed-a.txt" }, "renamed-a");
+			group.updateArgs({ path: "e.txt" }, "e");
+			await term.settle();
+			expect(term.scrollback().join("\n")).toBe(prefix);
+		} finally {
+			await shell.stop();
+			term.dispose();
+		}
 	});
 
 	// Turn-end safety: a read that never delivers a result (aborted turn) must not
-	// pin the live region forever. seal() forces it terminal.
-	it("seals a never-resolved pending read so it can freeze", () => {
-		const group = new ReadToolGroupComponent();
-		group.updateArgs({ path: "/tmp/a.ts" }, "id1");
-		group.finalize();
-		expect(group.isTranscriptBlockFinalized()).toBe(false);
+	// pin the live region forever.
+	it("seals a never-resolved pending read so it can settle", () => {
+		const ctx = createInteractiveModeContext();
+		const reads = ctx.presentReadGroup();
+		reads.updateArgs({ path: "/tmp/a.ts" }, "id1");
+		expect(isSettled(reads.block.node)).toBe(false);
 
-		group.seal();
-		expect(group.isTranscriptBlockFinalized()).toBe(true);
+		reads.seal();
+		expect(isSettled(reads.block.node)).toBe(true);
 	});
 });

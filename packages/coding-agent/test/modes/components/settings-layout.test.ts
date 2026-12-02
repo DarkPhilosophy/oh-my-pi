@@ -1,18 +1,16 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { all } from "@oh-my-pi/pi-coding-agent/config/registry";
 
-import { getSettingsForTab, SETTING_TABS, TAB_GROUPS } from "@oh-my-pi/pi-tui/overlays/settings-defs";
+import { getSettingsForTab, SETTING_TABS, TAB_GROUPS } from "@oh-my-pi/pi-coding-agent/config/settings-defs";
 import { createSettingsHost } from "@oh-my-pi/pi-coding-agent/config/settings-ui";
-import { createPluginSettingsHost } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/settings-host";
-import { SettingsSelectorComponent } from "@oh-my-pi/pi-tui/overlays/settings-selector";
-import { initTheme, setTheme } from "@oh-my-pi/pi-tui/theme";
+import { mountSettingsWindow, settingsScreen } from "../../helpers/settings-window";
 import { cfgRetryUsageAwareFallback } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
-beforeAll(async () => {
-	await initTheme();
-});
+const restoreTheme = currentTheme();
+afterAll(() => setCurrentTheme(restoreTheme));
 
 describe("settings layout", () => {
 	beforeEach(async () => {
@@ -96,61 +94,42 @@ describe("settings layout", () => {
 		expect(defs[2]?.condition?.()).toBe(true);
 	});
 
-	it("finds Max Retry Delay by its settings key and saves a 30-minute limit from the menu", () => {
+	it("finds Max Retry Delay by settings key and saves the next limit from the menu", () => {
 		const host = createSettingsHost();
-		const selector = new SettingsSelectorComponent(
-			{
-				availableThinkingLevels: [],
-				thinkingLevel: undefined,
-				availableThemes: [],
-				providers: [],
-				settings: host,
-				plugins: createPluginSettingsHost(process.cwd()),
-			},
-			{ onChange: () => {}, onCancel: () => {} },
-		);
-		for (const ch of "retry.maxDelayMs") selector.handleInput(ch);
-		expect(Bun.stripANSI(selector.render(90).join("\n"))).toContain("Max Retry Delay");
-		if (!/❯\s+Max Retry Delay/.test(Bun.stripANSI(selector.render(90).join("\n")))) {
-			selector.handleInput("\x1b[A");
+		const term = mountSettingsWindow({ context: { settings: host } });
+		try {
+			term.type("retry.maxDelayMs");
+			expect(settingsScreen(term)).toContain("Max Retry Delay");
+			// The neighboring usage-reset setting also mentions this key in its description.
+			term.press("up");
+			term.press("enter");
+			expect(settingsScreen(term)).toContain("30 min");
+			term.press("down");
+			term.press("enter");
+			expect(host.get("retry.maxDelayMs")).toBe(1_800_000);
+		} finally {
+			term.dispose();
 		}
-		selector.handleInput("\n");
-		expect(Bun.stripANSI(selector.render(90).join("\n"))).toContain("30 min");
-		selector.handleInput("\x1b[B");
-		selector.handleInput("\n");
-		expect(host.get("retry.maxDelayMs")).toBe(1_800_000);
 	});
 
-	it("renders preview inside SettingsSelectorComponent submenu without crashing", async () => {
-		await setTheme("dark");
-		const selector = new SettingsSelectorComponent(
-			{
-				availableThinkingLevels: [],
-				thinkingLevel: undefined,
-				availableThemes: ["dark", "light"],
-				providers: [],
-				settings: createSettingsHost(),
-				plugins: createPluginSettingsHost(process.cwd()),
-			},
-			{
-				onChange: () => {},
-				onCancel: () => {},
-			},
-		);
-
-		for (const ch of "composer shape") selector.handleInput(ch);
-		// Open the composer.shape submenu
-		selector.handleInput("\n");
-
-		const rendered = selector.render(80).join("\n");
-		expect(rendered).toContain("Composer Shape");
-		expect(rendered).toContain("Preview:");
-		expect(rendered).toContain("Ask anything");
-
-		// Cycle down to claude
-		selector.handleInput("\x1b[B");
-		const nextRendered = selector.render(80).join("\n");
-		expect(nextRendered).toContain("Claude Code");
-		expect(nextRendered).toContain("Preview:");
+	it("offers the composer shapes and redraws the preview as the highlighted option changes", () => {
+		const term = mountSettingsWindow();
+		try {
+			term.type("composer shape");
+			term.press("enter");
+			const rendered = settingsScreen(term);
+			expect(rendered).toContain("Composer Shape");
+			expect(rendered).toContain("Rounded Box");
+			expect(rendered).toContain("Claude Code");
+			const preview = (screen: string) => screen.split("Preview:")[1];
+			const first = preview(rendered);
+			expect(first).toContain("Ask anything");
+			term.press("down");
+			const next = preview(settingsScreen(term));
+			expect(next).toContain("Ask anything");
+			expect(next).not.toEqual(first);
+		} finally {
+			term.dispose();
+		}
 	});
 });

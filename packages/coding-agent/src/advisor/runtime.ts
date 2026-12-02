@@ -100,6 +100,8 @@ export interface AdvisorRuntimeHost {
 	notifyQuotaExhausted?(): void;
 	/** Stable identity for the live advisor model. Used to restore full transcript rendering after a model switch. */
 	getModelIdentity?(): string;
+	/** The first eligible delta was queued after an idle period. */
+	notifyReviewStarted?(): void;
 	/** Called once the runtime finishes draining its review backlog (or
 	 *  hard-stops), so the host can repaint UI that reflects whether the
 	 *  advisor is still going to comment on the current yield. */
@@ -692,6 +694,7 @@ export class AdvisorRuntime {
 		const parts = latest ? [...this.#held, latest] : this.#held;
 		this.#held = [];
 		if (parts.length === 0) return;
+		const wasReviewing = this.reviewing;
 		const last = parts[parts.length - 1]!;
 		this.#pending.push(
 			parts.length === 1
@@ -709,6 +712,13 @@ export class AdvisorRuntime {
 					},
 		);
 		this.#backlog++;
+		if (!wasReviewing && this.reviewing) {
+			try {
+				this.host.notifyReviewStarted?.();
+			} catch (err) {
+				logger.debug("advisor start notification failed", { err: String(err) });
+			}
+		}
 		this.#notifyWaiters();
 		void this.#drain();
 	}

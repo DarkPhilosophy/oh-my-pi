@@ -14,11 +14,13 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import * as judgment from "@oh-my-pi/pi-coding-agent/judgment";
+import { SessionStatusLine } from "@oh-my-pi/pi-coding-agent/modes/interactive/status-line";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { createRoot, effect } from "@oh-my-pi/pi-tui";
 import { SessionProviderBoundary } from "../src/session/session-provider-boundary";
 import { __resetDirsFromEnvForTests, getProjectAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 
@@ -31,6 +33,7 @@ function restoreEnv(key: string, value: string | undefined): void {
 }
 import * as advisorModule from "../src/advisor";
 import { createInMemoryAuthStorage, fixedAdvisorTools } from "./helpers/agent-session-setup";
+import { lineText } from "./helpers/session-status-line";
 
 import {
 	cfgAdvisorCurator,
@@ -802,7 +805,7 @@ describe("AgentSession advisor toggle", () => {
 		expect(sid).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
 		expect(sid).not.toContain("-advisor");
 	});
-	it("closes the eye only after a review completes on a yielded primary", async () => {
+	it.each(["off", "strict", "held"] as const)("shows review activity with advisor dispatch %s", async dispatch => {
 		// Review feedback on #10463: `yielded` must mean "finished reviewing, no
 		// more comments" — not merely "no queued work". A fresh runtime that has
 		// never reviewed anything stays open at rest, mid-turn repaints stay open
@@ -818,7 +821,11 @@ describe("AgentSession advisor toggle", () => {
 			},
 			streamFn: mock.stream,
 		});
-		const settings = Settings.isolated({ "compaction.enabled": false });
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"advisor.syncBacklog": dispatch === "held" ? "off" : dispatch,
+			"advisor.reviewInterval": dispatch === "held" ? 2 : 1,
+		});
 		settings.setModelRole("advisor", `${model.provider}/${model.id}`);
 		const reviewSession = new AgentSession({
 			agent: primaryAgent,
@@ -826,32 +833,66 @@ describe("AgentSession advisor toggle", () => {
 			settings,
 			modelRegistry,
 		});
+		const line = new SessionStatusLine(reviewSession);
+		line.previewSettings({ preset: "custom", leftSegments: ["session_name"], rightSegments: [] });
+		await reviewSession.sessionManager.setSessionName("Advisor activity fixture");
+		let painted = "";
+		const unmount = createRoot(dispose => {
+			effect(() => {
+				painted = lineText(line);
+			});
+			return dispose;
+		});
 
 		try {
 			expect(reviewSession.setAdvisorEnabled(true)).toBe(true);
 			const advisorAgent = reviewSession.getAdvisorAgent();
 			if (!advisorAgent) throw new Error("Expected advisor agent to exist");
+			const reviewStarted = Promise.withResolvers<void>();
+			const finishReview = Promise.withResolvers<void>();
 			// Deterministically complete the advisor review: append an assistant
 			// message so the runtime's turn-error check sees a finished turn.
 			vi.spyOn(advisorAgent, "prompt").mockImplementation(async () => {
+				reviewStarted.resolve();
+				await finishReview.promise;
 				advisorAgent.state.messages.push(advisorMessage(0.1, 1));
 			});
 
-			const yielded = () => reviewSession.getAdvisorStatusOverview().advisors[0]?.yielded;
+			const overview = () => reviewSession.getAdvisorStatusOverview().advisors[0];
 
 			// Fresh runtime, nothing reviewed yet — the eye stays open at rest.
-			expect(yielded()).toBe(false);
+			expect(overview()).toMatchObject({ yielded: false, reviewing: false });
+			expect(painted).toContain("Advisor activity fixture");
 
 			// Mid-turn — masked open even with an empty backlog.
 			reviewSession.agent.state.isStreaming = true;
-			expect(yielded()).toBe(false);
+			expect(overview()).toMatchObject({ yielded: false, reviewing: false });
 			reviewSession.agent.state.isStreaming = false;
 
-			// A primary turn completes and the advisor reviews it — eye closes.
-			await reviewSession.agent.prompt("do work");
-			await reviewSession.waitForAdvisorCatchup(2000);
-			expect(yielded()).toBe(true);
+			const turn = reviewSession.agent.prompt("do work");
+			try {
+				if (dispatch === "held") {
+					await turn;
+					expect(painted).toContain("Advisor activity fixture");
+					// Drain while the primary is already idle; no unrelated primary event can repaint it.
+					reviewSession.prepareForHeadlessAdvisorDrain();
+				}
+				await reviewStarted.promise;
+				expect(overview()).toMatchObject({ yielded: false, reviewing: true });
+				expect(painted).toContain("reviewing");
+				expect(painted).not.toContain("Advisor activity fixture");
+			} finally {
+				finishReview.resolve();
+				await turn;
+				await reviewSession.waitForAdvisorCatchup(2000);
+			}
+			expect(overview()).toMatchObject({ yielded: true, reviewing: false });
+			await Promise.resolve();
+			expect(painted).toContain("Advisor activity fixture");
+			expect(painted).not.toContain("reviewing");
 		} finally {
+			unmount();
+			line.dispose();
 			await reviewSession.dispose();
 		}
 	});

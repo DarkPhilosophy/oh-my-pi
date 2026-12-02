@@ -2,19 +2,31 @@ import { cfgUsageMaskAccountLabels } from "@oh-my-pi/pi-coding-agent/commands/se
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import { stripVTControlCharacters } from "node:util";
 import { AuthStorage, type UsageReport } from "@oh-my-pi/pi-ai";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CommandController, renderUsageReports } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import * as activityClient from "@oh-my-pi/pi-coding-agent/stats/activity-client";
-import { Container, visibleWidth } from "@oh-my-pi/pi-tui";
-import { UsageDashboardComponent } from "@oh-my-pi/pi-tui/overlays/usage-dashboard";
-import { getThemeByName, setThemeInstance, theme } from "@oh-my-pi/pi-tui/theme";
-import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { type KeyEvent, signal, type UiNode } from "@oh-my-pi/pi-tui";
+import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
+import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { Overlays } from "../../../src/ui/shell/overlays";
+import { initTheme } from "../../../src/ui/theme/service";
+import { nativeShell } from "../../helpers/native-shell";
+
+let theme: Theme;
+
+/** A key as the driver reports it. */
+function key(id: string, raw: string): KeyEvent {
+	return { id, kind: "press", raw };
+}
 
 describe("renderUsageReports content", () => {
-	beforeAll(async () => {
-		const darkTheme = await getThemeByName("dark");
-		if (!darkTheme) throw new Error("Expected dark theme");
-		setThemeInstance(darkTheme);
+	beforeAll(() => {
+		initTheme();
+		theme = currentTheme();
 	});
 
 	it("marks only the matching organization name active on metadata-only reset rows", () => {
@@ -609,18 +621,13 @@ describe("interactive /usage account visibility", () => {
 	const email = "shared@example.test";
 	const sessionId = "usage-visibility-test";
 	let authStorage: AuthStorage;
-	let mounted: UsageDashboardComponent | undefined;
-	let terminalRows: PropertyDescriptor | undefined;
+	let overlays: Overlays;
 
-	beforeAll(async () => {
-		const darkTheme = await getThemeByName("dark");
-		if (!darkTheme) throw new Error("Expected dark theme");
-		setThemeInstance(darkTheme);
+	beforeAll(() => {
+		initTheme();
 	});
 
 	beforeEach(async () => {
-		terminalRows = Object.getOwnPropertyDescriptor(process.stdout, "rows");
-		Object.defineProperty(process.stdout, "rows", { configurable: true, value: 40 });
 		vi.spyOn(Date, "now").mockReturnValue(now);
 		vi.spyOn(activityClient, "loadDailyActivity").mockImplementation(async push => {
 			push([]);
@@ -646,19 +653,31 @@ describe("interactive /usage account visibility", () => {
 	});
 
 	afterEach(() => {
-		mounted?.dispose();
-		mounted = undefined;
+		overlays?.closeAll();
 		authStorage?.close();
-		if (terminalRows) Object.defineProperty(process.stdout, "rows", terminalRows);
-		else Reflect.deleteProperty(process.stdout, "rows");
 		vi.restoreAllMocks();
 	});
+
+	function rowsShell() {
+		const focused = signal<UiNode | null>(null);
+		return {
+			overlays: new Overlays({ focused, focus: node => focused.set(node), fallback: () => null }),
+			focus: (node: UiNode | null) => focused.set(node),
+			size: () => ({ columns: 120, rows: 40 }),
+			native: () => false,
+		};
+	}
 
 	function command(
 		fetchUsageReports?: () => Promise<UsageReport[] | null>,
 		warnings: string[] = [],
+		shell: Pick<InteractiveModeContext["shell"], "overlays" | "focus" | "size" | "native"> = rowsShell(),
 	): CommandController {
-		const ctx = createInteractiveModeContext({
+		overlays = shell.overlays;
+		const settings = Settings.isolated();
+		cfgUsageMaskAccountLabels.override(settings, false);
+		const ctx = {
+			settings,
 			session: {
 				sessionId,
 				model: { provider: "anthropic" },
@@ -666,46 +685,40 @@ describe("interactive /usage account visibility", () => {
 				fetchUsageReports,
 				getUsageReportingModelSelectors: () => [],
 			},
-			ui: {
-				showOverlay: component => {
-					if (!(component instanceof UsageDashboardComponent)) throw new Error("Expected usage dashboard");
-					mounted = component;
-					return {
-						hide: () => {
-							mounted = undefined;
-						},
-						setHidden: () => {},
-						isHidden: () => false,
-					};
-				},
-			},
-			showWarning: message => {
+			shell,
+			showWarning: (message: string) => {
 				warnings.push(message);
 			},
-		});
-		cfgUsageMaskAccountLabels.override(ctx.settings, false);
+			showError: () => {},
+		} as unknown as InteractiveModeContext;
 		const selector = new SelectorController(ctx);
 		ctx.showUsageDashboard = reports => selector.showUsageDashboard(reports);
 		return new CommandController(ctx);
 	}
 
+	/** The open dashboard's layer (its keys are taken there), if any. */
+	function mounted(): UiNode | undefined {
+		return overlays.top()?.node;
+	}
+
 	function display(): string {
-		return stripVTControlCharacters(mounted?.render(120).join("\n") ?? "");
+		const layer = mounted();
+		return layer
+			? stripVTControlCharacters(renderBlock(layer, 120, { theme: currentTheme(), height: 40 }).rows.join("\n"))
+			: "";
+	}
+
+	function press(id: string, raw: string): void {
+		mounted()?.handlers.onKey?.(key(id, raw));
 	}
 
 	it("renders advisor status before usage refresh returns", async () => {
 		const refresh = Promise.withResolvers<UsageReport[] | null>();
-		let report: { render(width: number): readonly string[]; dispose?(): void } | undefined;
-		const ctx = createInteractiveModeContext({
-			reportContainer: new Container(),
-			commandReportRows: () => 20,
-			ui: {
-				terminal: { columns: 120, rows: 30 },
-				showOverlay: component => {
-					report = component;
-					return { hide: () => {}, setHidden: () => {}, isHidden: () => false };
-				},
-			},
+		const shell = rowsShell();
+		overlays = shell.overlays;
+		const ctx = {
+			keybindings: { keysFor: () => ["escape"] },
+			shell,
 			session: {
 				getAdvisorStats: () => ({
 					configured: true,
@@ -715,18 +728,22 @@ describe("interactive /usage account visibility", () => {
 					tokens: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 					cost: 0,
 					messages: { user: 0, assistant: 0, total: 0 },
-					advisors: [],
+					advisors: [{ name: "Review advisor", status: "paused" }],
 				}),
 				fetchUsageReports: () => refresh.promise,
 				modelRegistry: { authStorage },
 			},
-		});
+		} as unknown as InteractiveModeContext;
 		const result = new CommandController(ctx).handleAdvisorStatusCommand();
-		expect(report).toBeDefined();
-		expect(stripVTControlCharacters(report?.render(120).join("\n") ?? "")).toContain("Advisor Status");
-		refresh.resolve([]);
-		await result;
-		report?.dispose?.();
+		try {
+			expect(mounted()?.kind).toBe("overlay");
+			expect(display()).toContain("Advisor Status");
+			expect(display()).toContain("Review advisor");
+			expect(display()).toContain("[off]");
+		} finally {
+			refresh.resolve([]);
+			await result;
+		}
 	});
 
 	it("warns without opening the dashboard when usage reporting is not configured", async () => {
@@ -734,7 +751,37 @@ describe("interactive /usage account visibility", () => {
 		await command(undefined, warnings).handleUsageCommand();
 
 		expect(warnings).toEqual([expect.stringContaining("not configured")]);
-		expect(mounted).toBeUndefined();
+		expect(mounted()).toBeUndefined();
+	});
+
+	it("mounts /usage as a centered native sheet with a scrolling report and a Close footer", async () => {
+		await using ui = await nativeShell();
+		await command(async () => [], [], ui.shell).handleUsageCommand();
+
+		const sheet = ui.node("overlay");
+		expect(sheet.parent).toBe("layer");
+		expect(sheet.p).toMatchObject({
+			role: "omp.overlay.usage",
+			head: "Usage",
+			anchor: "center",
+			size: "lg",
+			modal: true,
+		});
+		const body = ui.node("col", "overview");
+		const footer = ui.node("row", "actions");
+		// The renderer pads the direct content column and pins its last action row.
+		expect(sheet.c).toHaveLength(1);
+		expect(body.parent).toBe(sheet.c[0] ?? null);
+		expect(body.p.role).toBe("omp.usage.body");
+		expect(footer.parent).toBe(body.parent);
+		expect(footer.p.role).toBe("omp.actions");
+		expect(mounted()?.children()[0]?.children().at(-1)?.key()).toBe("actions");
+		expect(ui.node("button", "close").parent).toBe(footer.id);
+
+		ui.send({ ev: "select", sf: ui.sf, id: ui.node("tabs", "tabs").id, item: "detail" });
+		expect(ui.node("tabs", "tabs").p.active).toBe("detail");
+		ui.click("button", "close");
+		expect(mounted()).toBeUndefined();
 	});
 
 	it("keeps a missing Claude subscription visible beside its same-email sibling's real usage", async () => {
@@ -756,6 +803,7 @@ describe("interactive /usage account visibility", () => {
 		};
 		await command(async () => [report]).handleUsageCommand();
 
+		expect(mounted()?.props()).toMatchObject({ size: "full", role: "omp.app.screen" });
 		const overview = display();
 		expect(overview).toContain("2 accts");
 		expect(overview).toContain(email);
@@ -764,7 +812,7 @@ describe("interactive /usage account visibility", () => {
 		expect(overview).toContain("75%");
 		expect(overview).not.toContain("Tavily");
 
-		mounted?.handleInput("\r");
+		press("enter", "\r");
 		const details = display();
 		expect(details).toMatch(/shared@example\.test.*org-personal.*usage unavailable/);
 		expect(details).toContain("shared@example.test (org-team)");
@@ -794,7 +842,7 @@ describe("interactive /usage account visibility", () => {
 			expect(overview).not.toContain("no limits");
 			expect(overview).not.toContain("Tavily");
 
-			mounted?.handleInput("\r");
+			press("enter", "\r");
 			const details = display();
 			expect(details).toMatch(/shared@example\.test.*org-team.*usage unavailable/);
 			expect(details).toMatch(/shared@example\.test.*org-personal.*usage unavailable/);
@@ -802,10 +850,10 @@ describe("interactive /usage account visibility", () => {
 			expect(details).not.toContain("%");
 			expect(details).not.toContain("Infinity");
 
-			mounted?.handleInput("\x1b");
+			press("escape", "\x1b");
 			expect(display()).toContain("2 accts");
-			mounted?.handleInput("\x1b");
-			expect(mounted).toBeUndefined();
+			press("escape", "\x1b");
+			expect(mounted()).toBeUndefined();
 		},
 	);
 });

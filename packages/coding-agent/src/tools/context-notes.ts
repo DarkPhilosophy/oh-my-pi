@@ -7,6 +7,7 @@ import type {
 	ToolApprovalDecision,
 } from "@oh-my-pi/pi-agent-core";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core/tokenizer";
+import { ToolError } from "./tool-errors";
 import { prompt } from "@oh-my-pi/pi-utils";
 import contextNotesTextDescription from "../prompts/tools/context-notes-text.md" with { type: "text" };
 import {
@@ -20,7 +21,6 @@ import newContextDescription from "../prompts/tools/new-context.md" with { type:
 import newContextRefusedPrompt from "../prompts/tools/new-context-refused.md" with { type: "text" };
 import type { ToolSession } from ".";
 import { throwIfAborted } from "./tool-errors";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 
 import {
 	cfgCompactionContextNotesMaxBytes,

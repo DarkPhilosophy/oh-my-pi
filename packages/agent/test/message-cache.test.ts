@@ -90,6 +90,22 @@ describe("estimate cache settle gate", () => {
 		// Unsettled assistants never read the cache, so the grown content is recounted.
 		expect(after).toBeGreaterThan(before);
 	});
+
+	test("recounts in-place streamed tool arguments through a boolean flip and a bigint update", () => {
+		const args: Record<string, unknown> = { confirm: true };
+		const streaming: AssistantMessage = {
+			...settledAssistant(""),
+			usage: usage(0),
+			content: [{ type: "toolCall", id: "streamed", name: "check", arguments: args }],
+		};
+		const count = () => tokenizer.countMessage(streaming);
+		const initial = count();
+		args.confirm = false;
+		// 16 → 17 serialized bytes crosses the approximate token boundary.
+		expect(count()).toBe(initial + 1);
+		args.offset = 9_007_199_254_740_993n;
+		expect(count()).toBe(tokenizer.countTokens(["check", '{"confirm":false,"offset":"9007199254740993"}']));
+	});
 });
 
 describe("estimate cache option split", () => {

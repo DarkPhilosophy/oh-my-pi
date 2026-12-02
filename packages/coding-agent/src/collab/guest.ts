@@ -24,7 +24,7 @@ import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantMessageEvent, ImageContent } from "@oh-my-pi/pi-ai";
 import { getConfigRootDir, logger, toError } from "@oh-my-pi/pi-utils";
 import { takeAutoRejoin } from "@oh-my-pi/pi-wire";
-import type { AgentHubRemote, AgentHubRemoteTranscript } from "@oh-my-pi/pi-tui/overlays/agent-hub";
+import type { AgentHubRemote, AgentHubRemoteTranscript } from "../modes/view-model/overlays/agent-hub";
 import type { InteractiveModeContext } from "../modes/types";
 import { AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionEvent } from "../session/agent-session";
@@ -32,7 +32,7 @@ import { fromWireEvent } from "../session/loop-end-wire";
 import type { SessionEntry } from "../session/session-entries";
 import { mintSessionId, SessionManager } from "../session/session-manager";
 import { FileSessionStorage } from "../session/session-storage";
-import { shouldDisableReasoning, toReasoningEffort } from "@oh-my-pi/pi-tui/thinking";
+import { shouldDisableReasoning, toReasoningEffort } from "../thinking/levels";
 import { emitSubagentFrame } from "../utils/event-bus";
 import { GuestLifecycleEmitter } from "../extensibility/extensions/lifecycle-mirror";
 import { setSessionTerminalTitle } from "../utils/title-generator";
@@ -97,8 +97,7 @@ interface PendingSnapshot {
 /** Minimal context surface the idle-state reconciler mutates. */
 export interface GuestIdleReconcilerCtx {
 	statusLine: { markActivityEnd: () => void };
-	statusContainer: Pick<InteractiveModeContext["statusContainer"], "disposeChildren">;
-	loadingAnimation: { stop: () => void } | undefined;
+	clearWorking: InteractiveModeContext["clearWorking"];
 }
 
 /**
@@ -107,61 +106,32 @@ export interface GuestIdleReconcilerCtx {
  * dropped the event mid-stream. Reached via {@link reconcileGuestSnapshotHostState}
  * (the live `state`-frame and welcome/resync reconciler) when the host reports `isStreaming === false`:
  * folds the in-flight active-time window into the per-session meter (so
- * `time_spent` stops ticking) and stops the `Working…` loader if one is
- * still animating. No-op when the host is still streaming.
+ * `time_spent` stops ticking) and takes down the turn's `Working…` row if one
+ * still shows. No-op when the host is still streaming.
  *
- * Exported for direct unit testing; mutates the loader field on `ctx` so
- * the same loader is not stopped twice on subsequent reconciliations.
+ * Exported for direct unit testing.
  */
 export function reconcileGuestIdleHostState(ctx: GuestIdleReconcilerCtx, isStreaming: boolean): void {
 	if (isStreaming) return;
 	ctx.statusLine.markActivityEnd();
-	if (ctx.loadingAnimation) {
-		ctx.loadingAnimation.stop();
-		ctx.loadingAnimation = undefined;
-		ctx.statusContainer.disposeChildren();
-	}
+	ctx.clearWorking("turn");
 }
 
 /** Reconcile a welcome/resync snapshot's host activity state into the guest meter. */
 export interface GuestSnapshotActivityReconcilerCtx extends GuestIdleReconcilerCtx {
 	statusLine: GuestIdleReconcilerCtx["statusLine"] & { markActivityStart: () => void };
 	/**
-	 * Start (or re-attach) the live "Working…" loader. Mirrors
-	 * `InteractiveModeContext.ensureLoadingAnimation`, which is what
-	 * `EventController` calls on `agent_start`. Required so a guest that
-	 * missed an earlier `agent_start` (a reconnect dropped it mid-stream)
-	 * starts its spinner when the host later reports it is streaming.
+	 * Show the turn's "Working…" row unless a compaction or retry row holds the status row.
+	 * `EventController` calls it on `agent_start`; a guest that missed an earlier `agent_start`
+	 * (a reconnect dropped it mid-stream) needs it when the host later reports it is streaming.
 	 */
-	ensureLoadingAnimation: InteractiveModeContext["ensureLoadingAnimation"];
-	autoCompactionLoader: InteractiveModeContext["autoCompactionLoader"];
-	retryLoader: InteractiveModeContext["retryLoader"];
-}
-
-/** Status-area state which cannot outlive removal of its child components. */
-export interface GuestTransientStatusCtx {
-	statusContainer: Pick<InteractiveModeContext["statusContainer"], "clear">;
-	autoCompactionLoader: InteractiveModeContext["autoCompactionLoader"];
-	retryLoader: InteractiveModeContext["retryLoader"];
-}
-
-/** Stop and forget status-area loaders before detaching their components. */
-export function clearGuestTransientStatus(ctx: GuestTransientStatusCtx): void {
-	if (ctx.autoCompactionLoader) {
-		ctx.autoCompactionLoader.stop();
-		ctx.autoCompactionLoader = undefined;
-	}
-	if (ctx.retryLoader) {
-		ctx.retryLoader.stop();
-		ctx.retryLoader = undefined;
-	}
-	ctx.statusContainer.clear();
+	ensureWorkingRow: InteractiveModeContext["ensureWorkingRow"];
 }
 
 export function reconcileGuestSnapshotHostState(ctx: GuestSnapshotActivityReconcilerCtx, isStreaming: boolean): void {
 	if (isStreaming) {
 		ctx.statusLine.markActivityStart();
-		if (!ctx.autoCompactionLoader && !ctx.retryLoader) ctx.ensureLoadingAnimation();
+		ctx.ensureWorkingRow();
 		return;
 	}
 	reconcileGuestIdleHostState(ctx, false);
@@ -597,29 +567,14 @@ export class CollabGuestLink {
 		this.#assistantStreamSynced = false;
 		this.#streamedSnapshot = undefined;
 		setSessionTerminalTitle(pending.state.sessionName ?? pending.header.title, pending.state.cwd);
-		// No eager teardown here: renderInitialMessages() stages the replacement
-		// transcript and disposes the visible children only when the staged tree
-		// commits (ui-helpers), which both preserves its atomicity/rollback
-		// behavior and unregisters live tool blocks from the shared spinner
-		// ticker via ToolExecutionComponent.dispose().
+		// Replay stages off-screen. Only a successful commit replaces the mounted rows
+		// and takes their painters off the terminal clock.
 		try {
 			await this.#ctx.renderInitialMessages({ clearTerminalHistory: true });
 		} catch (err) {
-			// #clearTransientUi() above already dropped the pendingTools blocks,
-			// and #handleToolExecutionEnd settles a displaceable wait/todo result out
-			// of pendingTools into EventController's own trackers instead (Codex
-			// review on #9377): orphanedLiveBlocks folds both in via
-			// takeDisplaceableComponents() above, or a still-animated "waiting" card
-			// would survive the resync with no remaining reference to stop it. A
-			// failed renderInitialMessages() restores the untouched visible
-			// container without disposing its children (its own rollback only tears
-			// down the staged tree that never committed), so every orphaned block
-			// here is still a live, rendered row. dispose() would be wrong: it
-			// propagates teardown to a component's own renderer children
-			// (Container.dispose()), releasing resources that row's still-visible
-			// children may use (Codex review on #9377). seal() only unregisters the
-			// shared-ticker registration and stops the animation, leaving the
-			// rendered row and its children intact.
+			// A failed staging pass leaves the visible tree mounted. Freeze both
+			// pending calls and displaceable wait/todo results in place: disposing
+			// the blocks would also discard the rows and their render resources.
 			for (const handle of orphanedLiveBlocks) {
 				handle.seal();
 			}
@@ -700,8 +655,6 @@ export class CollabGuestLink {
 				this.#updateStatusSegment();
 				reconcileGuestSnapshotHostState(this.#ctx, frame.state.isStreaming);
 				this.#reconcileLifecycle(frame.state.isStreaming);
-				this.#ctx.statusLine.invalidate();
-				this.#ctx.ui.requestRender();
 				break;
 			}
 			case "bus":
@@ -746,7 +699,7 @@ export class CollabGuestLink {
 		// in-flight assistant message predates the snapshot. message_update
 		// carries the full accumulating message, so synthesize the missing start
 		// before the first orphaned update; every other handler is tolerant of
-		// unknown anchors (guarded by streamingComponent/pendingTools lookups).
+		// unknown anchors (guarded by streaming/pendingTools lookups).
 		if (event.type === "message_start" && event.message.role === "assistant") {
 			this.#assistantStreamSynced = true;
 			this.#streamedSnapshot = event.message;
@@ -966,17 +919,11 @@ export class CollabGuestLink {
 
 	#clearTransientUi(): void {
 		this.#clearUiRequests();
-		clearGuestTransientStatus(this.#ctx);
-		this.#ctx.pendingShellContainer.clear();
-		this.#ctx.pendingMessagesContainer.clear();
+		// The view's transient rows, streaming state and pending tools go; the compaction queue
+		// belonged to the session being left, so it is dropped rather than handed to the editor.
+		this.#ctx.clearTransientSessionUi({ viewOnly: true });
 		this.#ctx.compactionQueuedMessages = [];
-		this.#ctx.streamingComponent = undefined;
-		this.#ctx.streamingMessage = undefined;
-		this.#ctx.pendingTools.clear();
-		if (this.#ctx.loadingAnimation) {
-			this.#ctx.loadingAnimation.stop();
-			this.#ctx.loadingAnimation = undefined;
-		}
+		this.#ctx.updatePendingMessagesDisplay();
 	}
 
 	#restoreAfterDisconnect(): void {
@@ -1044,13 +991,11 @@ export class CollabGuestLink {
 			throw new Error("Local session restoration was cancelled");
 		}
 		setSessionTerminalTitle(this.#ctx.sessionManager.getSessionName(), this.#ctx.sessionManager.getCwd());
-		this.#ctx.statusLine.invalidate();
+		this.#ctx.statusLine.refresh();
 		this.#ctx.statusLine.resetActiveTime();
-		this.#ctx.ui.requestRender();
 		this.#ctx.updateEditorBorderColor();
 		await this.#ctx.renderInitialMessages({ clearTerminalHistory: true });
 		await this.#ctx.reloadTodos();
-		this.#ctx.ui.requestRender(true, { clearScrollback: true });
 	}
 
 	#updateStatusSegment(): void {

@@ -1,41 +1,112 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import type { Message } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ToolExecutionComponent } from "@oh-my-pi/pi-tui/chat/tool-execution";
+import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { cfgDisplayCollapseCompacted, cfgStartupQuiet } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { Text } from "@oh-my-pi/pi-tui";
+import { type JSXNode, jsx, type UiNode } from "@oh-my-pi/pi-tui";
+import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { cfgDisplayCollapseCompacted } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { initTheme } from "../src/ui/theme/service";
+import { createModeTerminal, type ModeTerminal, transcriptText } from "./helpers/mode-terminal";
+
+function line(text: string): () => JSXNode {
+	return () => jsx("text", { text });
+}
+
+function within(root: UiNode, node: UiNode | null): boolean {
+	return node !== null && (root === node || root.children().some(child => within(child, node)));
+}
+
+interface Described {
+	readonly k: string;
+	readonly p?: Readonly<Record<string, unknown>>;
+	readonly scroll?: unknown;
+	readonly c?: readonly Described[];
+}
+
+function find(root: Described | undefined, matches: (node: Described) => boolean): Described | undefined {
+	if (!root || matches(root)) return root;
+	for (const child of root.c ?? []) {
+		const found = find(child, matches);
+		if (found) return found;
+	}
+	return undefined;
+}
+
+function assistant(content: AssistantMessage["content"], stopReason: AssistantMessage["stopReason"]): AssistantMessage {
+	return {
+		role: "assistant",
+		content,
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "claude-sonnet-4-5",
+		stopReason,
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		timestamp: Date.now(),
+	};
+}
+
+interface ToolFlow {
+	readonly id: string;
+	/** Final before the report appears or only in the rebuilt history, respectively. */
+	readonly settled?: "already" | "replayed";
+}
+
+const REPORT = "Deferred command report";
+const COMPACTED_PREFIX = "Prefix discarded by compaction";
+const NOTICE = "command output queued";
+const toolCommand = (id: string) => `printf ${id}`;
+
+/** Assert the terminal-painted body contains each anchor exactly once and in the supplied order. */
+function expectOrder(text: string, ...anchors: string[]): void {
+	let previous = -1;
+	for (const anchor of anchors) {
+		const at = text.indexOf(anchor);
+		expect(at).toBeGreaterThan(previous);
+		expect(text.lastIndexOf(anchor)).toBe(at);
+		previous = at;
+	}
+}
+
+function resultFor(id: string): ToolResultMessage {
+	return {
+		role: "toolResult",
+		toolCallId: id,
+		toolName: "bash",
+		content: [{ type: "text", text: "" }],
+		isError: false,
+		timestamp: Date.now(),
+	};
+}
 
 describe("issue #4806 command output during streaming", () => {
 	let authStorage: AuthStorage;
 	let mode: InteractiveMode;
 	let session: AgentSession;
-	let streaming = true;
+	let streaming: boolean;
 	let tempDir: TempDir;
+	let term: ModeTerminal;
 
-	beforeAll(() => {
-		initTheme();
-	});
+	beforeAll(() => initTheme());
 
 	beforeEach(async () => {
-		vi.spyOn(process.stdout, "write").mockReturnValue(true);
-		vi.spyOn(process.stdin, "resume").mockReturnValue(process.stdin);
-		vi.spyOn(process.stdin, "pause").mockReturnValue(process.stdin);
-		vi.spyOn(process.stdin, "setEncoding").mockReturnValue(process.stdin);
-		if (typeof process.stdin.setRawMode === "function") {
-			vi.spyOn(process.stdin, "setRawMode").mockReturnValue(process.stdin);
-		}
-
 		resetSettingsForTest();
 		tempDir = TempDir.createSync("@pi-issue-4806-");
 		await Settings.init({ inMemory: true, cwd: tempDir.path() });
@@ -43,21 +114,26 @@ describe("issue #4806 command output during streaming", () => {
 		const modelRegistry = new ModelRegistry(authStorage);
 		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected claude-sonnet-4-5 test model");
+		const settings = Settings.isolated();
+		cfgStartupQuiet.set(settings, true);
 		session = new AgentSession({
 			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
-			settings: Settings.isolated(),
+			settings,
 			modelRegistry,
 		});
 		streaming = true;
 		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => streaming });
-		mode = new InteractiveMode(session, "test");
+		term = createModeTerminal({ columns: 100, rows: 40 });
+		await term.start();
+		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, term.frame);
 		mode.isInitialized = true;
-		mode.ui.requestRender = vi.fn();
 	});
 
 	afterEach(async () => {
 		mode?.stop();
+		await mode?.shell.stop();
+		term?.dispose();
 		HistoryStorage.close();
 		vi.restoreAllMocks();
 		await session?.dispose();
@@ -66,500 +142,289 @@ describe("issue #4806 command output during streaming", () => {
 		resetSettingsForTest();
 	});
 
-	it("mounts slash-command output at the message boundary, after the block it was typed during", async () => {
-		const streamedReply = new Text("agent is streaming", 0, 0) as Text & {
-			isTranscriptBlockFinalized?: () => boolean;
-		};
-		streamedReply.isTranscriptBlockFinalized = () => false;
-		mode.chatContainer.addChild(streamedReply);
+	const goNative = () => vi.spyOn(mode.shell, "native").mockReturnValue(true);
+	const report = () => mode.shell.dock.slot("report");
+	const text = () => transcriptText(mode.shell);
+	function queueReport() {
+		mode.presentCommandOutput(line(REPORT));
+	}
 
-		mode.presentCommandOutput(new Text("Available Tools", 0, 0));
+	it("opens a short terminal report as a focused sheet; Esc leaves the turn and transcript alone", async () => {
+		const reply = mode.present(line("Agent is still streaming"), { live: true });
+		new InputController(mode).setupKeyHandlers();
+		mode.shell.focus(mode.composer.field);
+		const abort = vi.spyOn(session, "abort");
+		mode.handleToolsCommand();
+		await term.waitFor(rows => rows.some(row => row.includes("Available Tools")));
+		const overlay = mode.shell.overlays.top();
+		expect(overlay).toBeDefined();
+		expect(within(overlay!.node, mode.shell.focused())).toBe(true);
+		expect(report().occupied()).toBe(false);
+		expect(mode.shell.transcript.blocks()).toEqual([reply]);
+		term.press("escape");
+		await term.waitFor(() => !mode.shell.overlays.open());
+		expect(mode.shell.focused()).toBe(mode.composer.field);
+		expect(abort).not.toHaveBeenCalled();
+		expect(mode.shell.transcript.blocks()).toEqual([reply]);
+	});
 
-		// Queued while the reply streams: mounting above the block that started
-		// before the command would read as if it had been typed earlier.
-		expect(mode.chatContainer.children).toHaveLength(1);
-		expect(mode.chatContainer.render(80).join("\n")).not.toContain("Available Tools");
-
-		mode.mountQueuedCommandOutput();
-
-		expect(mode.chatContainer.children).toHaveLength(2);
-		expect(mode.chatContainer.children[0]).toBe(streamedReply);
-		let transcript = mode.chatContainer.render(80).join("\n");
-		expect(transcript.match(/Available Tools/g)).toHaveLength(1);
-
-		// Turn end neither remounts nor duplicates the already-settled panel.
+	it("opens native reports as focused sheets, replaces them, and scrolls the long body", async () => {
+		goNative();
 		streaming = false;
-		await mode.eventController.handleEvent({ type: "agent_end", messages: [] } as AgentSessionEvent);
+		mode.shell.focus(mode.composer.field);
+		const sheet = () => mode.shell.overlays.top();
+		const describeSheet = (): Described | undefined => {
+			const node = sheet()?.node;
+			return node ? (describeTree(node, staticEnvironment(currentTheme())) as Described) : undefined;
+		};
+		mode.handleToolsCommand();
+		expect(describeSheet()).toMatchObject({ k: "overlay", p: { size: "lg", modal: true } });
+		expect(within(sheet()!.node, mode.shell.focused())).toBe(true);
+		expect(mode.shell.transcript.blocks()).toHaveLength(0);
+		expect(report().occupied()).toBe(false);
 
-		expect(mode.chatContainer.children).toHaveLength(2);
-		transcript = mode.chatContainer.render(80).join("\n");
-		expect(transcript.match(/Available Tools/g)).toHaveLength(1);
+		const first = sheet();
+		await mode.handleChangelogCommand("full");
+		expect(first?.closed).toBe(true);
+		expect(mode.shell.overlays.nodes()).toHaveLength(1);
+		const bodyScroll = () => find(describeSheet(), node => node.scroll !== undefined)?.scroll;
+		expect(bodyScroll()).toBeUndefined();
+		term.press("pagedown");
+		await term.settle();
+		expect(bodyScroll()).toEqual({ by: "page-down", n: 1 });
+		term.press("pagedown");
+		await term.settle();
+		expect(bodyScroll()).toEqual({ by: "page-down", n: 2 });
+		term.press("escape");
+		await term.waitFor(() => !mode.shell.overlays.open());
+		expect(mode.shell.focused()).toBe(mode.composer.field);
 	});
 
-	it("keeps mid-turn slash-command output through a transcript rebuild", () => {
-		mode.presentCommandOutput(new Text("Available Tools", 0, 0));
-		mode.mountQueuedCommandOutput();
-
-		// Compaction/auto-compaction rebuilds replay only state.messages, which
-		// never contains command panels; the mid-turn panel must survive anyway.
-		mode.rebuildChatFromMessages();
-
-		const transcript = mode.chatContainer.render(80).join("\n");
-		expect(transcript.match(/Available Tools/g)).toHaveLength(1);
+	it("closes a native report when replacing the transcript", () => {
+		goNative();
+		streaming = false;
+		mode.shell.focus(mode.composer.field);
+		mode.handleContextCommand();
+		expect(mode.shell.overlays.open()).toBe(true);
+		mode.resetTranscript();
+		expect(mode.shell.overlays.open()).toBe(false);
+		expect(mode.shell.focused()).toBe(mode.composer.field);
 	});
 
-	// A settled todo snapshot no longer counts as live: fork commit 1faadd6757
-	// ("preserve logical live frames and exact-once history") finalizes
-	// displaceable blocks, so the live region here is a tool call whose result
-	// has not landed yet.
-	it("keeps restored slash-command output after a replayed live tool call", () => {
-		const command = "printf still-running";
-		const pendingTool = new ToolExecutionComponent(
-			"bash",
-			{ command },
-			{},
-			undefined,
-			mode.ui,
-			tempDir.path(),
-			"live-anchor",
-		);
+	it("mounts a mid-turn command once after the assistant message without a report preview", async () => {
+		const reply = assistant([{ type: "text", text: "Assistant reply anchors the report" }], "stop");
+		await mode.eventController.handleEvent({ type: "message_start", message: reply });
+		queueReport();
+		expect(text()).not.toContain(REPORT);
+		await term.settle();
+		expect(term.text()).not.toContain(REPORT);
+		expect(term.text()).not.toContain(NOTICE);
+		await mode.eventController.handleEvent({ type: "message_end", message: reply });
+		expectOrder(text(), "Assistant reply anchors the report", REPORT);
+		streaming = false;
+		await mode.eventController.handleEvent({ type: "agent_end", messages: [reply] });
+		expectOrder(text(), "Assistant reply anchors the report", REPORT);
+	});
+
+	it("waits two seconds before showing one notice, counts commands, and mounts panels in order", async () => {
+		await term.settle();
+		vi.useFakeTimers();
 		try {
-			mode.chatContainer.addChild(pendingTool);
-			mode.pendingTools.set("live-anchor", pendingTool);
-			mode.presentCommandOutput(new Text("Available Tools", 0, 0));
+			mode.presentCommandOutput(() => [line("First panel")(), line("Second panel")()]);
+			vi.advanceTimersByTime(1999);
+			mode.shell.host?.renderNow();
+			expect(term.text()).not.toContain(NOTICE);
+			expect(term.text()).not.toContain("First panel");
+
+			vi.advanceTimersByTime(1);
+			mode.shell.host?.renderNow();
+			expect(term.screen().filter(row => row.includes(NOTICE))).toHaveLength(1);
+			mode.presentCommandOutput(line("Third panel"));
+			mode.shell.host?.renderNow();
+			expect(term.screen().filter(row => row.includes("2 command outputs queued"))).toHaveLength(1);
+			expect(term.text()).not.toMatch(/First panel|Second panel|Third panel/);
+
 			mode.mountQueuedCommandOutput();
-			const commandPanel = mode.chatContainer.children[mode.chatContainer.children.length - 1]!;
+			mode.shell.host?.renderNow();
+			expect(term.screen().some(row => row.includes("command outputs queued"))).toBe(false);
+			expectOrder(term.text(), "First panel", "Second panel", "Third panel");
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 
-			const assistant = {
-				role: "assistant",
-				content: [{ type: "toolCall", id: "live-anchor", name: "bash", arguments: { command } }],
-				api: "anthropic-messages",
-				provider: "anthropic",
-				model: "claude-sonnet-4-5",
-				stopReason: "toolUse",
-				usage: {
-					input: 1,
-					output: 1,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 2,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
+	it("cancels the delay and discards queued output on a same-session reset", async () => {
+		await term.settle();
+		vi.useFakeTimers();
+		try {
+			mode.presentCommandOutput(line("Stale panel"));
+			vi.advanceTimersByTime(1900);
+			mode.clearTransientSessionUi();
+			queueReport();
+			vi.advanceTimersByTime(100);
+			mode.shell.host?.renderNow();
+			expect(term.text()).not.toContain(NOTICE);
+			vi.advanceTimersByTime(1900);
+			mode.shell.host?.renderNow();
+			expect(term.screen().filter(row => row.includes(NOTICE))).toHaveLength(1);
+			mode.mountQueuedCommandOutput();
+			mode.shell.host?.renderNow();
+			expect(term.text()).toContain(REPORT);
+			expect(term.text()).not.toContain("Stale panel");
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it.each(["idle", "native"] as const)("mounts output immediately without a notice when %s", async kind => {
+		if (kind === "idle") streaming = false;
+		else goNative();
+		queueReport();
+		expect(text()).toContain(REPORT);
+		await term.settle();
+		expect(term.screen().some(row => row.includes(NOTICE))).toBe(false);
+	});
+
+	it("flushes deferred command output at turn end if no assistant boundary occurred", async () => {
+		mode.present(line("Live transcript block"), { live: true });
+		queueReport();
+		expect(text()).not.toContain(REPORT);
+		streaming = false;
+		await mode.eventController.handleEvent({ type: "agent_end", messages: [] });
+		expectOrder(text(), "Live transcript block", REPORT);
+	});
+
+	it("keeps mid-turn command output through a rebuild even without a tool anchor", () => {
+		queueReport();
+		mode.mountQueuedCommandOutput();
+		mode.rebuildChatFromMessages();
+		expectOrder(text(), REPORT);
+	});
+
+	const flows: readonly [description: string, compact: boolean, tools: readonly ToolFlow[]][] = [
+		["keeps output after the same live tool", false, [{ id: "live-anchor" }]],
+		["keeps output after a completed tool is rebuilt", false, [{ id: "settled-anchor", settled: "replayed" }]],
+		[
+			"keeps output after the anchor when compaction removes its prefix",
+			true,
+			[{ id: "compacted-anchor", settled: "replayed" }],
+		],
+		[
+			"keeps a pending tool before its rebuilt sibling after compaction",
+			true,
+			[{ id: "first-live" }, { id: "later-settled", settled: "already" }],
+		],
+		[
+			"keeps output after the last of two rebuilt tools",
+			false,
+			[
+				{ id: "earlier-settled", settled: "already" },
+				{ id: "last-replayed", settled: "replayed" },
+			],
+		],
+	];
+
+	it.each(flows)("%s", (_description, compact, tools) => {
+		const manager = session.sessionManager;
+		if (compact) {
+			cfgDisplayCollapseCompacted.set(session.settings, true);
+			manager.appendMessage({
+				role: "user",
+				content: [{ type: "text", text: COMPACTED_PREFIX }],
 				timestamp: Date.now(),
-			} as unknown as Message;
-			session.sessionManager.appendMessage(assistant);
-			session.agent.replaceMessages(session.sessionManager.buildSessionContext().messages);
-
-			mode.rebuildChatFromMessages();
-
-			const commandPanelIndex = mode.chatContainer.children.indexOf(commandPanel);
-			const liveBlockIndex = mode.chatContainer.children.findIndex(child => {
-				const block = child as Text & { isTranscriptBlockFinalized?: () => boolean };
-				return block.isTranscriptBlockFinalized?.() === false;
 			});
-			expect(commandPanelIndex).toBeGreaterThanOrEqual(0);
-			expect(liveBlockIndex).toBeGreaterThanOrEqual(0);
-			expect(commandPanelIndex).toBeGreaterThan(liveBlockIndex);
-		} finally {
-			pendingTool.stopAnimation();
-		}
-	});
-
-	it("keeps command output after a tool block that settles before the rebuild", () => {
-		const command = "printf command-anchor";
-		const pendingTool = new ToolExecutionComponent(
-			"bash",
-			{ command },
-			{},
-			undefined,
-			mode.ui,
-			tempDir.path(),
-			"command-anchor",
-		);
-		try {
-			mode.chatContainer.addChild(pendingTool);
-			mode.pendingTools.set("command-anchor", pendingTool);
-			mode.presentCommandOutput(new Text("Available Tools", 0, 0));
-			mode.mountQueuedCommandOutput();
-			const commandPanel = mode.chatContainer.children[mode.chatContainer.children.length - 1]!;
-			expect(mode.chatContainer.children.indexOf(commandPanel)).toBeGreaterThan(
-				mode.chatContainer.children.indexOf(pendingTool),
-			);
-
-			const assistant = {
-				role: "assistant",
-				content: [{ type: "toolCall", id: "command-anchor", name: "bash", arguments: { command } }],
-				api: "anthropic-messages",
-				provider: "anthropic",
-				model: "claude-sonnet-4-5",
-				stopReason: "toolUse",
-				usage: {
-					input: 1,
-					output: 1,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 2,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
-				timestamp: Date.now(),
-			} as unknown as Message;
-			const result = {
-				role: "toolResult",
-				toolCallId: "command-anchor",
-				toolName: "bash",
-				content: [{ type: "text", text: "" }],
-				isError: false,
-				timestamp: Date.now(),
-			} as unknown as Message;
-			session.sessionManager.appendMessage(assistant);
-			session.sessionManager.appendMessage(result);
-			session.agent.replaceMessages(session.sessionManager.buildSessionContext().messages);
-
+			manager.appendMessage(assistant([{ type: "text", text: "Reply before the compaction boundary" }], "stop"));
 			mode.rebuildChatFromMessages();
-
-			const settledToolIndex = mode.chatContainer.children.findIndex(child =>
-				Bun.stripANSI(child.render(120).join("\n")).includes(command),
-			);
-			expect(settledToolIndex).toBeGreaterThanOrEqual(0);
-			expect(mode.chatContainer.children.indexOf(commandPanel)).toBeGreaterThan(settledToolIndex);
-		} finally {
-			pendingTool.stopAnimation();
+			expect(text()).toContain(COMPACTED_PREFIX);
 		}
-	});
-
-	it("keeps command output anchored when collapsed compaction removes its transcript prefix", () => {
-		cfgDisplayCollapseCompacted.set(session.settings, true);
-		session.sessionManager.appendMessage({
-			role: "user",
-			content: [{ type: "text", text: "prefix removed by compaction" }],
-			timestamp: Date.now(),
-		} as Message);
-		session.sessionManager.appendMessage({
-			role: "assistant",
-			content: [{ type: "text", text: "prefix reply" }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			stopReason: "stop",
-			usage: {
-				input: 1,
-				output: 1,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 2,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			timestamp: Date.now(),
-		} as Message);
-		mode.rebuildChatFromMessages();
-
-		const command = "printf compacted-command-anchor";
-		const pendingTool = new ToolExecutionComponent(
-			"bash",
-			{ command },
-			{},
-			undefined,
-			mode.ui,
-			tempDir.path(),
-			"compacted-command-anchor",
-		);
-		try {
-			mode.chatContainer.addChild(pendingTool);
-			mode.pendingTools.set("compacted-command-anchor", pendingTool);
-			mode.presentCommandOutput(new Text("Available Tools", 0, 0));
-			mode.mountQueuedCommandOutput();
-			const commandPanel = mode.chatContainer.children.find(child =>
-				Bun.stripANSI(child.render(120).join("\n")).includes("Available Tools"),
-			);
-			expect(commandPanel).toBeDefined();
-
-			const firstKeptEntryId = session.sessionManager.appendMessage({
-				role: "assistant",
-				content: [
-					{
-						type: "toolCall",
-						id: "compacted-command-anchor",
-						name: "bash",
-						arguments: { command },
-					},
-				],
-				api: "anthropic-messages",
-				provider: "anthropic",
-				model: "claude-sonnet-4-5",
-				stopReason: "toolUse",
-				usage: {
-					input: 1,
-					output: 1,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 2,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
-				timestamp: Date.now(),
-			} as Message);
-			session.sessionManager.appendMessage({
-				role: "toolResult",
-				toolCallId: "compacted-command-anchor",
-				toolName: "bash",
-				content: [{ type: "text", text: "" }],
-				isError: false,
-				timestamp: Date.now(),
-			} as Message);
-			session.sessionManager.appendCompaction("compacted prefix", undefined, firstKeptEntryId, 100);
-			session.agent.replaceMessages(session.sessionManager.buildSessionContext().messages);
-
-			mode.rebuildChatFromMessages();
-
-			const transcript = Bun.stripANSI(mode.chatContainer.render(120).join("\n"));
-			expect(transcript).not.toContain("prefix removed by compaction");
-			const settledToolIndex = mode.chatContainer.children.findIndex(child =>
-				Bun.stripANSI(child.render(120).join("\n")).includes(command),
-			);
-			expect(settledToolIndex).toBeGreaterThanOrEqual(0);
-			expect(mode.chatContainer.children.indexOf(commandPanel!)).toBeGreaterThan(settledToolIndex);
-		} finally {
-			pendingTool.stopAnimation();
-		}
-	});
-
-	it("keeps command output after a replayed sibling when its first anchor remains pending", () => {
-		cfgDisplayCollapseCompacted.set(session.settings, true);
-		session.sessionManager.appendMessage({
-			role: "user",
-			content: [{ type: "text", text: "long prefix removed before pending anchor" }],
-			timestamp: Date.now(),
-		} as Message);
-		session.sessionManager.appendMessage({
-			role: "assistant",
-			content: [{ type: "text", text: "prefix reply before pending anchor" }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			stopReason: "stop",
-			usage: {
-				input: 1,
-				output: 1,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 2,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			timestamp: Date.now(),
-		} as Message);
-		mode.rebuildChatFromMessages();
-
-		const pendingCommand = "printf preserved-pending-anchor";
-		const settledCommand = "printf replayed-later-sibling";
-		const pendingTool = new ToolExecutionComponent(
-			"bash",
-			{ command: pendingCommand },
-			{},
-			undefined,
-			mode.ui,
-			tempDir.path(),
-			"preserved-pending-anchor",
-		);
-		const settledTool = new ToolExecutionComponent(
-			"bash",
-			{ command: settledCommand },
-			{},
-			undefined,
-			mode.ui,
-			tempDir.path(),
-			"replayed-later-sibling",
-		);
-		try {
-			settledTool.updateResult(
-				{ content: [{ type: "text", text: "" }], isError: false },
-				false,
-				"replayed-later-sibling",
-			);
-			mode.chatContainer.addChild(pendingTool);
-			mode.chatContainer.addChild(settledTool);
-			mode.pendingTools.set("preserved-pending-anchor", pendingTool);
-			mode.pendingTools.set("replayed-later-sibling", settledTool);
-			mode.presentCommandOutput(new Text("Available Tools", 0, 0));
-			mode.mountQueuedCommandOutput();
-			const commandPanel = mode.chatContainer.children.find(child =>
-				Bun.stripANSI(child.render(120).join("\n")).includes("Available Tools"),
-			);
-			expect(commandPanel).toBeDefined();
-			expect(mode.chatContainer.children.indexOf(commandPanel!)).toBeGreaterThan(
-				mode.chatContainer.children.indexOf(pendingTool),
-			);
-			expect(mode.chatContainer.children.indexOf(commandPanel!)).toBeGreaterThan(
-				mode.chatContainer.children.indexOf(settledTool),
-			);
-			mode.pendingTools.delete("replayed-later-sibling");
-
-			const firstKeptEntryId = session.sessionManager.appendMessage({
-				role: "assistant",
-				content: [
-					{
-						type: "toolCall",
-						id: "preserved-pending-anchor",
-						name: "bash",
-						arguments: { command: pendingCommand },
-					},
-					{
-						type: "toolCall",
-						id: "replayed-later-sibling",
-						name: "bash",
-						arguments: { command: settledCommand },
-					},
-				],
-				api: "anthropic-messages",
-				provider: "anthropic",
-				model: "claude-sonnet-4-5",
-				stopReason: "toolUse",
-				usage: {
-					input: 1,
-					output: 1,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 2,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
-				timestamp: Date.now(),
-			} as Message);
-			session.sessionManager.appendMessage({
-				role: "toolResult",
-				toolCallId: "replayed-later-sibling",
-				toolName: "bash",
-				content: [{ type: "text", text: "" }],
-				isError: false,
-				timestamp: Date.now(),
-			} as Message);
-			session.sessionManager.appendCompaction("compacted pending prefix", undefined, firstKeptEntryId, 100);
-			session.agent.replaceMessages(session.sessionManager.buildSessionContext().messages);
-
-			mode.rebuildChatFromMessages();
-
-			const replayedSettledIndex = mode.chatContainer.children.findIndex(child =>
-				Bun.stripANSI(child.render(120).join("\n")).includes(settledCommand),
-			);
-			const commandPanelIndex = mode.chatContainer.children.indexOf(commandPanel!);
-			expect(replayedSettledIndex).toBeGreaterThanOrEqual(0);
-			expect(mode.chatContainer.children.indexOf(pendingTool)).toBeGreaterThanOrEqual(0);
-			expect(commandPanelIndex).toBeGreaterThan(replayedSettledIndex);
-			expect(commandPanelIndex).toBeGreaterThan(mode.chatContainer.children.indexOf(pendingTool));
-			expect(mode.chatContainer.children.indexOf(pendingTool)).toBeLessThan(replayedSettledIndex);
-		} finally {
-			pendingTool.stopAnimation();
-			settledTool.stopAnimation();
-		}
-	});
-
-	it("restores command output after the last tool of a multi-tool assistant turn", () => {
-		const earlierCommand = "printf earlier-tool";
-		const anchoredCommand = "printf exact-tool-anchor";
-		const earlierTool = new ToolExecutionComponent(
-			"bash",
-			{ command: earlierCommand },
-			{},
-			undefined,
-			mode.ui,
-			tempDir.path(),
-			"earlier-tool",
-		);
-		const pendingTool = new ToolExecutionComponent(
-			"bash",
-			{ command: anchoredCommand },
-			{},
-			undefined,
-			mode.ui,
-			tempDir.path(),
-			"exact-tool-anchor",
-		);
-		try {
-			earlierTool.updateResult({ content: [{ type: "text", text: "" }], isError: false }, false, "earlier-tool");
-			mode.chatContainer.addChild(earlierTool);
-			mode.chatContainer.addChild(pendingTool);
-			mode.pendingTools.set("exact-tool-anchor", pendingTool);
-			mode.presentCommandOutput(new Text("Available Tools", 0, 0));
-			mode.mountQueuedCommandOutput();
-			const commandPanel = mode.chatContainer.children.find(child =>
-				Bun.stripANSI(child.render(120).join("\n")).includes("Available Tools"),
-			);
-			expect(commandPanel).toBeDefined();
-			expect(mode.chatContainer.children.indexOf(earlierTool)).toBeLessThan(
-				mode.chatContainer.children.indexOf(commandPanel!),
-			);
-			expect(mode.chatContainer.children.indexOf(pendingTool)).toBeLessThan(
-				mode.chatContainer.children.indexOf(commandPanel!),
-			);
-
-			session.sessionManager.appendMessage({
-				role: "assistant",
-				content: [
-					{ type: "toolCall", id: "earlier-tool", name: "bash", arguments: { command: earlierCommand } },
-					{
-						type: "toolCall",
-						id: "exact-tool-anchor",
-						name: "bash",
-						arguments: { command: anchoredCommand },
-					},
-				],
-				api: "anthropic-messages",
-				provider: "anthropic",
-				model: "claude-sonnet-4-5",
-				stopReason: "toolUse",
-				usage: {
-					input: 1,
-					output: 1,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 2,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
-				timestamp: Date.now(),
-			} as Message);
-			session.sessionManager.appendMessage({
-				role: "toolResult",
-				toolCallId: "earlier-tool",
-				toolName: "bash",
-				content: [{ type: "text", text: "" }],
-				isError: false,
-				timestamp: Date.now(),
-			} as Message);
-			session.sessionManager.appendMessage({
-				role: "toolResult",
-				toolCallId: "exact-tool-anchor",
-				toolName: "bash",
-				content: [{ type: "text", text: "" }],
-				isError: false,
-				timestamp: Date.now(),
-			} as Message);
-			session.agent.replaceMessages(session.sessionManager.buildSessionContext().messages);
-
-			mode.rebuildChatFromMessages();
-
-			const replayedEarlierToolIndex = mode.chatContainer.children.findIndex(child =>
-				Bun.stripANSI(child.render(120).join("\n")).includes(earlierCommand),
-			);
-			const replayedAnchoredToolIndex = mode.chatContainer.children.findIndex(child =>
-				Bun.stripANSI(child.render(120).join("\n")).includes(anchoredCommand),
-			);
-			const commandPanelIndex = mode.chatContainer.children.indexOf(commandPanel!);
-			expect(replayedEarlierToolIndex).toBeGreaterThanOrEqual(0);
-			expect(replayedAnchoredToolIndex).toBeGreaterThan(replayedEarlierToolIndex);
-			expect(commandPanelIndex).toBeGreaterThan(replayedEarlierToolIndex);
-			expect(commandPanelIndex).toBeGreaterThan(replayedAnchoredToolIndex);
-		} finally {
-			earlierTool.stopAnimation();
-			pendingTool.stopAnimation();
-		}
-	});
-
-	it("drops slash-command output mounted for a previous session", async () => {
-		mode.presentCommandOutput(new Text("Available Tools", 0, 0));
+		const calls: ToolCall[] = tools.map(({ id }) => ({
+			type: "toolCall",
+			id,
+			name: "bash",
+			arguments: { command: toolCommand(id) },
+		}));
+		const mounted = calls.map((call, index) => {
+			const pending = mode.presentToolCall({
+				id: call.id,
+				name: call.name,
+				args: call.arguments,
+				tool: undefined,
+				cwd: tempDir.path(),
+			});
+			if (tools[index]!.settled === "already") pending.updateResult(resultFor(call.id), false, call.id);
+			else mode.pendingTools.set(call.id, pending);
+			return pending;
+		});
+		queueReport();
 		mode.mountQueuedCommandOutput();
-		const previousSessionId = session.sessionManager.getSessionId();
+		const commands = tools.map(tool => toolCommand(tool.id));
+		expectOrder(text(), ...commands, REPORT);
 
-		await session.newSession();
-		expect(session.sessionManager.getSessionId()).not.toBe(previousSessionId);
+		const firstKept = manager.appendMessage(assistant(calls, "toolUse"));
+		for (const tool of tools) if (tool.settled) manager.appendMessage(resultFor(tool.id));
+		if (compact) manager.appendCompaction("Compacted prefix", undefined, firstKept, 100);
+		session.agent.replaceMessages(manager.buildSessionContext().messages);
 		mode.rebuildChatFromMessages();
+		const replay = text();
+		expectOrder(replay, ...commands, REPORT);
+		if (compact) expect(replay).not.toContain(COMPACTED_PREFIX);
+		for (const [index, tool] of tools.entries()) {
+			if (!tool.settled) expect(mode.pendingTools.get(tool.id)).toBe(mounted[index]);
+		}
+	});
 
-		expect(mode.chatContainer.children).toHaveLength(0);
+	it("removes compacted rows already in real scrollback without losing the mounted report", async () => {
+		cfgDisplayCollapseCompacted.set(session.settings, true);
+		const manager = session.sessionManager;
+		for (let i = 0; i < 24; i++) {
+			manager.appendMessage({
+				role: "user",
+				content: [{ type: "text", text: `${COMPACTED_PREFIX} ${i}` }],
+				timestamp: Date.now(),
+			});
+		}
+		const kept = "Reply surviving compaction";
+		const firstKept = manager.appendMessage(assistant([{ type: "text", text: kept }], "stop"));
+		mode.rebuildChatFromMessages();
+		queueReport();
+		mode.mountQueuedCommandOutput();
+		term.resize(100, 19);
+		await term.waitFor(() => term.scrollback().some(row => row.includes(COMPACTED_PREFIX)));
+		expectOrder(term.text(), kept, REPORT);
+
+		manager.appendCompaction("Compacted prefix", undefined, firstKept, 100);
+		session.agent.replaceMessages(manager.buildSessionContext().messages);
+		mode.rebuildChatFromMessages();
+		await term.waitFor(() => !term.text().includes(COMPACTED_PREFIX));
+		expectOrder(term.text(), kept, REPORT);
+	});
+
+	it.each([false, true])("drops output from a previous session (already mounted: %s)", async mounted => {
+		streaming = true;
+		mode.present(line("Previous session reply"), { live: true });
+		if (mounted) {
+			queueReport();
+			mode.mountQueuedCommandOutput();
+			await term.waitFor(rows => rows.some(row => row.includes(REPORT)));
+		} else {
+			vi.useFakeTimers();
+			try {
+				// Arm the first notice entirely under the test clock.
+				queueReport();
+				vi.advanceTimersByTime(2000);
+				mode.shell.host?.renderNow();
+				expect(term.screen().some(row => row.includes(NOTICE))).toBe(true);
+			} finally {
+				vi.useRealTimers();
+			}
+		}
+		const prior = session.sessionManager.getSessionId();
+		await session.newSession();
+		expect(session.sessionManager.getSessionId()).not.toBe(prior);
+		mode.rebuildChatFromMessages();
+		await term.waitFor(() => !term.text().includes(REPORT) && !term.screen().some(row => row.includes(NOTICE)), 1500);
+		mode.mountQueuedCommandOutput();
+		expect(text()).not.toContain(REPORT);
+		expect(text()).not.toContain("Previous session reply");
 	});
 });

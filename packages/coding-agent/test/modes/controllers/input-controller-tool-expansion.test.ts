@@ -1,135 +1,99 @@
 import { describe, expect, it, vi } from "bun:test";
-import { AssistantMessageComponent } from "@oh-my-pi/pi-tui/chat/assistant-message";
-import { TranscriptContainer } from "@oh-my-pi/pi-tui/chrome/transcript-container";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { cfgDisplayHideToolActivity } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { jsx } from "@oh-my-pi/pi-tui";
+import { ExecRun, ExecRunBlock } from "../../../src/ui/transcript/exec-run";
+import { createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
+import { renderRows } from "../../helpers/mode-terminal";
 
 describe("InputController tool output expansion", () => {
-	it("expands every live card behind an active frontier and preserves their order", () => {
-		const card = (label: string) => {
-			let expanded = false;
-			return {
-				render: () => (expanded ? [label, `${label} details`] : [label]),
-				setExpanded: (value: boolean) => {
-					expanded = value;
-				},
-				isTranscriptBlockFinalized: () => true,
-			};
-		};
-		const pendingShell = { setExpanded: vi.fn() };
-		const chatContainer = new TranscriptContainer();
-		const frontier = { render: () => ["frontier"], isTranscriptBlockFinalized: () => false };
-		chatContainer.addChild(frontier);
-		chatContainer.addChild(card("borrowed first"));
-		chatContainer.addChild(card("borrowed second"));
-		chatContainer.addChild(card("live"));
-		const ctx = {
-			toolOutputExpanded: false,
-			chatContainer,
-			pendingShellContainer: { children: [pendingShell] },
-			ui: { requestRender: vi.fn() },
-		} as unknown as InteractiveModeContext;
+	it("expands and collapses the queued shell run and each card behind a live frontier without reordering them", () => {
+		const ctx = createInteractiveModeContext();
 		const controller = new InputController(ctx);
-		controller.setToolsExpanded(true);
-		expect(chatContainer.render(80).filter(Boolean)).toEqual([
-			"frontier",
-			"borrowed first",
-			"borrowed first details",
-			"borrowed second",
-			"borrowed second details",
-			"live",
-			"live details",
-		]);
-		expect(pendingShell.setExpanded).toHaveBeenCalledWith(true);
-		controller.setToolsExpanded(false);
-		expect(chatContainer.render(80).filter(Boolean)).toEqual([
-			"frontier",
-			"borrowed first",
-			"borrowed second",
-			"live",
-		]);
+		const frontier = ctx.present(() => jsx("text", { text: "LIVE_FRONTIER" }), { live: true });
+		const output = (marker: string) => [marker, ...Array.from({ length: 20 }, (_, i) => `row-${i}`)].join("\n");
+		const card = (id: string, marker: string, settled: boolean) => {
+			const tool = ctx.presentToolCall({
+				name: "bash",
+				id,
+				cwd: "/",
+				tool: undefined,
+				args: { command: `echo ${id}` },
+			});
+			tool.updateResult({ content: [{ type: "text", text: output(marker) }], details: {} }, !settled, id);
+			return tool.block;
+		};
+		const first = card("first", "FIRST_EARLY_OUTPUT", true);
+		const second = card("second", "SECOND_EARLY_OUTPUT", true);
+		const live = card("live", "LIVE_EARLY_OUTPUT", false);
+		const run = new ExecRun({ kind: "bash", source: "echo keyword", excluded: false });
+		run.appendOutput(output("QUEUED_EARLY_OUTPUT"));
+		ctx.presentExecRun(run, { deferred: true });
+		const queued = () => renderRows(() => jsx(ExecRunBlock, { run }), 100).join("\n");
+		const markers = ["FIRST_EARLY_OUTPUT", "SECOND_EARLY_OUTPUT", "LIVE_EARLY_OUTPUT"];
+		const order = [frontier, first, second, live];
+		expect(renderTranscript(ctx).filter(row => markers.some(marker => row.includes(marker)))).toEqual([]);
+		expect(queued()).not.toContain("QUEUED_EARLY_OUTPUT");
+
+		controller.toggleToolOutputExpansion();
+		const expanded = renderTranscript(ctx).join("\n");
+		expect([...expanded.matchAll(/(?:FIRST|SECOND|LIVE)_EARLY_OUTPUT/g)].map(match => match[0])).toEqual(markers);
+		expect(queued()).toContain("QUEUED_EARLY_OUTPUT");
+		expect(ctx.shell.transcript.blocks()).toEqual(order);
+
+		controller.toggleToolOutputExpansion();
+		expect(renderTranscript(ctx).filter(row => markers.some(marker => row.includes(marker)))).toEqual([]);
+		expect(queued()).not.toContain("QUEUED_EARLY_OUTPUT");
+		expect(ctx.shell.transcript.blocks()).toEqual(order);
+		ctx.clearPendingExecRuns();
 	});
 
 	it("does not expand hidden tool activity and explains why", () => {
-		const expandable = { setExpanded: vi.fn() };
-		const requestRender = vi.fn();
 		const showStatus = vi.fn();
 		const ctx = {
 			hideToolActivity: true,
 			toolOutputExpanded: false,
-			chatContainer: { children: [expandable] },
-			keybindings: { getKeys: vi.fn(() => ["alt+h"]) },
+			keybindings: KeybindingsManager.inMemory(),
 			showStatus,
-			ui: { requestRender },
 		} as unknown as InteractiveModeContext;
 
 		new InputController(ctx).toggleToolOutputExpansion();
 
 		expect(ctx.toolOutputExpanded).toBe(false);
-		expect(expandable.setExpanded).not.toHaveBeenCalled();
-		expect(requestRender).not.toHaveBeenCalled();
 		expect(showStatus).toHaveBeenCalledWith(expect.stringContaining("/settings"));
 	});
 });
 
 describe("InputController tool activity visibility", () => {
-	it("persists the toggle, preserves transient children, and reveals tools collapsed", () => {
-		const pendingUserMessage = { kind: "pending-user" };
-		const loadingIndicator = { kind: "loading" };
-		const assistant = new AssistantMessageComponent();
-		const setToolResultImagesVisible = vi.spyOn(assistant, "setToolResultImagesVisible");
-		const children = [pendingUserMessage, assistant, loadingIndicator];
-		const clear = vi.fn();
-		const addChild = vi.fn();
-		const rebuildChatFromMessages = vi.fn();
+	it("persists the toggle, rebuilds scrollback, and reveals tools collapsed", () => {
 		const settings = Settings.isolated();
-		const clearInlineImages = vi.fn();
-		const resetDisplay = vi.fn();
+		const replayHistory = vi.fn();
 		const showStatus = vi.fn();
-		const setToolActivityVisible = vi.fn();
 		const ctx = {
 			hideToolActivity: false,
 			toolOutputExpanded: true,
 			settings,
-			chatContainer: { children, clear, addChild, setToolActivityVisible },
-			rebuildChatFromMessages,
+			shell: { host: { replayHistory } },
 			showStatus,
-			ui: { clearInlineImages, resetDisplay },
-		};
-		const controller = new InputController(ctx as unknown as InteractiveModeContext) as unknown as InputController & {
-			toggleToolActivityVisibility(): void;
-		};
+		} as unknown as InteractiveModeContext;
+		const controller = new InputController(ctx);
 
 		controller.toggleToolActivityVisibility();
 
 		expect(ctx.hideToolActivity).toBe(true);
 		expect(cfgDisplayHideToolActivity.get(settings)).toBe(true);
-		expect(ctx.chatContainer.children).toEqual(children);
-		expect(clear).not.toHaveBeenCalled();
-		expect(addChild).not.toHaveBeenCalled();
-		expect(rebuildChatFromMessages).not.toHaveBeenCalled();
-		expect(clearInlineImages).toHaveBeenCalledTimes(1);
-		expect(resetDisplay).toHaveBeenCalledTimes(1);
-		expect(clearInlineImages.mock.invocationCallOrder[0]).toBeLessThan(resetDisplay.mock.invocationCallOrder[0]);
+		expect(replayHistory).toHaveBeenCalledTimes(1);
 		expect(showStatus).toHaveBeenLastCalledWith("Tool activity: hidden");
-		expect(setToolResultImagesVisible).toHaveBeenLastCalledWith(false);
-		expect(setToolActivityVisible).toHaveBeenLastCalledWith(false);
 
 		controller.toggleToolActivityVisibility();
 
 		expect(ctx.hideToolActivity).toBe(false);
 		expect(ctx.toolOutputExpanded).toBe(false);
 		expect(cfgDisplayHideToolActivity.get(settings)).toBe(false);
-		expect(ctx.chatContainer.children).toEqual(children);
-		expect(clear).not.toHaveBeenCalled();
-		expect(addChild).not.toHaveBeenCalled();
-		expect(rebuildChatFromMessages).not.toHaveBeenCalled();
-		expect(clearInlineImages).toHaveBeenCalledTimes(1);
-		expect(resetDisplay).toHaveBeenCalledTimes(2);
+		expect(replayHistory).toHaveBeenCalledTimes(2);
 		expect(showStatus).toHaveBeenLastCalledWith("Tool activity: visible");
-		expect(setToolResultImagesVisible).toHaveBeenLastCalledWith(true);
-		expect(setToolActivityVisible).toHaveBeenLastCalledWith(true);
 	});
 });

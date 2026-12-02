@@ -7,7 +7,7 @@ import curatorAddressedPrompt from "../prompts/advisor/curator-addressed.md" wit
 import curatorActionPrompt from "../prompts/advisor/curator-action.md" with { type: "text" };
 import curatorDuplicateNonePrompt from "../prompts/advisor/curator-duplicate-none.md" with { type: "text" };
 import curatorDuplicateOfPrompt from "../prompts/advisor/curator-duplicate-of.md" with { type: "text" };
-import type { AdvisorSeverity } from "@oh-my-pi/pi-tui/chat/messages";
+import type { AdvisorSeverity } from "../session/transcript/messages";
 import { cfgAdvisorCurator } from "./settings";
 export interface AdvisorCuratorCandidate {
 	id: string;

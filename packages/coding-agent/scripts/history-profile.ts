@@ -16,16 +16,17 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { parseArgs } from "node:util";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import { VirtualTerminal } from "../../tui/test/virtual-terminal";
+import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
-import { HostedTerminal } from "../src/session-daemon/terminal-bridge";
-import { Composer } from "@oh-my-pi/pi-tui/prompt/composer";
+import { AppFrame } from "../src/modes/interactive/frame";
 import { InteractiveMode } from "../src/modes/interactive-mode";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { cfgComposerShape } from "../src/modes/settings";
+import { HostedTerminal } from "../src/session-daemon/terminal-bridge";
 import { AgentSession } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager } from "../src/session/session-manager";
+import { initTheme } from "../src/ui/theme/service";
 
 const { values } = parseArgs({
 	args: Bun.argv.slice(2),
@@ -81,13 +82,10 @@ const phases: Array<{
 let outputBytes = 0;
 let outputWrites = 0;
 let scrollbackClears = 0;
-class RecordingTerminal extends VirtualTerminal {
-	override write(data: string): void {
-		outputBytes += Buffer.byteLength(data);
-		outputWrites++;
-		scrollbackClears += data.split("\x1b[3J").length - 1;
-		super.write(data);
-	}
+function recordOutput(data: string): void {
+	outputBytes += Buffer.byteLength(data);
+	outputWrites++;
+	scrollbackClears += data.split("\x1b[3J").length - 1;
 }
 async function measure(name: string, operation: () => Promise<void>): Promise<void> {
 	const start = performance.now();
@@ -143,7 +141,7 @@ try {
 	});
 	if (!manager) throw new Error("Session failed to load");
 	const sessionManager = manager;
-	await Settings.init({ inMemory: true, cwd: root });
+	await Settings.init({ inMemory: true, cwd: root, agentDir: root });
 	initTheme();
 	auth = await AuthStorage.create(":memory:");
 	const registry = new ModelRegistry(auth);
@@ -160,34 +158,41 @@ try {
 			"compaction.enabled": false,
 		}),
 	});
-	const terminal = new RecordingTerminal(columns, rows);
 	if (values.mode === "daemon") {
 		hosted = new HostedTerminal({ columns, rows, kittyProtocolActive: false, kittyEnableSequence: null });
-		hosted.setOutput(data => terminal.write(data));
-		mode = new InteractiveMode(session, "profile", () => {}, undefined, undefined, undefined, {
+		hosted.setOutput(recordOutput);
+		mode = new InteractiveMode(session, "profile", undefined, undefined, undefined, undefined, {
 			terminal: hosted,
 			onDetach: () => hosted?.setOutput(undefined),
 		});
 	} else {
-		mode = new InteractiveMode(
-			session,
-			"profile",
-			() => {},
-			undefined,
-			undefined,
-			undefined,
-			new Composer({ terminal }),
-		);
+		const terminal = memoryTerminal({
+			columns,
+			rows,
+			onWrite(data) {
+				recordOutput(data);
+				// Count the bytes without keeping another copy of the replay in memory.
+				terminal.output.length = 0;
+			},
+		});
+		const frame = new AppFrame({
+			version: "profile",
+			shape: cfgComposerShape.get(session.settings),
+			terminal: { driver: terminal.options, native: false },
+		});
+		mode = new InteractiveMode(session, "profile", undefined, undefined, undefined, undefined, frame);
 	}
 	await measure("initialize-interactive-session", async () => {
 		await mode!.init({ suppressWelcomeIntro: true });
 	});
 	const activeMode = mode;
+	const host = activeMode.shell.host;
+	if (!host) throw new Error("The interactive renderer did not start");
 	for (const name of ["cold-replay", "warm-replay"]) {
 		await measure(name, async () => {
 			await activeMode.renderInitialMessages();
-			activeMode.ui.renderNow();
-			await terminal.waitForRender();
+			host.renderNow();
+			await hosted?.driverOptions.sink?.flush?.();
 		});
 	}
 	if (values.rewrite)
@@ -215,6 +220,7 @@ try {
 	console.log(serialized);
 } finally {
 	mode?.stop();
+	await mode?.shell.stop();
 	hosted?.setOutput(undefined);
 	if (session) await session.dispose();
 	else await manager?.close();

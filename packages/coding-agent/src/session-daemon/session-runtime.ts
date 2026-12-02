@@ -2,7 +2,6 @@ import * as os from "node:os";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
-import { setTerminalEnvironment } from "@oh-my-pi/pi-tui/terminal-capabilities";
 import { logger, type postmortem, setProjectDir, VERSION } from "@oh-my-pi/pi-utils";
 import { setChalkEnvironment } from "@oh-my-pi/pi-utils/chalk";
 import { createProjectDirScope, getActiveProfile } from "@oh-my-pi/pi-utils/dirs";
@@ -39,7 +38,7 @@ import { isRpcHostToolResult, isRpcHostToolUpdate, RpcHostToolBridge } from "../
 import { isRpcHostUriResult, RpcHostUriBridge } from "../modes/rpc/host-uris";
 import type { RpcCommand, RpcSessionState } from "../modes/rpc/rpc-types";
 import { submitInteractiveInput } from "../modes/submit-interactive-input";
-import { initTheme, onTerminalAppearanceChange } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "../ui/theme/service";
 import { type AgentRegistry, createAgentRegistryScope } from "../registry/agent-registry";
 import { MCPManagerPool } from "../mcp";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "../sdk";
@@ -58,8 +57,9 @@ import { buildAvailableSlashCommands } from "../slash-commands/available-command
 import { lookupBuiltinSlashCommand } from "../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../slash-commands/helpers/parse";
 import { refreshAgentDiscovery } from "../task";
-import { type ConfiguredThinkingLevel, parseConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
-import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
+import { parseConfiguredThinkingLevel } from "../thinking/levels";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
+import type { TodoPhase } from "../tools/details/todo";
 import { calculateTokensPerSecond } from "../utils/token-rate";
 import { DAEMON_PROTOCOL_MAJOR } from "./protocol";
 import type { DaemonConnectionSnapshot } from "./status";
@@ -695,21 +695,19 @@ async function createAgentSessionRuntimeInScope(
 				attachmentId: string;
 				terminal: HostedTerminal;
 				mode: InteractiveMode;
+				startup: Promise<void>;
 				task: Promise<void>;
 		  }
 		| undefined;
 	const requestClientExit = (): void => {
-		hosted?.mode.detachHosted("exit");
+		void hosted?.mode.detachHosted("exit");
 	};
 
 	const startHostedInteractive = async (attachmentId: string, descriptor: HostedTerminalDescriptor): Promise<void> => {
 		if (hosted) throw new Error("An interactive terminal is already attached");
 		// A reattach may come from a different terminal (pane/multiplexer);
 		// refresh every client-owned terminal decision, not only extensions.
-		if (descriptor.clientEnv) {
-			result.session.extensionRunner?.setClientEnv(descriptor.clientEnv);
-			setTerminalEnvironment(descriptor.clientEnv);
-		}
+		result.session.extensionRunner?.setClientEnv(descriptor.clientEnv ?? {});
 		// Hosted output is always consumed by the attached terminal, even though
 		// this daemon's own stdout is /dev/null. Keep old clients without an env
 		// snapshot styled using the daemon markers while treating output as TTY.
@@ -717,19 +715,15 @@ async function createAgentSessionRuntimeInScope(
 		const terminal = new HostedTerminal(descriptor, () => terminalOutputBacklog());
 		terminal.setOutput(data => emitBridgeEvent({ type: "terminal_output", data }));
 		const sessionSettings = result.session.settings;
-		// Seed the client-reported appearance before theme auto-detection. The daemon
-		// process may have been spawned from a different terminal environment.
-		if (descriptor.appearance !== undefined) {
-			onTerminalAppearanceChange(descriptor.appearance, { ephemeral: true });
-		}
-		await initTheme(
-			true,
-			cfgSymbolPreset.get(sessionSettings),
-			cfgColorBlindMode.get(sessionSettings),
-			cfgThemeDark.get(sessionSettings),
-			cfgThemeLight.get(sessionSettings),
-			descriptor.clientEnv,
-		);
+		initTheme({
+			watch: true,
+			symbolPreset: cfgSymbolPreset.get(sessionSettings),
+			colorBlindMode: cfgColorBlindMode.get(sessionSettings),
+			dark: cfgThemeDark.get(sessionSettings),
+			light: cfgThemeLight.get(sessionSettings),
+			appearance: descriptor.appearance,
+			environment: descriptor.clientEnv,
+		});
 		setProjectDir(result.session.sessionManager.getCwd());
 		// The terminal client is a separate process from this scoped daemon
 		// runtime. Mirror the authoritative session cwd immediately so tmux and
@@ -782,23 +776,35 @@ async function createAgentSessionRuntimeInScope(
 		};
 		(mode as InteractiveMode & { daemon: HostedServerControls }).daemon = sessionServerControls;
 		mode.setDaemonSnapshot(sessionServerControls.getSnapshot());
-		await mode.init({ clearInitialTerminalHistory: true });
-		mode.setDaemonSnapshot(sessionServerControls.getSnapshot());
-		// Transcript replay yields while rebuilding large histories. Wait for it
-		// to commit before accepting initial prompts or live terminal input;
-		// otherwise streamed components can race the replay and be reordered or
-		// discarded by the staged-container swap.
-		await mode.renderInitialMessages({
-			preserveExistingChat: true,
-			clearTerminalHistory: true,
-		});
+		const startup = (async () => {
+			await mode.init({ clearInitialTerminalHistory: true });
+			if (mode.isShuttingDown) {
+				mode.stop();
+				await mode.shell.stop();
+				return;
+			}
+			terminal.restoreFocus();
+			mode.setDaemonSnapshot(sessionServerControls.getSnapshot());
+			await mode.renderInitialMessages({ preserveExistingChat: true, clearTerminalHistory: true });
+		})();
 		const hostedRecord = {
 			attachmentId,
 			terminal,
 			mode,
+			startup,
 			task: Promise.resolve(),
 		};
 		hosted = hostedRecord;
+		// The driver probes over this attachment during startup; replies must find the terminal now.
+		try {
+			await startup;
+			if (mode.isShuttingDown) return;
+		} catch (error) {
+			await mode.detachHosted();
+			throw error;
+		} finally {
+			if (mode.isShuttingDown && hosted === hostedRecord) hosted = undefined;
+		}
 		hostedRecord.task = (async () => {
 			try {
 				if (!startupInputsSubmitted) {
@@ -810,6 +816,7 @@ async function createAgentSessionRuntimeInScope(
 					}
 					for (const message of initialMessages) await result.session.prompt(message);
 				}
+				mode.releaseHostedStartupInput();
 				while (!mode.isShuttingDown) {
 					const input = await mode.getUserInput();
 					if (mode.isShuttingDown) break;
@@ -817,7 +824,7 @@ async function createAgentSessionRuntimeInScope(
 				}
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
-				mode.detachHosted("error", message);
+				await mode.detachHosted("error", message);
 			} finally {
 				if (hosted === hostedRecord) hosted = undefined;
 			}
@@ -874,11 +881,13 @@ async function createAgentSessionRuntimeInScope(
 						// finally-guard only clears its own registration. A healthy
 						// same-id host stays untouched so an unnoticed transport blip
 						// resumes without resetting the TUI.
-						active.mode.detachHosted();
+						await active.mode.detachHosted();
 						if (hosted === active) hosted = undefined;
-						active = undefined;
+						active = hosted;
 					}
 					if (!active) await startHostedInteractive(attachmentId, command.terminal);
+					else if (active.attachmentId === attachmentId) await active.startup;
+					else throw new Error("Interactive terminal already attached");
 					return {};
 				}
 				case "terminal_input":
@@ -903,7 +912,7 @@ async function createAgentSessionRuntimeInScope(
 					return {};
 				case "terminal_detach": {
 					const active = hosted;
-					if (active && active.attachmentId === attachmentId) active.mode.detachHosted();
+					if (active && active.attachmentId === attachmentId) await active.mode.detachHosted();
 					return {};
 				}
 				case "prompt": {
@@ -1109,7 +1118,7 @@ async function createAgentSessionRuntimeInScope(
 		dispose: async reason => {
 			logger.debug("Daemon runtime dispose started", { sessionId });
 			const hostedTask = hosted?.task;
-			hosted?.mode.detachHosted();
+			await hosted?.mode.detachHosted();
 			unsubscribeSession();
 			unsubscribeCommandMetadata();
 			for (const resolve of pendingExtensionResponses.values()) resolve({ cancelled: true });

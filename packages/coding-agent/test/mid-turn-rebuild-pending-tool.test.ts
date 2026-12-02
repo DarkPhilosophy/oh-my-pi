@@ -16,18 +16,14 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ToolExecutionComponent } from "@oh-my-pi/pi-tui/chat/tool-execution";
-import { ReadToolGroupComponent } from "@oh-my-pi/pi-tui/chat/read-tool-group";
 import { cfgReadGroupAcrossStreams } from "@oh-my-pi/pi-coding-agent/tools/settings";
-import { TranscriptContainer } from "@oh-my-pi/pi-tui/chrome/transcript-container";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { cfgTerminalShowImages } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import type { PendingTool } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
-import { TERMINAL } from "@oh-my-pi/pi-tui";
-import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
-
-import { cfgTerminalShowImages } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { isSettled } from "@oh-my-pi/pi-tui";
+import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
 
 const usage = {
 	input: 1,
@@ -41,7 +37,14 @@ const usage = {
 /** Assistant turn persisted mid-execution: toolCall present, no toolResult. */
 const danglingAssistant = {
 	role: "assistant",
-	content: [{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: "sleep 60" } }],
+	content: [
+		{
+			type: "toolCall",
+			id: "call-1",
+			name: "bash",
+			arguments: { command: "sleep 60" },
+		},
+	],
 	api: "anthropic-messages",
 	provider: "anthropic",
 	model: "claude-sonnet-4-5",
@@ -51,46 +54,48 @@ const danglingAssistant = {
 } as unknown as AgentMessage;
 
 function createFixture(opts: { isStreaming: boolean }) {
-	const ctx = createInteractiveModeContext({ session: { isStreaming: opts.isStreaming } });
+	const ctx = createInteractiveModeContext({
+		session: { isStreaming: opts.isStreaming },
+	});
 	const helpers = new UiHelpers(ctx);
 	ctx.addMessageToChat = helpers.addMessageToChat.bind(helpers);
 	const controller = new EventController(ctx);
 	ctx.eventController = controller;
-	return { ctx, helpers, controller, chatContainer: ctx.chatContainer };
+	return { ctx, helpers, controller };
 }
 
-function pendingComponents(chatContainer: TranscriptContainer): ToolExecutionComponent[] {
-	return chatContainer.children.filter(
-		(child): child is ToolExecutionComponent => child instanceof ToolExecutionComponent,
-	);
-}
+const imageMarks = (ctx: ReturnType<typeof createFixture>["ctx"]) =>
+	renderTranscript(ctx)
+		.join("\n")
+		.match(/\[Image: image\/png\]/g);
 
 describe("mid-turn transcript rebuild keeps in-flight tool calls", () => {
-	const created: ToolExecutionComponent[] = [];
+	const created: PendingTool[] = [];
 
 	beforeAll(async () => {
 		resetSettingsForTest();
 		await Settings.init({ inMemory: true });
-		await initTheme();
 	});
 
 	afterEach(() => {
-		for (const component of created.splice(0)) component.seal();
+		for (const tool of created.splice(0)) tool.seal();
 		vi.restoreAllMocks();
 	});
 
 	it("renders a dangling toolCall as pending, tracks it, and routes the live result into it", async () => {
-		const { ctx, helpers, controller, chatContainer } = createFixture({ isStreaming: true });
+		const { ctx, helpers, controller } = createFixture({ isStreaming: true });
 
-		helpers.renderSessionContext({ messages: [danglingAssistant] } as SessionContext);
+		helpers.renderSessionContext({
+			messages: [danglingAssistant],
+		} as SessionContext);
 
-		const [component] = pendingComponents(chatContainer);
+		// Still awaiting its result: the block stays live and the map keeps
+		// routing events into it after the rebuild.
+		const component = ctx.pendingTools.get("call-1")!;
 		expect(component).toBeDefined();
 		created.push(component);
-		// Still awaiting its result: the block stays in the live region and the
-		// map keeps routing events into it after the rebuild.
-		expect(component.isTranscriptBlockFinalized()).toBe(false);
-		expect(ctx.pendingTools.get("call-1")).toBe(component);
+		expect(ctx.shell.transcript.blocks()).toContain(component.block);
+		expect(isSettled(component.block.node)).toBe(false);
 
 		// The tool finishes after the rebuild: the result must land in the same
 		// rebuilt component instead of being dropped.
@@ -102,15 +107,14 @@ describe("mid-turn transcript rebuild keeps in-flight tool calls", () => {
 			isError: false,
 		});
 
-		expect(component.isTranscriptBlockFinalized()).toBe(true);
+		expect(isSettled(component.block.node)).toBe(true);
 		expect(ctx.pendingTools.size).toBe(0);
+		expect(renderTranscript(ctx).join("\n")).toContain("done");
 	});
 
 	for (const arrival of ["buffered", "live", "persisted", "during-replay"] as const) {
 		it(`keeps replayed read images visible after ${arrival} completion`, async () => {
-			const protocol = Object.getOwnPropertyDescriptor(TERMINAL, "imageProtocol")!;
-			Object.defineProperty(TERMINAL, "imageProtocol", { value: null });
-			const { ctx, helpers, controller, chatContainer } = createFixture({ isStreaming: true });
+			const { ctx, helpers, controller } = createFixture({ isStreaming: true });
 			const showImages = cfgTerminalShowImages.get(ctx.settings);
 			cfgTerminalShowImages.set(ctx.settings, true);
 			try {
@@ -118,7 +122,12 @@ describe("mid-turn transcript rebuild keeps in-flight tool calls", () => {
 					role: "assistant",
 					content: [
 						{ type: "text", text: "Inspecting the image." },
-						{ type: "toolCall", id: "image-read", name: "read", arguments: { path: "pixel.png" } },
+						{
+							type: "toolCall",
+							id: "image-read",
+							name: "read",
+							arguments: { path: "pixel.png" },
+						},
 						{ type: "text", text: "Continuing after the read." },
 					],
 					api: "anthropic-messages",
@@ -148,7 +157,11 @@ describe("mid-turn transcript rebuild keeps in-flight tool calls", () => {
 					let completion: Promise<void> | undefined;
 					const messages: AgentMessage[] = [assistant];
 					for (let i = 0; i < 100; i++) {
-						messages.push({ role: "user", content: `Replay message ${i}`, timestamp: i + 3 });
+						messages.push({
+							role: "user",
+							content: `Replay message ${i}`,
+							timestamp: i + 3,
+						});
 					}
 					await helpers.renderSessionContextIncrementally({ messages } as SessionContext, {}, () => {
 						completion ??= controller.handleEvent({
@@ -167,9 +180,7 @@ describe("mid-turn transcript rebuild keeps in-flight tool calls", () => {
 				}
 				controller.restorePendingToolResults();
 				if (arrival !== "live") {
-					expect(Bun.stripANSI(chatContainer.render(120).join("\n")).match(/\[Image: image\/png\]/g)).toHaveLength(
-						1,
-					);
+					expect(imageMarks(ctx)).toHaveLength(1);
 					expect(ctx.pendingTools.size).toBe(0);
 				}
 				await controller.handleEvent({
@@ -179,17 +190,23 @@ describe("mid-turn transcript rebuild keeps in-flight tool calls", () => {
 					result: { content: result.content },
 					isError: false,
 				});
-				expect(Bun.stripANSI(chatContainer.render(120).join("\n")).match(/\[Image: image\/png\]/g)).toHaveLength(1);
+				expect(imageMarks(ctx)).toHaveLength(1);
 				expect(ctx.pendingTools.size).toBe(0);
 			} finally {
 				cfgTerminalShowImages.set(ctx.settings, showImages);
-				Object.defineProperty(TERMINAL, "imageProtocol", protocol);
 			}
 		});
 	}
 
+	/** Read groups owned by the rebuilt transcript, in display order. */
+	const groupsOf = (ctx: ReturnType<typeof createFixture>["ctx"]) =>
+		ctx.shell.transcript.blocks().flatMap(block => {
+			const entry = ctx.transcriptEntry(block);
+			return entry?.kind === "tool" && entry.tool.group ? [{ block, group: entry.tool.group }] : [];
+		});
+
 	it("seals a dangling read at an idle response boundary when cross-stream grouping is disabled", () => {
-		const { ctx, helpers, chatContainer } = createFixture({ isStreaming: false });
+		const { ctx, helpers } = createFixture({ isStreaming: false });
 		const previous = cfgReadGroupAcrossStreams.get(ctx.settings);
 		cfgReadGroupAcrossStreams.override(ctx.settings, false);
 		try {
@@ -217,22 +234,53 @@ describe("mid-turn transcript rebuild keeps in-flight tool calls", () => {
 				timestamp: 3,
 			};
 			helpers.renderSessionContext({ messages: [first, second, result] } as SessionContext);
-			const groups = chatContainer.children.filter(
-				(child): child is ReadToolGroupComponent => child instanceof ReadToolGroupComponent,
-			);
-			expect(groups).toHaveLength(2);
-			expect(groups[0]!.isTranscriptBlockFinalized()).toBeTrue();
-			expect(groups[1]!.isTranscriptBlockFinalized()).toBeTrue();
+			const groups = groupsOf(ctx);
+			expect(groups.map(({ group }) => group.entries().map(read => read.id))).toEqual([
+				["dangling-read"],
+				["completed-read"],
+			]);
+			expect(groups.every(({ block }) => isSettled(block.node))).toBe(true);
 			expect(ctx.pendingTools.size).toBe(0);
-			const firstRows = Bun.stripANSI(groups[0]!.render(120).join("\n"));
-			expect(firstRows).not.toContain("second.txt");
+			const text = renderTranscript(ctx).join("\n");
+			expect(text).toContain("first.txt");
+			expect(text.indexOf("first.txt")).toBeLessThan(text.indexOf("second.txt"));
 		} finally {
 			cfgReadGroupAcrossStreams.override(ctx.settings, previous);
 		}
 	});
 
+	it("routes a dangling read's completion into the same group after a streaming rebuild", async () => {
+		const { ctx, helpers, controller } = createFixture({ isStreaming: true });
+		const assistant: AssistantMessage = {
+			role: "assistant",
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "test-model",
+			stopReason: "toolUse",
+			usage,
+			timestamp: 1,
+			content: [{ type: "toolCall", id: "pending-read", name: "read", arguments: { path: "still-reading.txt" } }],
+		};
+		helpers.renderSessionContext({ messages: [assistant] } as SessionContext);
+		const original = groupsOf(ctx);
+		expect(original).toHaveLength(1);
+		expect(isSettled(original[0]!.block.node)).toBe(false);
+		expect(renderTranscript(ctx).join("\n")).toContain("still-reading.txt");
+		await controller.handleEvent({
+			type: "tool_execution_end",
+			toolCallId: "pending-read",
+			toolName: "read",
+			result: { content: [{ type: "text", text: "done" }], details: {} },
+			isError: false,
+		});
+		expect(groupsOf(ctx)).toEqual(original);
+		expect(original[0]?.group.entries()[0]?.status).toBe("success");
+		expect(isSettled(original[0]!.block.node)).toBe(true);
+		expect(ctx.pendingTools.size).toBe(0);
+	});
+
 	it("restores read arguments when an assistant error leaves no pending component", () => {
-		const { helpers, chatContainer } = createFixture({ isStreaming: false });
+		const { ctx, helpers } = createFixture({ isStreaming: false });
 		const assistant: AssistantMessage = {
 			role: "assistant",
 			content: [
@@ -255,23 +303,22 @@ describe("mid-turn transcript rebuild keeps in-flight tool calls", () => {
 			timestamp: 2,
 		};
 		helpers.renderSessionContext({ messages: [assistant, result] } as SessionContext);
-		const groups = chatContainer.children.filter(
-			(child): child is ReadToolGroupComponent => child instanceof ReadToolGroupComponent,
-		);
-		expect(groups).toHaveLength(1);
-		expect(Bun.stripANSI(groups[0]!.render(120).join("\n"))).toContain("retained.txt");
+		expect(groupsOf(ctx).map(({ group }) => group.entries().map(read => read.id))).toEqual([["preserved-read"]]);
+		expect(renderTranscript(ctx).join("\n")).toContain("retained.txt");
 	});
-	it("seals dangling toolCalls on idle rebuilds instead of leaving a live spinner", () => {
-		const { ctx, helpers, chatContainer } = createFixture({ isStreaming: false });
 
-		helpers.renderSessionContext({ messages: [danglingAssistant] } as SessionContext);
+	it("seals dangling toolCalls on idle rebuilds instead of leaving a live spinner", async () => {
+		const { ctx, helpers } = createFixture({ isStreaming: false });
 
-		const [component] = pendingComponents(chatContainer);
-		expect(component).toBeDefined();
-		created.push(component);
+		helpers.renderSessionContext({
+			messages: [danglingAssistant],
+		} as SessionContext);
+		await Promise.resolve();
+
 		// No result is coming: the block freezes as history and live tracking
 		// stays empty so historical components never receive live events.
-		expect(component.isTranscriptBlockFinalized()).toBe(true);
+		expect(renderTranscript(ctx).join("\n")).toContain("sleep 60");
+		expect(ctx.shell.transcript.blocks().every(block => isSettled(block.node))).toBe(true);
 		expect(ctx.pendingTools.size).toBe(0);
 	});
 });

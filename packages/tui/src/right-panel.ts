@@ -10,9 +10,9 @@
  * scrollback and does not interfere with the live-region / stable-prefix
  * protocol, because the composed frame itself is never mutated.
  */
-import { RESERVED_IMAGE_ROW } from "./components/image";
-import { parseKittyDirectPlacementLine } from "./terminal-capabilities";
-import { padding, replaceTabs, truncateToWidth, visibleWidth } from "./utils";
+import { RESERVED_ROW } from "./driver/images/anchor";
+import type { UiNode } from "./node";
+import { replaceTabs, spaces, truncate, visibleWidth } from "./text/width";
 
 const TRAILING_PADDING_RE = /[ \t]+((?:\x1b\[[0-9;]*m)*)$/u;
 
@@ -35,6 +35,16 @@ export interface RightPanelBlock {
 	readonly alignment?: RightPanelAlignment;
 }
 export type RightPanelBlockInput = readonly string[] | RightPanelBlock;
+
+/** Paint a reactive widget using the current terminal frame's environment. */
+export type RightPanelPainter = (node: UiNode, width: number) => readonly string[];
+
+export interface RightPanelOverlay {
+	readonly blocks: (width: number, paint: RightPanelPainter) => readonly RightPanelBlockInput[];
+	readonly onLayout?: (result: PanelLayoutResult) => void;
+	/** Dock rows are excluded unless the application explicitly opts a node in. */
+	readonly dockTarget?: (node: UiNode) => boolean;
+}
 function isRightPanelBlock(input: RightPanelBlockInput): input is RightPanelBlock {
 	return !Array.isArray(input);
 }
@@ -51,7 +61,7 @@ export function compositeRightPanel(
 	width: number,
 	viewportHeight: number,
 	isOccupiedLine: (line: string, index: number) => boolean = () => false,
-	isBackfilledOccupiedLine: (line: string, index: number) => boolean = () => false,
+	isBackfilledOccupiedLine: (line: string, index: number) => boolean | number = () => false,
 ): string[] {
 	return compositeRightPanels(
 		baseLines,
@@ -79,7 +89,7 @@ export function compositeRightPanels(
 	width: number,
 	viewportHeight: number,
 	isOccupiedLine: (line: string, index: number) => boolean = () => false,
-	isBackfilledOccupiedLine: (line: string, index: number) => boolean = () => false,
+	isBackfilledOccupiedLine: (line: string, index: number) => boolean | number = () => false,
 ): string[] {
 	return compositeRightPanelsInRange(
 		baseLines,
@@ -121,13 +131,13 @@ export function compositeRightPanelsInRange(
 	searchStart: number,
 	searchEnd: number,
 	isOccupiedLine: (line: string, index: number) => boolean = () => false,
-	isBackfilledOccupiedLine: (line: string, index: number) => boolean = () => false,
+	isBackfilledOccupiedLine: (line: string, index: number) => boolean | number = () => false,
 	onLayout?: (result: PanelLayoutResult) => void,
 ): string[] {
 	if (blocks.length === 0 || baseLines.length === 0) {
 		onLayout?.({
 			placedBlockIndices: [],
-			hiddenBlockIndices: [],
+			hiddenBlockIndices: blocks.map((_, i) => i),
 			availableWidth: Math.max(0, width - RIGHT_PANEL_MIN_COL - 1),
 			searchRows: Math.max(0, searchEnd - searchStart),
 		});
@@ -147,8 +157,8 @@ export function compositeRightPanelsInRange(
 
 	// Visually occupied rows (image protocol escapes, OSC 66 sized headings,
 	// etc.) must not receive panel text. A raw image escape additionally backfills
-	// the renderer's own reserved rows printed above it — but ONLY those: the image
-	// component emits `RESERVED_IMAGE_ROW` (a non-plain zero-width sentinel) for the
+	// reserved rows printed above it, without consuming plain Markdown spacer rows. The
+	// image store emits `RESERVED_ROW` (a zero-width sentinel) for the
 	// cells it reserves, whereas ordinary Markdown spacing is a plain "" row. Walking
 	// every zero-width row would wrongly mark an unrelated blank spacer above the
 	// image as occupied and hide a `rightEditor` block that fits there.
@@ -156,14 +166,12 @@ export function compositeRightPanelsInRange(
 	for (let i = 0; i < baseLines.length; i++) {
 		const line = baseLines[i] ?? "";
 		if (isOccupiedLine(line, i)) occupied[i] = true;
-		if (isBackfilledOccupiedLine(line, i)) {
-			occupied[i] = true;
-			const placement = parseKittyDirectPlacementLine(line);
-			if (placement?.underlay !== undefined) {
-				for (let j = Math.max(0, i - placement.rows + 1); j < i; j++) occupied[j] = true;
-			} else {
-				for (let j = i - 1; j >= 0 && baseLines[j] === RESERVED_IMAGE_ROW; j--) occupied[j] = true;
-			}
+		const backfill = isBackfilledOccupiedLine(line, i);
+		if (!backfill) continue;
+		occupied[i] = true;
+		for (let j = i - 1; j >= 0; j--) {
+			if (typeof backfill === "number" ? i - j > backfill : baseLines[j] !== RESERVED_ROW) break;
+			occupied[j] = true;
 		}
 	}
 
@@ -225,12 +233,12 @@ export function compositeRightPanelsInRange(
 	for (const { start, block, col } of placements) {
 		for (let k = 0; k < block.length; k++) {
 			const base = trimRightPadding(out[start + k] ?? "");
-			const truncatedBase = truncateToWidth(base, col);
+			const truncatedBase = truncate(base, col, "");
 			// If the base row carries color state or an in-flight OSC 8 hyperlink,
 			// terminate it so the gap padding and the panel do not inherit them.
 			const reset = truncatedBase.includes("\x1b[") ? "\x1b[0m" : "";
 			const osc8Close = base.includes("\x1b]8;") ? "\x1b]8;;\x07" : "";
-			out[start + k] = truncatedBase + reset + osc8Close + padding(Math.max(0, col - visibleWidth(base))) + block[k];
+			out[start + k] = truncatedBase + reset + osc8Close + spaces(Math.max(0, col - visibleWidth(base))) + block[k];
 		}
 	}
 

@@ -1,4 +1,3 @@
-import { ProcessTerminal } from "@oh-my-pi/pi-tui";
 import { APP_NAME, logger } from "@oh-my-pi/pi-utils";
 import { getActiveProfile, getProjectDir } from "@oh-my-pi/pi-utils/dirs";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
@@ -7,7 +6,7 @@ import { parseArgs } from "../cli/args";
 import { loadSessionPicker } from "../main";
 import { applyStartupCwd } from "../cli/startup-cwd";
 import { Settings } from "../config/settings";
-import { initTheme, stopThemeWatcher } from "@oh-my-pi/pi-tui/theme";
+import { initTheme, stopThemeWatcher } from "../ui/theme/service";
 import { RemoteSessionHandle, type SessionHandleCommand } from "../session/session-handle";
 import { isSessionFileArg, resolveResumableSession, resolveSessionFileArg } from "../session/session-listing";
 import { SessionManager } from "../session/session-manager";
@@ -687,13 +686,9 @@ export async function launchDaemonInteractive(options: DaemonInteractiveBootstra
 	const resolvedOptions = await resolveDaemonInteractiveResume(options);
 	if (!resolvedOptions) return;
 	const session = await bootstrapDaemonInteractive(resolvedOptions);
-	const terminal = new ProcessTerminal();
 	const { promise: closed, resolve: resolveClosed } = Promise.withResolvers<void>();
 	let hostReady = false;
 	let pendingInput = "";
-	let pendingSize = { columns: terminal.columns, rows: terminal.rows };
-	let pendingAppearance = terminal.appearance;
-	let pendingFocused = true;
 	let commandChain = Promise.resolve();
 	const enqueue = (command: SessionHandleCommand): void => {
 		commandChain = commandChain
@@ -701,7 +696,7 @@ export async function launchDaemonInteractive(options: DaemonInteractiveBootstra
 			.then(() => undefined)
 			.catch(() => undefined);
 	};
-	const bridge = new ClientTerminalBridge(terminal, {
+	const bridge = new ClientTerminalBridge({
 		onInput: data => {
 			if (hostReady) enqueue({ type: "terminal_input", data });
 			else pendingInput += data;
@@ -710,27 +705,30 @@ export async function launchDaemonInteractive(options: DaemonInteractiveBootstra
 			pendingSize = size;
 			if (hostReady) enqueue({ type: "terminal_resize", size });
 		},
-		onAppearance: appearance => {
-			pendingAppearance = appearance;
-			if (hostReady) enqueue({ type: "terminal_appearance", appearance });
-		},
-		onFocus: focused => {
-			pendingFocused = focused;
-			if (hostReady) enqueue({ type: "terminal_focus", focused });
-		},
+		onDisconnect: resolveClosed,
 	});
+	let pendingSize = bridge.size;
+	let startTask: Promise<void> | undefined;
+	const acceptInput = (): void => {
+		hostReady = true;
+		if (!pendingInput) return;
+		enqueue({ type: "terminal_input", data: pendingInput });
+		pendingInput = "";
+	};
 	let closedReason: "exit" | "error" | undefined;
 	let closedSession: { sessionId?: string; sessionFile?: string } | undefined;
 	const unsubscribeEvents = session.handle.subscribe(event => {
-		if (event.type === "terminal_output") bridge.output(event.data);
-		else if (event.type === "terminal_cwd" && typeof event.cwd === "string") process.chdir(event.cwd);
+		if (event.type === "terminal_output") {
+			// A newly attached driver needs the terminal's probe replies before `terminal_start` returns.
+			if (startTask && !hostReady) acceptInput();
+			bridge.output(event.data);
+		} else if (event.type === "terminal_cwd" && typeof event.cwd === "string") process.chdir(event.cwd);
 		else if (event.type === "terminal_closed" && (event.reason === "exit" || event.reason === "error")) {
 			closedReason = event.reason;
 			closedSession = { sessionId: event.sessionId, sessionFile: event.sessionFile };
 			resolveClosed();
 		}
 	});
-	let startTask: Promise<void> | undefined;
 	const startHost = (): Promise<void> => {
 		if (startTask) return startTask;
 		hostReady = false;
@@ -738,26 +736,15 @@ export async function launchDaemonInteractive(options: DaemonInteractiveBootstra
 			await session.handle.command({
 				type: "terminal_start",
 				terminal: {
-					columns: terminal.columns,
-					rows: terminal.rows,
-					kittyProtocolActive: terminal.kittyProtocolActive,
-					kittyEnableSequence: terminal.kittyEnableSequence,
-					keyboardEnhancementEnterSequence: terminal.keyboardEnhancementEnterSequence,
-					keyboardEnhancementExitSequence: terminal.keyboardEnhancementExitSequence,
-					appearance: terminal.appearance,
-					focused: pendingFocused,
+					...bridge.size,
+					rawInput: true,
+					kittyProtocolActive: false,
+					kittyEnableSequence: null,
 					clientEnv: clientTerminalEnvSnapshot(),
 				},
 			});
-			hostReady = true;
-			enqueue({ type: "terminal_focus", focused: pendingFocused });
+			acceptInput();
 			enqueue({ type: "terminal_resize", size: pendingSize });
-			if (pendingAppearance) enqueue({ type: "terminal_appearance", appearance: pendingAppearance });
-			if (pendingInput) {
-				const data = pendingInput;
-				pendingInput = "";
-				enqueue({ type: "terminal_input", data });
-			}
 		})().finally(() => {
 			startTask = undefined;
 		});
@@ -780,19 +767,18 @@ export async function launchDaemonInteractive(options: DaemonInteractiveBootstra
 	});
 	try {
 		bridge.start();
-		pendingSize = { columns: terminal.columns, rows: terminal.rows };
-		pendingAppearance = terminal.appearance;
+		pendingSize = bridge.size;
 		await startHost();
 		await closed;
 	} finally {
 		clearTimeout(startRetryTimer);
 		startRetryTimer = undefined;
 		unsubscribeConnection();
-		unsubscribeEvents();
 		if (session.handle.connectionState === "connected") {
 			await session.handle.command({ type: "terminal_detach" }).catch(() => undefined);
 		}
-		await bridge.stop();
+		unsubscribeEvents();
+		bridge.stop();
 		if (session.handle.connectionState !== "detached") await session.handle.dispose().catch(() => undefined);
 		// Parity with direct-mode shutdown: the hosted InteractiveMode returns
 		// before its own resume hint (and would print to the DAEMON's stderr

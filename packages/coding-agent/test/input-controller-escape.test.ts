@@ -2,47 +2,20 @@ import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
-import { SpaceHoldGesture } from "@oh-my-pi/pi-tui/space-hold";
 import type { InteractiveModeContext, SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
+import { Composer } from "../src/ui/composer/composer";
+import { createInputHarness, type InputHarness } from "./helpers/input-harness";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { vocalizer } from "@oh-my-pi/pi-coding-agent/tts/vocalizer";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import type { FileSlashCommand } from "@oh-my-pi/pi-coding-agent/extensibility/slash-commands";
+import type { DequeuedMessage } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 
 import { cfgDoubleEscapeAction } from "@oh-my-pi/pi-coding-agent/modes/settings";
 
 type Spy = Mock<(...args: unknown[]) => unknown>;
 type StartPendingSubmissionSpy = Mock<InteractiveModeContext["startPendingSubmission"]>;
-type FakeEditor = {
-	onEscape?: () => void;
-	onSubmit?: (text: string) => Promise<void>;
-	onClear?: () => void;
-	onExit?: () => void;
-	onSuspend?: () => void;
-	onCycleThinkingLevel?: () => void;
-	onCycleModelForward?: () => void;
-	onCycleModelBackward?: () => void;
-	onSelectModelTemporary?: () => void;
-	onSelectModel?: () => void;
-	onLeftAtStart?: () => void;
-	onPasteImage?: () => void;
-	onCopyPrompt?: () => void;
-	onDequeue?: () => void;
-	onUpWhenEmpty?: () => boolean;
-	onChange?: (text: string) => void;
-	setText(text: string): void;
-	setCollapsedText(text: string): void;
-	getText(): string;
-	getExpandedText(): string;
-	clearDraft(historyText?: string): void;
-	addToHistory(text: string): void;
-	setActionKeys(action: string, keys: string[]): void;
-	setCustomKeyHandler(key: string, handler: () => void): void;
-	clearCustomKeyHandlers(): void;
-	spaceHold: SpaceHoldGesture;
-	pendingImages: ImageContent[];
-	pendingImageLinks: (string | undefined)[];
-};
 
 function createSubmission(input: {
 	text: string;
@@ -60,7 +33,8 @@ function createSubmission(input: {
 
 function createContext(): {
 	ctx: InteractiveModeContext;
-	editor: FakeEditor;
+	editor: Composer;
+	input: InputHarness;
 	spies: {
 		abort: Spy;
 		abortBash: Spy;
@@ -72,6 +46,7 @@ function createContext(): {
 		clearQueue: Spy;
 		flushSync: Spy;
 		getQueuedMessages: Spy;
+		popLastQueuedMessage: Mock<() => DequeuedMessage | undefined>;
 		ensureLoadingAnimation: Spy;
 		handleBtwCommand: Spy;
 		handleBtwEscape: Spy;
@@ -80,7 +55,6 @@ function createContext(): {
 		hasActiveOmfg: Spy;
 		onInputCallback: Spy;
 		prompt: Spy;
-		requestRender: Spy;
 		resetDisplay: Spy;
 		shutdown: Spy;
 		showStatus: Spy;
@@ -89,10 +63,8 @@ function createContext(): {
 		updatePendingMessagesDisplay: Spy;
 		isAwaitingAsyncWork: Mock<() => boolean>;
 	};
-	inputListeners: Array<(data: string) => { consume?: boolean; data?: string } | undefined>;
 	sessionListeners: Array<(event: { type: string }) => void>;
 } {
-	let editorText = "";
 	const abort = vi.fn();
 	const abortBash = vi.fn();
 	const abortEval = vi.fn();
@@ -101,11 +73,11 @@ function createContext(): {
 	const cancelPendingSubmission = vi.fn(() => false);
 	const clearQueue = vi.fn(() => ({ steering: [], followUp: [] }));
 	const getQueuedMessages = vi.fn(() => ({ steering: [], followUp: [] }));
+	const popLastQueuedMessage = vi.fn<() => DequeuedMessage | undefined>(() => undefined);
 	const onInputCallback = vi.fn();
-	const requestRender = vi.fn();
 	const resetDisplay = vi.fn();
 	const showStatus = vi.fn();
-	const inputListeners: Array<(data: string) => { consume?: boolean; data?: string } | undefined> = [];
+	const input = createInputHarness();
 	const sessionListeners: Array<(event: { type: string }) => void> = [];
 	const handleBtwCommand = vi.fn(async () => true);
 	const handleBtwEscape = vi.fn(() => true);
@@ -124,55 +96,22 @@ function createContext(): {
 			return createSubmission(input);
 		},
 	);
-	const editor: FakeEditor = {
-		setText(text: string) {
-			editorText = text;
-		},
-		setCollapsedText(text: string) {
-			editorText = text;
-		},
-		getText() {
-			return editorText;
-		},
-		getExpandedText() {
-			return editorText;
-		},
-		clearDraft(historyText?: string) {
-			if (historyText !== undefined) this.addToHistory(historyText);
-			editorText = "";
-			this.pendingImages = [];
-			this.pendingImageLinks = [];
-		},
-		addToHistory: vi.fn(),
-		setActionKeys: vi.fn(),
-		setCustomKeyHandler: vi.fn(),
-		clearCustomKeyHandlers: vi.fn(),
-		spaceHold: new SpaceHoldGesture(() => {}),
-		pendingImages: [],
-		pendingImageLinks: [],
-	};
+	const editor = new Composer();
+	vi.spyOn(editor, "addToHistory");
 
 	const ensureLoadingAnimation = vi.fn(() => {
-		ctx.loadingAnimation = {} as InteractiveModeContext["loadingAnimation"];
+		Object.assign(ctx, { working: "turn" });
 	});
 
 	const ctx = {
-		editor: editor as unknown as InteractiveModeContext["editor"],
-		ui: {
-			requestRender,
-			resetDisplay,
-			addInputListener: vi.fn(listener => {
-				inputListeners.push(listener as (data: string) => { consume?: boolean; data?: string } | undefined);
-				return () => {};
-			}),
-			addStartListener: vi.fn(),
-			getFocused: () => editor,
-		} as unknown as InteractiveModeContext["ui"],
-		loadingAnimation: undefined,
-		autoCompactionLoader: undefined,
-		retryLoader: undefined,
-		autoCompactionEscapeHandler: undefined,
-		retryEscapeHandler: undefined,
+		composer: editor,
+		...input.context,
+		shell: {
+			focused: () => editor.field,
+			host: { replayHistory: resetDisplay, driver: { writeRaw: vi.fn() } },
+			overlays: { open: () => false },
+		},
+		working: undefined,
 		session: {
 			isStreaming: false,
 			isCompacting: false,
@@ -189,7 +128,9 @@ function createContext(): {
 			abortEval,
 			clearQueue,
 			getQueuedMessages,
+			popLastQueuedMessage,
 			prompt,
+			prewarmModelConnection: vi.fn(),
 			subscribe: vi.fn((listener: (event: { type: string }) => void) => {
 				sessionListeners.push(listener);
 				return () => {
@@ -206,6 +147,7 @@ function createContext(): {
 			abort,
 			clearQueue,
 			getQueuedMessages,
+			popLastQueuedMessage,
 		} as unknown as InteractiveModeContext["viewSession"],
 		eventController: {
 			isAwaitingAsyncWork,
@@ -217,10 +159,8 @@ function createContext(): {
 			getLeafId: () => null,
 			flushSync: vi.fn(),
 		} as unknown as InteractiveModeContext["sessionManager"],
-		keybindings: {
-			getKeys: () => [],
-			matches: () => false,
-		} as unknown as InteractiveModeContext["keybindings"],
+		settings: Settings.isolated(),
+		keybindings: KeybindingsManager.inMemory(),
 		compactionQueuedMessages: [],
 		mcpTestEscapeHandlers: new Set(),
 		skillCommands: new Map(),
@@ -232,9 +172,9 @@ function createContext(): {
 		onInputCallback,
 		addMessageToChat,
 		cancelPendingSubmission,
-		ensureLoadingAnimation,
+		ensureWorkingRow: ensureLoadingAnimation,
 		finishPendingSubmission: vi.fn(),
-		flushPendingBashComponents: vi.fn(),
+		flushPendingExecRuns: vi.fn(),
 		markPendingSubmissionStarted: vi.fn(() => true),
 		startPendingSubmission,
 		updatePendingMessagesDisplay,
@@ -246,6 +186,7 @@ function createContext(): {
 		focusParentSession: vi.fn(async () => {}),
 		handleSTTToggle: vi.fn(),
 		dictationSpaceHold: vi.fn(),
+		syncIdleMaintenanceView: vi.fn(),
 		handleBtwEscape,
 		handleBtwCommand,
 		hasActiveBtw,
@@ -265,6 +206,7 @@ function createContext(): {
 	return {
 		ctx,
 		editor,
+		input,
 		spies: {
 			abort,
 			abortBash,
@@ -275,6 +217,7 @@ function createContext(): {
 			clearQueue,
 			clearEditor: ctx.clearEditor as Spy,
 			getQueuedMessages,
+			popLastQueuedMessage,
 			ensureLoadingAnimation,
 			flushSync: ctx.sessionManager.flushSync as Spy,
 			handleBtwCommand,
@@ -284,7 +227,6 @@ function createContext(): {
 			hasActiveOmfg,
 			onInputCallback,
 			prompt,
-			requestRender,
 			resetDisplay,
 			showStatus,
 			shutdown: ctx.shutdown as Spy,
@@ -293,7 +235,6 @@ function createContext(): {
 			updatePendingMessagesDisplay,
 			isAwaitingAsyncWork,
 		},
-		inputListeners,
 		sessionListeners,
 	};
 }
@@ -336,7 +277,7 @@ describe("InputController escape behavior", () => {
 		const submission = createSubmission({ text: "hello" });
 		spies.startPendingSubmission.mockReturnValue(submission);
 		spies.cancelPendingSubmission.mockReturnValue(true);
-		ctx.loadingAnimation = {} as InteractiveModeContext["loadingAnimation"];
+		Object.assign(ctx, { working: "turn" });
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
@@ -354,7 +295,7 @@ describe("InputController escape behavior", () => {
 		);
 		expect(spies.onInputCallback).toHaveBeenCalledWith(submission);
 
-		editor.onEscape?.();
+		controller.handleInterrupt();
 		expect(spies.cancelPendingSubmission).toHaveBeenCalledTimes(1);
 		expect(spies.clearQueue).not.toHaveBeenCalled();
 		expect(spies.abort).not.toHaveBeenCalled();
@@ -371,7 +312,7 @@ describe("InputController escape behavior", () => {
 		const submission = editor.onSubmit?.("first line");
 		editor.setText("paste tail after Enter");
 		await submission;
-		expect(editor.getText()).toBe("paste tail after Enter");
+		expect(editor.expandedText()).toBe("paste tail after Enter");
 		expect(spies.onInputCallback).toHaveBeenCalledTimes(1);
 	});
 
@@ -423,7 +364,7 @@ describe("InputController escape behavior", () => {
 			expect(spies.handleBtwCommand).toHaveBeenCalledWith("Situation report. Focus:", undefined, "/sitrep");
 			expect(spies.prompt).not.toHaveBeenCalled();
 			expect(editor.addToHistory).toHaveBeenCalledWith("/sitrep");
-			expect(editor.getText()).toBe("");
+			expect(editor.expandedText()).toBe("");
 		});
 
 		it("passes arguments into the side question", async () => {
@@ -475,11 +416,11 @@ describe("InputController escape behavior", () => {
 
 			controller.setupEditorSubmitHandler();
 			await editor.onSubmit?.("/sitrep the migration");
-			expect(editor.getText()).toBe("/sitrep the migration");
+			expect(editor.expandedText()).toBe("/sitrep the migration");
 
 			editor.setText("/sitrep again");
 			await controller.handleFollowUp();
-			expect(editor.getText()).toBe("/sitrep again");
+			expect(editor.expandedText()).toBe("/sitrep again");
 
 			expect(showError).toHaveBeenCalledTimes(2);
 			expect(spies.handleBtwCommand).not.toHaveBeenCalled();
@@ -544,7 +485,7 @@ describe("InputController escape behavior", () => {
 				"/sitrep the migration",
 			);
 			expect(queueCompactionMessage).not.toHaveBeenCalled();
-			expect(editor.getText()).toBe("");
+			expect(editor.expandedText()).toBe("");
 		});
 
 		it("still queues Ctrl+Enter non-side and builtin-named commands during compaction", async () => {
@@ -594,8 +535,8 @@ describe("InputController escape behavior", () => {
 		it("does not carry an Enter side command's attached image into the next submission", async () => {
 			const { ctx, editor, spies } = createContext();
 			withFileCommands(ctx, [sitrep]);
-			editor.pendingImages = [image];
-			editor.pendingImageLinks = [undefined];
+			editor.pendingImages.push(image);
+			editor.pendingImageLinks.push(undefined);
 			const controller = new InputController(ctx);
 
 			controller.setupEditorSubmitHandler();
@@ -620,26 +561,26 @@ describe("InputController escape behavior", () => {
 					return undefined;
 				}),
 			};
-			editor.pendingImages = [image];
-			editor.pendingImageLinks = [undefined];
+			editor.pendingImages.push(image);
+			editor.pendingImageLinks.push(undefined);
 			const controller = new InputController(ctx);
 
 			controller.setupEditorSubmitHandler();
 			await editor.onSubmit?.("/sitrep [Image #1]");
 
 			expect(spies.handleBtwCommand).toHaveBeenCalledTimes(1);
-			expect(editor.getText()).toBe("typed while the hook ran");
+			expect(editor.expandedText()).toBe("typed while the hook ran");
 			expect(editor.pendingImages).toEqual([]);
 		});
 	});
 
 	it("falls back to aborting the active session when no pending optimistic submission exists", () => {
-		const { ctx, editor, spies } = createContext();
-		ctx.loadingAnimation = {} as InteractiveModeContext["loadingAnimation"];
+		const { ctx, spies } = createContext();
+		Object.assign(ctx, { working: "turn" });
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
+		controller.handleInterrupt();
 
 		expect(spies.cancelPendingSubmission).toHaveBeenCalledTimes(1);
 		expect(spies.clearQueue).toHaveBeenCalledTimes(1);
@@ -650,7 +591,7 @@ describe("InputController escape behavior", () => {
 	});
 
 	it("suspends a streaming loop iteration and pauses the loop", () => {
-		const { ctx, editor, spies } = createContext();
+		const { ctx, spies } = createContext();
 		const pauseLoop = vi.fn();
 		ctx.loopModeEnabled = true;
 		ctx.pauseLoop = pauseLoop;
@@ -658,7 +599,7 @@ describe("InputController escape behavior", () => {
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
+		controller.handleInterrupt();
 
 		expect(spies.abort).toHaveBeenCalledWith({ reason: USER_INTERRUPT_LABEL });
 		expect(pauseLoop).toHaveBeenCalledTimes(1);
@@ -666,14 +607,14 @@ describe("InputController escape behavior", () => {
 	});
 
 	it("pauses an idle loop and cancels its pending submission", () => {
-		const { ctx, editor, spies } = createContext();
+		const { ctx, spies } = createContext();
 		const pauseLoop = vi.fn();
 		ctx.loopModeEnabled = true;
 		ctx.pauseLoop = pauseLoop;
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
+		controller.handleInterrupt();
 
 		expect(pauseLoop).toHaveBeenCalledTimes(1);
 		expect(spies.cancelPendingSubmission).toHaveBeenCalledTimes(1);
@@ -691,22 +632,22 @@ describe("InputController escape behavior", () => {
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
+		controller.handleInterrupt();
 
 		expect(ctx.yieldCompaction).toBeUndefined();
 		expect(ctx.compactionQueuedMessages).toEqual([]);
-		expect(editor.getText()).toContain("/compact");
-		expect(editor.getText()).toContain("held behind it");
+		expect(editor.expandedText()).toContain("/compact");
+		expect(editor.expandedText()).toContain("held behind it");
 	});
 
 	it("cancels background compaction on Esc without interrupting the live turn", () => {
-		const { ctx, editor, spies } = createContext();
+		const { ctx, spies } = createContext();
 		mutableSessionState(ctx).isBackgroundCompacting = true;
 		mutableSessionState(ctx).isStreaming = true;
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
+		controller.handleInterrupt();
 
 		expect(spies.abortCompaction).toHaveBeenCalledTimes(1);
 		expect(ctx.showTreeSelector).not.toHaveBeenCalled();
@@ -714,33 +655,33 @@ describe("InputController escape behavior", () => {
 	});
 
 	it("prefers aborting bash before aborting an overlapping stream", () => {
-		const { ctx, editor, spies } = createContext();
+		const { ctx, spies } = createContext();
 		(ctx.session as { isStreaming: boolean; isBashRunning: boolean }).isStreaming = true;
 		(ctx.session as { isStreaming: boolean; isBashRunning: boolean }).isBashRunning = true;
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
+		controller.handleInterrupt();
 
 		expect(spies.abortBash).toHaveBeenCalledTimes(1);
 		expect(spies.abort).not.toHaveBeenCalled();
 	});
 
 	it("prefers aborting python before aborting an overlapping stream", () => {
-		const { ctx, editor, spies } = createContext();
+		const { ctx, spies } = createContext();
 		(ctx.session as { isStreaming: boolean; isEvalRunning: boolean }).isStreaming = true;
 		(ctx.session as { isStreaming: boolean; isEvalRunning: boolean }).isEvalRunning = true;
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
+		controller.handleInterrupt();
 
 		expect(spies.abortEval).toHaveBeenCalledTimes(1);
 		expect(spies.abort).not.toHaveBeenCalled();
 	});
 
 	it("keeps every overlapping /mcp test cancellable and consumes ownership on dispatch", () => {
-		const { ctx, editor, spies } = createContext();
+		const { ctx, spies } = createContext();
 		mutableSessionState(ctx).isStreaming = true;
 		const firstTestEscapeHandler = vi.fn();
 		const latestTestEscapeHandler = vi.fn();
@@ -749,7 +690,7 @@ describe("InputController escape behavior", () => {
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
+		controller.handleInterrupt();
 
 		expect(firstTestEscapeHandler).toHaveBeenCalledTimes(1);
 		expect(latestTestEscapeHandler).toHaveBeenCalledTimes(1);
@@ -758,7 +699,7 @@ describe("InputController escape behavior", () => {
 		// abort below instead of being swallowed by stale registrations.
 		expect(ctx.mcpTestEscapeHandlers.size).toBe(0);
 
-		editor.onEscape?.();
+		controller.handleInterrupt();
 
 		expect(firstTestEscapeHandler).toHaveBeenCalledTimes(1);
 		expect(latestTestEscapeHandler).toHaveBeenCalledTimes(1);
@@ -767,26 +708,26 @@ describe("InputController escape behavior", () => {
 	});
 
 	it("dismisses an active /btw panel before aborting the main stream", () => {
-		const { ctx, editor, spies } = createContext();
+		const { ctx, spies } = createContext();
 		(ctx.session as { isStreaming: boolean }).isStreaming = true;
 		spies.hasActiveBtw.mockReturnValue(true);
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
+		controller.handleInterrupt();
 
 		expect(spies.handleBtwEscape).toHaveBeenCalledTimes(1);
 		expect(spies.abort).not.toHaveBeenCalled();
 	});
 
 	it("dismisses an active /btw panel before canceling a pending optimistic submission", () => {
-		const { ctx, editor, spies } = createContext();
-		ctx.loadingAnimation = {} as InteractiveModeContext["loadingAnimation"];
+		const { ctx, spies } = createContext();
+		Object.assign(ctx, { working: "turn" });
 		spies.hasActiveBtw.mockReturnValue(true);
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
+		controller.handleInterrupt();
 
 		expect(spies.handleBtwEscape).toHaveBeenCalledTimes(1);
 		expect(spies.cancelPendingSubmission).not.toHaveBeenCalled();
@@ -795,13 +736,13 @@ describe("InputController escape behavior", () => {
 	});
 
 	it("dismisses an active /btw panel before aborting bash", () => {
-		const { ctx, editor, spies } = createContext();
+		const { ctx, spies } = createContext();
 		(ctx.session as { isBashRunning: boolean }).isBashRunning = true;
 		spies.hasActiveBtw.mockReturnValue(true);
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
+		controller.handleInterrupt();
 
 		expect(spies.handleBtwEscape).toHaveBeenCalledTimes(1);
 		expect(spies.abortBash).not.toHaveBeenCalled();
@@ -809,14 +750,14 @@ describe("InputController escape behavior", () => {
 	});
 
 	it("dismisses an active /btw panel before aborting loop mode", () => {
-		const { ctx, editor, spies } = createContext();
+		const { ctx, spies } = createContext();
 		ctx.loopModeEnabled = true;
 		mutableSessionState(ctx).isStreaming = true;
 		spies.hasActiveBtw.mockReturnValue(true);
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
+		controller.handleInterrupt();
 
 		expect(spies.handleBtwEscape).toHaveBeenCalledTimes(1);
 		expect(spies.abort).not.toHaveBeenCalled();
@@ -824,13 +765,13 @@ describe("InputController escape behavior", () => {
 	});
 
 	it("dismisses an active /btw panel before aborting maintenance", () => {
-		const { ctx, editor, spies } = createContext();
+		const { ctx, spies } = createContext();
 		abortViewSession(ctx).isCompacting = true;
 		spies.hasActiveBtw.mockReturnValue(true);
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
+		controller.handleInterrupt();
 
 		expect(spies.handleBtwEscape).toHaveBeenCalledTimes(1);
 		expect(spies.abortCompaction).not.toHaveBeenCalled();
@@ -838,12 +779,12 @@ describe("InputController escape behavior", () => {
 	});
 
 	it("aborts an active streaming turn on the first Esc without asking for confirmation", () => {
-		const { ctx, editor, spies } = createContext();
+		const { ctx, spies } = createContext();
 		mutableSessionState(ctx).isStreaming = true;
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
+		controller.handleInterrupt();
 
 		expect(spies.abort).toHaveBeenCalledTimes(1);
 		expect(spies.abort).toHaveBeenCalledWith({ reason: USER_INTERRUPT_LABEL });
@@ -860,9 +801,9 @@ describe("InputController escape behavior", () => {
 		controller.setupEditorSubmitHandler();
 		await editor.onSubmit?.("fix issue #4921");
 		mutableSessionState(ctx).isStreaming = true;
-		ctx.loadingAnimation = undefined;
+		Object.assign(ctx, { working: undefined });
 
-		editor.onEscape?.();
+		controller.handleInterrupt();
 
 		expect(spies.cancelPendingSubmission).not.toHaveBeenCalled();
 		expect(spies.abort).toHaveBeenCalledTimes(1);
@@ -871,19 +812,19 @@ describe("InputController escape behavior", () => {
 	});
 
 	it("returns focused subagent view to main on Esc instead of aborting", () => {
-		const { ctx, editor, spies } = createContext();
+		const { ctx, spies } = createContext();
 		Object.defineProperty(ctx, "focusedAgentId", { value: "Worker", configurable: true });
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
+		controller.handleInterrupt();
 
 		expect(ctx.unfocusSession).toHaveBeenCalledTimes(1);
 		expect(spies.abort).not.toHaveBeenCalled();
 	});
 
 	it("returns focused subagent view to main on Esc without aborting its active maintenance (#2819)", () => {
-		const { ctx, editor } = createContext();
+		const { ctx } = createContext();
 		Object.defineProperty(ctx, "focusedAgentId", { value: "Worker", configurable: true });
 		(ctx.viewSession as { isCompacting: boolean }).isCompacting = true;
 		(ctx.viewSession as { isRetrying: boolean }).isRetrying = true;
@@ -892,7 +833,7 @@ describe("InputController escape behavior", () => {
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
+		controller.handleInterrupt();
 
 		expect(ctx.unfocusSession).toHaveBeenCalledTimes(1);
 		expect(ctx.viewSession.abortCompaction as unknown as Spy).not.toHaveBeenCalled();
@@ -900,7 +841,7 @@ describe("InputController escape behavior", () => {
 	});
 
 	it("aborts main-view maintenance on Esc normally", () => {
-		const { ctx, editor } = createContext();
+		const { ctx } = createContext();
 		// Not focused:
 		expect(ctx.focusedAgentId).toBeUndefined();
 		(ctx.viewSession as { isCompacting: boolean }).isCompacting = true;
@@ -910,7 +851,7 @@ describe("InputController escape behavior", () => {
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
+		controller.handleInterrupt();
 
 		expect(ctx.unfocusSession).not.toHaveBeenCalled();
 		expect(ctx.viewSession.abortCompaction as unknown as Spy).toHaveBeenCalledTimes(1);
@@ -919,7 +860,7 @@ describe("InputController escape behavior", () => {
 
 	it("logs abort failures while treating maintenance Esc as handled", () => {
 		const debugSpy = vi.spyOn(logger, "debug").mockImplementation(() => {});
-		const { ctx, editor, spies } = createContext();
+		const { ctx, spies } = createContext();
 		const viewSession = abortViewSession(ctx);
 		viewSession.isCompacting = true;
 		viewSession.isRetrying = true;
@@ -932,7 +873,7 @@ describe("InputController escape behavior", () => {
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
+		controller.handleInterrupt();
 
 		expect(viewSession.abortCompaction).toHaveBeenCalledTimes(1);
 		expect(viewSession.abortRetry).toHaveBeenCalledTimes(1);
@@ -943,77 +884,68 @@ describe("InputController escape behavior", () => {
 
 	it("routes a focused double-← through the global input listener like Esc", () => {
 		const now = vi.spyOn(Date, "now");
-		const { ctx, inputListeners } = createContext();
+		const { ctx, input } = createContext();
 		Object.defineProperty(ctx, "focusedAgentId", { value: "Worker", configurable: true });
 		ctx.lastLeftTapTime = 0;
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
 		now.mockReturnValue(2_000);
-		// Dispatch like the TUI: listeners in registration order until one handles the input.
-		const dispatch = (data: string) => {
-			for (const listener of inputListeners) {
-				const result = listener(data);
-				if (result) return result;
-			}
-			return undefined;
-		};
-		const first = dispatch("\x1b[D");
+		const first = input.press(ctx, "left");
 		now.mockReturnValue(2_200); // 200ms later — a deliberate second tap
-		const second = dispatch("\x1b[D");
+		const second = input.press(ctx, "left");
 
 		// Both taps are consumed; only the second completes the gesture.
-		expect(first).toEqual({ consume: true });
-		expect(second).toEqual({ consume: true });
+		expect(first).toBe("composer");
+		expect(second).toBe("composer");
 		expect(ctx.unfocusSession).toHaveBeenCalledTimes(1);
 		expect(ctx.focusParentSession).not.toHaveBeenCalled();
 	});
-	it("opens the rewind selector and forces a viewport repaint on default double-Esc", () => {
-		const { ctx, editor, spies } = createContext();
+	it("opens the rewind selector on default double-Esc without replaying scrollback", () => {
+		const { ctx, spies } = createContext();
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
-		editor.onEscape?.();
+		controller.handleInterrupt();
+		controller.handleInterrupt();
 
 		expect(ctx.showUserMessageSelector).toHaveBeenCalledTimes(1);
 		expect(ctx.showTreeSelector).not.toHaveBeenCalled();
-		// Never `resetDisplay()`: that replays the whole transcript and wedges
+		// Never replay history: that rewrites the whole transcript and wedges
 		// double-Esc on long sessions (invisible selector behind a multi-second
 		// scrollback replay).
-		expect(spies.requestRender).toHaveBeenCalledWith(true);
 		expect(spies.resetDisplay).not.toHaveBeenCalled();
 	});
 
 	it("ends a wait on background jobs on the first Esc instead of arming the rewind selector", () => {
-		const { ctx, editor, spies } = createContext();
+		const { ctx, spies } = createContext();
 		spies.isAwaitingAsyncWork.mockReturnValue(true);
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
+		controller.handleInterrupt();
 
 		expect(spies.stopAwaitingAsyncWork).toHaveBeenCalledTimes(1);
 		expect(ctx.showUserMessageSelector).not.toHaveBeenCalled();
 
 		// The wait is over: Esc goes back to its idle meaning, a fresh double-Esc.
 		spies.isAwaitingAsyncWork.mockReturnValue(false);
-		editor.onEscape?.();
+		controller.handleInterrupt();
 		expect(ctx.showUserMessageSelector).not.toHaveBeenCalled();
-		editor.onEscape?.();
+		controller.handleInterrupt();
 		expect(ctx.showUserMessageSelector).toHaveBeenCalledTimes(1);
 		expect(spies.stopAwaitingAsyncWork).toHaveBeenCalledTimes(1);
 	});
 
 	it("cancels a prompt submitted during a background-job wait before ending the wait", () => {
-		const { ctx, editor, spies } = createContext();
-		ctx.loadingAnimation = {} as InteractiveModeContext["loadingAnimation"];
+		const { ctx, spies } = createContext();
+		Object.assign(ctx, { working: "turn" });
 		spies.isAwaitingAsyncWork.mockReturnValue(true);
 		spies.cancelPendingSubmission.mockReturnValue(true);
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
+		controller.handleInterrupt();
 
 		expect(spies.cancelPendingSubmission).toHaveBeenCalledTimes(1);
 		expect(spies.stopAwaitingAsyncWork).not.toHaveBeenCalled();
@@ -1021,14 +953,14 @@ describe("InputController escape behavior", () => {
 	});
 
 	it("aborts a running `!` command before ending a background-job wait", () => {
-		const { ctx, editor, spies } = createContext();
-		ctx.loadingAnimation = {} as InteractiveModeContext["loadingAnimation"];
+		const { ctx, spies } = createContext();
+		Object.assign(ctx, { working: "turn" });
 		Object.defineProperty(ctx.session, "isBashRunning", { value: true, configurable: true });
 		spies.isAwaitingAsyncWork.mockReturnValue(true);
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
+		controller.handleInterrupt();
 
 		expect(spies.abortBash).toHaveBeenCalledTimes(1);
 		expect(spies.stopAwaitingAsyncWork).not.toHaveBeenCalled();
@@ -1037,12 +969,12 @@ describe("InputController escape behavior", () => {
 
 	it("ignores double-Esc when the action is disabled", () => {
 		cfgDoubleEscapeAction.override(Settings.instance, "none");
-		const { ctx, editor, spies } = createContext();
+		const { ctx, spies } = createContext();
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
-		editor.onEscape?.();
+		controller.handleInterrupt();
+		controller.handleInterrupt();
 
 		expect(ctx.showUserMessageSelector).not.toHaveBeenCalled();
 		expect(ctx.showTreeSelector).not.toHaveBeenCalled();
@@ -1051,19 +983,15 @@ describe("InputController escape behavior", () => {
 
 	it("opens the session tree on double-Esc when the action is tree", () => {
 		cfgDoubleEscapeAction.override(Settings.instance, "tree");
-		const { ctx, editor, spies } = createContext();
+		const { ctx, spies } = createContext();
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
-		editor.onEscape?.();
+		controller.handleInterrupt();
+		controller.handleInterrupt();
 
 		expect(ctx.showTreeSelector).toHaveBeenCalledTimes(1);
 		expect(ctx.showUserMessageSelector).not.toHaveBeenCalled();
-		// Same forced viewport repaint as the rewind path: without it the
-		// overlay paint is deferred past the escape input grace and double-Esc
-		// reads as dead on long sessions.
-		expect(spies.requestRender).toHaveBeenCalledWith(true);
 		expect(spies.resetDisplay).not.toHaveBeenCalled();
 	});
 	it("preserves typed editor text on Esc without opening selectors or aborting", () => {
@@ -1072,10 +1000,9 @@ describe("InputController escape behavior", () => {
 
 		controller.setupKeyHandlers();
 		editor.setText("draft message");
-		editor.onEscape?.();
+		controller.handleInterrupt();
 
-		expect(editor.getText()).toBe("draft message");
-		expect(spies.requestRender).not.toHaveBeenCalled();
+		expect(editor.expandedText()).toBe("draft message");
 		expect(ctx.showTreeSelector).not.toHaveBeenCalled();
 		expect(ctx.showUserMessageSelector).not.toHaveBeenCalled();
 		expect(spies.resetDisplay).not.toHaveBeenCalled();
@@ -1087,11 +1014,11 @@ describe("InputController escape behavior", () => {
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.(); // empty editor: arms double-Esc timer
+		controller.handleInterrupt(); // empty editor: arms double-Esc timer
 		editor.setText("draft");
-		editor.onEscape?.(); // preserves text, must also reset the timer
+		controller.handleInterrupt(); // preserves text, must also reset the timer
 		editor.setText("");
-		editor.onEscape?.(); // empty again: should only re-arm, not trigger
+		controller.handleInterrupt(); // empty again: should only re-arm, not trigger
 
 		expect(ctx.showTreeSelector).not.toHaveBeenCalled();
 		expect(ctx.showUserMessageSelector).not.toHaveBeenCalled();
@@ -1100,7 +1027,7 @@ describe("InputController escape behavior", () => {
 	it("silences TTS before aborting an overlapping agent turn (#6118)", () => {
 		const clear = vi.spyOn(vocalizer, "clear").mockImplementation(() => {});
 		vi.spyOn(vocalizer, "isSpeaking").mockReturnValue(true);
-		const { ctx, editor, spies } = createContext();
+		const { ctx, spies } = createContext();
 		const pauseLoop = vi.fn();
 		ctx.loopModeEnabled = true;
 		ctx.pauseLoop = pauseLoop;
@@ -1108,7 +1035,7 @@ describe("InputController escape behavior", () => {
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
+		controller.handleInterrupt();
 
 		expect(clear).toHaveBeenCalledTimes(1);
 		expect(pauseLoop).not.toHaveBeenCalled();
@@ -1118,11 +1045,11 @@ describe("InputController escape behavior", () => {
 	it("silences a still-audible vocalizer on Esc instead of opening the tree selector (#4521)", () => {
 		const clear = vi.spyOn(vocalizer, "clear").mockImplementation(() => {});
 		const isSpeaking = vi.spyOn(vocalizer, "isSpeaking").mockReturnValue(true);
-		const { ctx, editor, spies } = createContext();
+		const { ctx, spies } = createContext();
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
+		controller.handleInterrupt();
 
 		expect(clear).toHaveBeenCalledTimes(1);
 		expect(ctx.showTreeSelector).not.toHaveBeenCalled();
@@ -1132,18 +1059,18 @@ describe("InputController escape behavior", () => {
 		// A second Esc after silence must NOT immediately fire the double-Esc
 		// gesture — the first press consumed the arm.
 		isSpeaking.mockReturnValue(false);
-		editor.onEscape?.();
+		controller.handleInterrupt();
 		expect(ctx.showTreeSelector).not.toHaveBeenCalled();
 	});
 });
 
 describe("InputController Ctrl+C behavior", () => {
 	it("sync-flushes the session JSONL on first Ctrl+C (editor clear)", () => {
-		const { ctx, editor, spies } = createContext();
+		const { ctx, spies } = createContext();
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onClear?.(); // first Ctrl+C: clears editor
+		controller.handleCtrlC(); // first Ctrl+C: clears editor
 
 		expect(spies.clearEditor).toHaveBeenCalledTimes(1);
 		expect(spies.flushSync).toHaveBeenCalledTimes(1);
@@ -1151,12 +1078,12 @@ describe("InputController Ctrl+C behavior", () => {
 	});
 
 	it("sync-flushes the session JSONL on second Ctrl+C (shutdown)", () => {
-		const { ctx, editor, spies } = createContext();
+		const { ctx, spies } = createContext();
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onClear?.(); // first Ctrl+C
-		editor.onClear?.(); // second Ctrl+C within 500ms → shutdown
+		controller.handleCtrlC(); // first Ctrl+C
+		controller.handleCtrlC(); // second Ctrl+C within 500ms → shutdown
 
 		expect(spies.shutdown).toHaveBeenCalledTimes(1);
 		// flushSync fires on both presses; the first-press flush is the
@@ -1168,7 +1095,7 @@ describe("InputController Ctrl+C behavior", () => {
 
 describe("InputController double-tap ← gesture", () => {
 	function setup(focusedAgentId?: string) {
-		const { ctx, editor } = createContext();
+		const { ctx, input } = createContext();
 		(ctx as { lastLeftTapTime: number }).lastLeftTapTime = 0;
 		(ctx as { focusedAgentId?: string }).focusedAgentId = focusedAgentId;
 		const controller = new InputController(ctx);
@@ -1177,7 +1104,7 @@ describe("InputController double-tap ← gesture", () => {
 			ctx,
 			showAgentHub: ctx.showAgentHub as Spy,
 			unfocusSession: ctx.unfocusSession as Spy,
-			tap: () => editor.onLeftAtStart?.(),
+			tap: () => input.press(ctx, "left"),
 		};
 	}
 
@@ -1225,46 +1152,42 @@ describe("InputController double-tap ← gesture", () => {
 
 describe("InputController Up-on-empty undo-send wiring", () => {
 	it("restores queued user work and consumes Up", () => {
-		const { ctx, editor, spies } = createContext();
+		const { ctx, editor, input, spies } = createContext();
 		spies.getQueuedMessages.mockReturnValue({ steering: ["queued line"], followUp: [] });
-		spies.clearQueue.mockReturnValue({ steering: [{ text: "queued line" }], followUp: [] });
-		const controller = new InputController(ctx);
-		controller.setupKeyHandlers();
-		const consumed = editor.onUpWhenEmpty?.();
-		expect(consumed).toBe(true);
-		expect(spies.clearQueue).toHaveBeenCalledTimes(1);
-		expect(editor.getText()).toBe("queued line");
+		spies.popLastQueuedMessage.mockReturnValueOnce({ text: "queued line", queue: "steering" });
+		new InputController(ctx).setupKeyHandlers();
+		input.press(ctx, "up");
+		expect(spies.clearQueue).not.toHaveBeenCalled();
+		expect(editor.text()).toBe("queued line");
 	});
 
 	it("falls through to history when the display reports work the queue cannot drain", () => {
-		const { ctx, editor, spies } = createContext();
+		const { ctx, editor, input, spies } = createContext();
+		editor.addToHistory("prior draft");
 		spies.getQueuedMessages.mockReturnValue({ steering: ["ghost"], followUp: [] });
-		spies.clearQueue.mockReturnValue({ steering: [], followUp: [] });
-		const controller = new InputController(ctx);
-		controller.setupKeyHandlers();
-		const consumed = editor.onUpWhenEmpty?.();
-		expect(consumed).toBe(false);
-		expect(editor.getText()).toBe("");
+		new InputController(ctx).setupKeyHandlers();
+		input.press(ctx, "up");
+		expect(editor.text()).toBe("prior draft");
+		expect(spies.showStatus).not.toHaveBeenCalled();
 	});
 
 	it("restores the focused subagent's queue, not the main session's, when a subagent is focused", () => {
-		const { ctx, editor, spies } = createContext();
-		const viewClearQueue = vi.fn(() => ({ steering: [{ text: "focused line" }], followUp: [] }));
+		const { ctx, editor, input, spies } = createContext();
+		const pop = vi.fn(() => ({ text: "focused line", queue: "steering" as const }));
 		const viewGetQueuedMessages = vi.fn(() => ({ steering: ["focused line"], followUp: [] }));
 		Object.assign(ctx, {
+			focusedAgentId: "subagent",
 			viewSession: {
 				getQueuedMessages: viewGetQueuedMessages,
-				clearQueue: viewClearQueue,
+				popLastQueuedMessage: pop,
 				abort: vi.fn(),
 			},
 		});
-		const controller = new InputController(ctx);
-		controller.setupKeyHandlers();
-		const consumed = editor.onUpWhenEmpty?.();
-		expect(consumed).toBe(true);
-		expect(viewClearQueue).toHaveBeenCalledTimes(1);
-		expect(spies.clearQueue).not.toHaveBeenCalled();
-		expect(editor.getText()).toBe("focused line");
+		new InputController(ctx).setupKeyHandlers();
+		input.press(ctx, "up");
+		expect(pop).toHaveBeenCalledTimes(1);
+		expect(spies.popLastQueuedMessage).not.toHaveBeenCalled();
+		expect(editor.text()).toBe("focused line");
 	});
 
 	it("clears only the restored messages' signatures, preserving main-session queued signatures", () => {
@@ -1285,7 +1208,8 @@ describe("InputController Up-on-empty undo-send wiring", () => {
 	});
 
 	it("leaves main compaction drafts and signatures alone while the focused subagent queue is empty", () => {
-		const { ctx, editor } = createContext();
+		const { ctx, editor, input } = createContext();
+		editor.addToHistory("subagent history");
 		ctx.compactionQueuedMessages.push({ text: "main compaction", mode: "steer" });
 		ctx.yieldCompaction = { text: "/compact", sessionId: "session", leafId: null };
 		ctx.locallySubmittedUserSignatures.add("main compaction\u00000");
@@ -1300,9 +1224,9 @@ describe("InputController Up-on-empty undo-send wiring", () => {
 		});
 		const controller = new InputController(ctx);
 		controller.setupKeyHandlers();
-		expect(editor.onUpWhenEmpty?.()).toBe(false);
+		input.press(ctx, "up");
 		expect(controller.restoreQueuedMessagesToEditor()).toBe(0);
-		expect(editor.getText()).toBe("");
+		expect(editor.text()).toBe("subagent history");
 		expect(ctx.compactionQueuedMessages).toEqual([{ text: "main compaction", mode: "steer" }]);
 		expect(ctx.yieldCompaction).toEqual({ text: "/compact", sessionId: "session", leafId: null });
 		expect([...ctx.locallySubmittedUserSignatures]).toEqual(["main compaction\u00000", "/compact\u00000"]);

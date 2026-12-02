@@ -13,9 +13,8 @@ import { createDaemonClient, type DaemonClient } from "../session-daemon/client"
 import { startDaemonBackground } from "../session-daemon/interactive-bootstrap";
 import { daemonRuntimeDir } from "../session-daemon/paths";
 import type { DaemonOperation, DaemonServerStatus } from "../session-daemon/protocol";
-import type { DaemonSessionDisplay } from "@oh-my-pi/pi-tui/chrome/daemon-status";
 import { formatDaemonSessions } from "../session-daemon/session-display";
-import { formatDaemonServerStatus } from "@oh-my-pi/pi-tui/chrome/daemon-status";
+import { type DaemonSessionDisplay, formatDaemonServerStatus } from "../session-daemon/status";
 
 type DaemonAction = "status" | "sessions" | "reconnect" | "start" | "bgjob" | "kill" | "refresh" | "stop";
 type ShutdownResult = { shutdown: boolean; blockers?: readonly string[] };

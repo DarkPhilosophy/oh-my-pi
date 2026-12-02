@@ -4690,6 +4690,28 @@ func (v AdvisorCostChangedEvent) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"advisor_cost_changed"`, nil)
 }
 
+type AdvisorReviewStartedEvent struct{}
+
+func (v *AdvisorReviewStartedEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "AdvisorReviewStartedEvent", v.decodeFrom)
+}
+
+func (v *AdvisorReviewStartedEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out AdvisorReviewStartedEvent
+	d := fieldDecoder{raw: raw, owner: "AdvisorReviewStartedEvent"}
+	d.constant("type", "advisor_review_started")
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v AdvisorReviewStartedEvent) MarshalJSON() ([]byte, error) {
+	type plain AdvisorReviewStartedEvent
+	return encodeObject(plain(v), `"type":"advisor_review_started"`, nil)
+}
+
 type AdvisorYieldedEvent struct{}
 
 func (v *AdvisorYieldedEvent) UnmarshalJSON(data []byte) error {
@@ -4970,6 +4992,7 @@ func (RetryFallbackSucceededEvent) isRpcAgentEvent() {}
 func (ModelChangedEvent) isRpcAgentEvent()           {}
 func (ConfigWarningsChangedEvent) isRpcAgentEvent()  {}
 func (AdvisorCostChangedEvent) isRpcAgentEvent()     {}
+func (AdvisorReviewStartedEvent) isRpcAgentEvent()   {}
 func (AdvisorYieldedEvent) isRpcAgentEvent()         {}
 func (TtsrTriggeredEvent) isRpcAgentEvent()          {}
 func (TodoReminderEvent) isRpcAgentEvent()           {}
@@ -5048,6 +5071,8 @@ func (v *RpcAgentEvent) decodeFrom(raw map[string]json.RawMessage) error {
 		value, err = decodeVariant[ConfigWarningsChangedEvent](raw)
 	case "advisor_cost_changed":
 		value, err = decodeVariant[AdvisorCostChangedEvent](raw)
+	case "advisor_review_started":
+		value, err = decodeVariant[AdvisorReviewStartedEvent](raw)
 	case "advisor_yielded":
 		value, err = decodeVariant[AdvisorYieldedEvent](raw)
 	case "ttsr_triggered":
@@ -7318,6 +7343,7 @@ func (RetryFallbackSucceededEvent) isRpcNotification()  {}
 func (ModelChangedEvent) isRpcNotification()            {}
 func (ConfigWarningsChangedEvent) isRpcNotification()   {}
 func (AdvisorCostChangedEvent) isRpcNotification()      {}
+func (AdvisorReviewStartedEvent) isRpcNotification()    {}
 func (AdvisorYieldedEvent) isRpcNotification()          {}
 func (TtsrTriggeredEvent) isRpcNotification()           {}
 func (TodoReminderEvent) isRpcNotification()            {}
@@ -7433,6 +7459,8 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[ConfigWarningsChangedEvent](raw)
 	case "advisor_cost_changed":
 		value, err = decodeVariant[AdvisorCostChangedEvent](raw)
+	case "advisor_review_started":
+		value, err = decodeVariant[AdvisorReviewStartedEvent](raw)
 	case "advisor_yielded":
 		value, err = decodeVariant[AdvisorYieldedEvent](raw)
 	case "ttsr_triggered":
@@ -7523,6 +7551,7 @@ func (RetryFallbackSucceededEvent) isRpcServerFrame()  {}
 func (ModelChangedEvent) isRpcServerFrame()            {}
 func (ConfigWarningsChangedEvent) isRpcServerFrame()   {}
 func (AdvisorCostChangedEvent) isRpcServerFrame()      {}
+func (AdvisorReviewStartedEvent) isRpcServerFrame()    {}
 func (AdvisorYieldedEvent) isRpcServerFrame()          {}
 func (TtsrTriggeredEvent) isRpcServerFrame()           {}
 func (TodoReminderEvent) isRpcServerFrame()            {}
@@ -7648,6 +7677,8 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[ConfigWarningsChangedEvent](raw)
 	case "advisor_cost_changed":
 		value, err = decodeVariant[AdvisorCostChangedEvent](raw)
+	case "advisor_review_started":
+		value, err = decodeVariant[AdvisorReviewStartedEvent](raw)
 	case "advisor_yielded":
 		value, err = decodeVariant[AdvisorYieldedEvent](raw)
 	case "ttsr_triggered":

@@ -7,34 +7,39 @@ import type { Extension } from "@oh-my-pi/pi-coding-agent/extensibility/extensio
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { cfgExtensionAssistantTextRenderers } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
-import { ToolExecutionComponent } from "@oh-my-pi/pi-tui/chat/tool-execution";
-import { Composer } from "@oh-my-pi/pi-tui/prompt/composer";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { AgentRegistry, type AgentRef } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import type { AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "@oh-my-pi/pi-coding-agent/task";
+import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { jsx, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { VirtualTerminal } from "../../tui/test/virtual-terminal";
-
-import { cfgTuiMouse } from "@oh-my-pi/pi-coding-agent/modes/settings";
-import { setNativeRendering } from "@oh-my-pi/pi-tui/native/state";
-
-function plainRows(rows: readonly string[]): string[] {
-	return rows.map(row => Bun.stripANSI(row).trimEnd());
-}
+import {
+	cfgComposerShape,
+	cfgDisplayInlineModelPicker,
+	cfgDisplayPopupFill,
+	cfgStartupQuiet,
+	cfgTuiMouse,
+} from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { PromptActionAutocompleteProvider } from "../src/autocomplete/prompt-actions";
+import { PINNED_HUD_TOGGLE_ID } from "@oh-my-pi/pi-coding-agent/task/output-manager";
+import { initTheme } from "../src/ui/theme/service";
+import { createModeTerminal, type ModeTerminal, transcriptText } from "./helpers/mode-terminal";
 
 describe("inline click-to-focus geometry", () => {
 	let tempDir: TempDir;
 	let authStorage: AuthStorage;
 	let session: AgentSession;
 	let mode: InteractiveMode;
-	let term: VirtualTerminal;
+	let term: ModeTerminal;
 	let eventBus: EventBus;
+	/** Whether the shell renders natively (Tern took the screen). */
+	const native = signal(false);
 	let modelRegistry: ModelRegistry;
+	const pointerAgents: AgentRef[] = [];
 
 	beforeAll(() => {
 		initTheme();
@@ -54,41 +59,36 @@ describe("inline click-to-focus geometry", () => {
 			settings: Settings.isolated(),
 			modelRegistry,
 		});
-		term = new VirtualTerminal(120, 32);
+		term = createModeTerminal({ columns: 120, rows: 32 });
 		eventBus = new EventBus();
-		const composer = new Composer({ terminal: term });
-		mode = new InteractiveMode(session, "test", () => {}, undefined, undefined, eventBus, composer);
+		native.set(false);
+		mode = new InteractiveMode(session, "test", () => {}, undefined, undefined, eventBus, term.frame);
+		vi.spyOn(mode.shell, "native").mockImplementation(() => native());
 	});
 	afterEach(async () => {
 		vi.restoreAllMocks();
 		mode?.stop();
+		await mode?.shell.stop();
+		for (const agent of pointerAgents.splice(0)) AgentRegistry.global().unregister(agent.id, agent);
+		term?.dispose();
 		await session?.dispose();
 		authStorage?.close();
 		tempDir?.removeSync();
 		resetSettingsForTest();
 	});
 
-	it("maps a painted live task row back to its agent id", async () => {
-		await mode.init({ suppressWelcomeIntro: true });
-		void mode.getUserInput();
-		await term.waitForRender();
+	function registerPointerAgent(id: string, status: AgentRef["status"]): void {
+		pointerAgents.push(AgentRegistry.global().register({ id, displayName: id, kind: "sub", session: null, status }));
+	}
 
-		const card = new ToolExecutionComponent(
-			"task",
-			{},
-			{},
-			undefined,
-			{
-				requestRender: () => mode.ui.requestRender(),
-				requestComponentRender: () => {},
-				resetDisplay: () => {},
-			},
-			tempDir.path(),
-		);
-		mode.chatContainer.addChild(card);
+	/** Mount a live task with optional nested frames and wait for its own row. */
+	async function showLiveTask(id: string, overrides?: Partial<AgentProgress>): Promise<void> {
+		// The built-in `task` card (the fixture session registers no tools).
+		vi.spyOn(session, "hasBuiltInTool").mockImplementation(name => name === "task");
+		const card = mode.presentToolCall({ name: "task", args: {}, tool: undefined, id: "task-1", cwd: tempDir.path() });
 		const progress: AgentProgress = {
 			index: 0,
-			id: "ClickWorker",
+			id,
 			agent: "task",
 			agentSource: "bundled",
 			status: "running",
@@ -100,6 +100,7 @@ describe("inline click-to-focus geometry", () => {
 			tokens: 0,
 			cost: 0,
 			durationMs: 0,
+			...overrides,
 		};
 		card.updateResult(
 			{
@@ -107,171 +108,422 @@ describe("inline click-to-focus geometry", () => {
 				details: { projectAgentsDir: null, results: [], totalDurationMs: 1, progress: [progress] },
 			},
 			true,
+			"task-1",
 		);
-		mode.ui.requestRender();
-		await term.waitForRender(() => plainRows(term.getViewport()).some(row => row.includes("ClickWorker")));
+		await term.waitFor(() => term.screen().some(row => row.includes(id)));
+	}
 
-		// Screen row (0-based from the top) into mutable-viewport coordinates,
-		// exactly as the SGR click router computes it.
-		const viewport = plainRows(term.getViewport());
-		const screenRow = viewport.findIndex(row => row.includes("ClickWorker"));
-		expect(screenRow).toBeGreaterThanOrEqual(0);
-		const top = mode.ui.getMutableViewport().top;
-		expect(mode.resolveViewportClickCandidates(screenRow - top)).toEqual(["ClickWorker"]);
+	function startDetached(id: string, index = 0, description = `job ${index}`): void {
+		eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
+			id,
+			index,
+			agent: "task",
+			agentSource: "bundled",
+			description,
+			status: "started",
+			parentToolCallId: "tool-call",
+			detached: true,
+		});
+	}
 
-		// Chrome rows (the status line at the bottom) name no agent.
-		expect(mode.resolveViewportClickCandidates(viewport.length - 1 - top)).toEqual([]);
-	});
+	async function clickRow(marker: string): Promise<void> {
+		await term.waitFor(rows => rows.some(row => row.includes(marker)));
+		const row = term.screen().findIndex(line => line.includes(marker));
+		term.feed(`\x1b[<0;5;${row + 1}M`);
+	}
 
-	it("bands the hovered live card and clears it off-target", async () => {
+	it("focuses the agent whose live task row is clicked in the transcript", async () => {
 		cfgTuiMouse.set(session.settings, true);
 		await mode.init({ suppressWelcomeIntro: true });
 		void mode.getUserInput();
-		await term.waitForRender();
+		await term.settle();
+		const focus = vi.spyOn(mode, "focusAgentSession").mockResolvedValue();
+		registerPointerAgent("ClickWorker", "running");
+		await showLiveTask("ClickWorker");
 
-		const card = new ToolExecutionComponent(
-			"task",
-			{},
-			{},
-			undefined,
-			{
-				requestRender: () => mode.ui.requestRender(),
-				requestComponentRender: () => {},
-				resetDisplay: () => {},
-			},
-			tempDir.path(),
-		);
-		mode.chatContainer.addChild(card);
-		card.updateResult(
-			{
-				content: [{ type: "text", text: "Running 1 agent..." }],
-				details: {
-					projectAgentsDir: null,
-					results: [],
-					totalDurationMs: 1,
-					progress: [
-						{
-							index: 0,
-							id: "HoverWorker",
-							agent: "task",
-							agentSource: "bundled",
-							status: "running",
-							task: "hoverable work",
-							recentTools: [],
-							recentOutput: [],
-							toolCount: 1,
-							requests: 1,
-							tokens: 0,
-							cost: 0,
-							durationMs: 0,
-						},
-					],
-				},
-			},
-			true,
-		);
-		mode.ui.requestRender();
-		await term.waitForRender(() => plainRows(term.getViewport()).some(row => row.includes("HoverWorker")));
+		const row = term.screen().findIndex(line => line.includes("ClickWorker"));
+		term.mouse({ x: 5, y: row });
+		await term.waitFor(() => focus.mock.calls.length > 0);
+		expect(focus.mock.calls).toEqual([["ClickWorker"]]);
 
-		const workerBg = (): number[] | undefined => {
-			const rows = plainRows(term.getViewport());
-			const row = rows.findIndex(line => line.includes("HoverWorker"));
-			return row < 0 ? undefined : term.getViewportRowBackgroundValues(row);
-		};
-		const changed = (snapshot: number[] | undefined): boolean => {
-			const now = workerBg();
-			return now !== undefined && JSON.stringify(now) !== JSON.stringify(snapshot);
-		};
-		// Settle on a fresh frame so spans match the painted rows, then snapshot.
-		mode.ui.requestRender();
-		await term.waitForRender();
-		const before = workerBg();
-		expect(before).toBeDefined();
-		// Motion is single-shot against the last painted spans, which can lag
-		// one frame behind a just-mounted card: force a fresh frame, re-locate
-		// by content, and retry until the band lands. The final expect still
-		// fails loudly when nothing ever paints.
-		for (let attempt = 0; attempt < 20; attempt++) {
-			mode.ui.requestRender();
-			await term.waitForRender();
-			const rows = plainRows(term.getViewport());
-			const row = rows.findIndex(line => line.includes("HoverWorker"));
-			expect(row).toBeGreaterThanOrEqual(0);
-			term.sendInput(`\x1b[<32;5;${row + 1}M`);
-			await term.waitForRender(() => changed(before));
-			if (changed(before)) break;
-			if (attempt === 19) expect(changed(before)).toBe(true);
-		}
+		// Chrome rows have no task target.
+		focus.mockClear();
+		term.mouse({ x: 5, y: term.screen().length - 1 });
+		await term.settle();
+		expect(focus).not.toHaveBeenCalled();
+	});
 
-		// Motion over the card bands its row.
-		expect(changed(before)).toBe(true);
-
-		// The live composer frame itself carries the band while hovered.
-		const frame = mode.composer.renderFrame({ columns: 120, rows: 32 });
-		expect(frame.viewport.filter(line => line.includes("\x1b[48")).length).toBeGreaterThan(0);
-
-		// Disabling capture mid-hover clears the controller cache too: after
-		// re-enabling, motion over the same card must restore the band instead
-		// of looking unchanged and skipping the repaint.
-		cfgTuiMouse.set(session.settings, false);
-		mode.ui.requestRender();
-		await term.waitForRender(() => !changed(before));
-		expect(workerBg()).toEqual(before);
-
+	it("routes nested task rows to their own available workers and never revives a stopped row", async () => {
 		cfgTuiMouse.set(session.settings, true);
-		mode.ui.requestRender();
-		await term.waitForRender();
-		const cardRow = plainRows(term.getViewport()).findIndex(line => line.includes("HoverWorker"));
-		expect(cardRow).toBeGreaterThanOrEqual(0);
-		term.sendInput(`\x1b[<32;5;${cardRow + 1}M`);
-		await term.waitForRender(() => changed(before));
-		expect(changed(before)).toBe(true);
+		await mode.init({ suppressWelcomeIntro: true });
+		const focus = vi.spyOn(mode, "focusAgentSession").mockResolvedValue();
+		registerPointerAgent("ChildDone", "idle");
+		registerPointerAgent("ChildLive", "running");
+		registerPointerAgent("ChildStopped", "aborted");
+		registerPointerAgent("ParentWorker", "running");
+		const child = (id: string, index: number, exitCode: number) => ({
+			id,
+			index,
+			exitCode,
+			agent: "task",
+			agentSource: "bundled" as const,
+			task: "check nested input",
+			output: `${id} overview`,
+			stderr: "",
+			truncated: false,
+			durationMs: index + 1,
+			tokens: 0,
+			requests: 1,
+		});
+		await showLiveTask("ParentWorker", {
+			extractedToolData: {
+				task: [
+					{
+						projectAgentsDir: null,
+						totalDurationMs: 2,
+						results: [child("ChildDone", 0, 0), child("ChildStopped", 1, 1)],
+					},
+				],
+			},
+			inflightTaskDetails: {
+				projectAgentsDir: null,
+				totalDurationMs: 1,
+				results: [],
+				progress: [
+					{
+						index: 0,
+						id: "ChildLive",
+						agent: "task",
+						agentSource: "bundled",
+						status: "running",
+						task: "check live input",
+						recentTools: [],
+						recentOutput: [],
+						toolCount: 0,
+						requests: 0,
+						tokens: 0,
+						cost: 0,
+						durationMs: 0,
+					},
+				],
+			},
+		});
+		await clickRow("ChildDone overview");
+		await term.waitFor(() => focus.mock.calls.length > 0);
+		expect(focus.mock.calls).toEqual([["ChildDone"]]);
+		await clickRow("ChildStopped overview");
+		await term.waitFor(rows => rows.some(row => row.includes("That subagent is gone")));
+		expect(focus.mock.calls).toEqual([["ChildDone"]]);
+		await clickRow("ChildLive");
+		await term.waitFor(() => focus.mock.calls.length > 1);
+		expect(focus.mock.calls).toEqual([["ChildDone"], ["ChildLive"]]);
+		await clickRow("ParentWorker");
+		await term.waitFor(() => focus.mock.calls.length > 2);
+		expect(focus.mock.calls).toEqual([["ChildDone"], ["ChildLive"], ["ParentWorker"]]);
+	});
 
-		// Moving onto the status line restores the exact prior colors.
-		const bottomRow = term.getViewport().length - 1;
-		term.sendInput(`\x1b[<32;5;${bottomRow + 1}M`);
-		await term.waitForRender(() => !changed(before));
-		expect(workerBg()).toEqual(before);
+	it("bands the hovered live task row and clears it off-target", async () => {
+		cfgTuiMouse.set(session.settings, true);
+		await mode.init({ suppressWelcomeIntro: true });
+		void mode.getUserInput();
+		await term.settle();
+		await showLiveTask("HoverWorker");
+		const workerRow = () => term.screen().findIndex(line => line.includes("HoverWorker"));
+		const workerBg = (): string => {
+			const row = workerRow();
+			return JSON.stringify(Array.from({ length: 20 }, (_, x) => term.engine.cell(x, row)?.bg));
+		};
+		const before = workerBg();
+
+		term.mouse({ x: 5, y: workerRow(), button: "none", action: "move" });
+		await term.waitFor(() => workerBg() !== before);
+		expect(workerBg()).not.toBe(before);
+
+		// Moving onto the status line restores the row's colors.
+		term.mouse({ x: 5, y: term.screen().length - 1, button: "none", action: "move" });
+		await term.waitFor(() => workerBg() === before);
+		expect(workerBg()).toBe(before);
+
+		// Turning mouse capture off mid-hover drops the band; back on, motion bands the row again.
+		term.mouse({ x: 5, y: workerRow(), button: "none", action: "move" });
+		await term.waitFor(() => workerBg() !== before);
+		cfgTuiMouse.set(session.settings, false);
+		await term.waitFor(() => workerBg() === before);
+		expect(workerBg()).toBe(before);
+		cfgTuiMouse.set(session.settings, true);
+		await term.settle();
+		term.mouse({ x: 5, y: workerRow(), button: "none", action: "move" });
+		await term.waitFor(() => workerBg() !== before);
+		expect(workerBg()).not.toBe(before);
+	});
+
+	it("routes surviving dock rows to their own targets when the dock is top-clipped", async () => {
+		cfgTuiMouse.set(session.settings, true);
+		await mode.init({ suppressWelcomeIntro: true });
+		void mode.getUserInput();
+		const hits: string[] = [];
+		mode.shell.dock
+			.slot("widgetsAbove")
+			.set(() =>
+				Array.from({ length: 10 }, (_, index) =>
+					jsx(
+						"button",
+						{
+							text: `Dock target ${index}`,
+							actions: { click: `row:${index}` },
+							onAction: (act: string) => hits.push(act),
+						},
+						`row:${index}`,
+					),
+				),
+			);
+		await term.waitFor(rows => rows.some(row => row.includes("Dock target 0")), 1_500);
+		const resizing = term.memory.output.length;
+		term.resize(120, 8);
+		await term.waitFor(
+			rows =>
+				term.memory.output.slice(resizing).join("").includes("\x1b[?1049l") &&
+				rows.some(row => row.includes("Dock target 9")),
+			1_500,
+		);
+		await term.settle();
+		const targets = term
+			.screen()
+			.map((line, row) => ({ row, id: /Dock target (\d+)/.exec(line)?.[1] }))
+			.filter(({ id }) => id !== undefined);
+		expect(targets.length).toBeGreaterThan(1);
+		expect(targets[0]?.id).not.toBe("0");
+		expect(targets.at(-1)?.id).toBe("9");
+		for (const { row } of targets) {
+			term.mouse({ x: 5, y: row });
+			term.mouse({ x: 5, y: row, action: "release" });
+		}
+		expect(hits).toEqual(targets.map(({ id }) => `row:${id}`));
 	});
 
 	it("expands and collapses the pinned jump list through SGR clicks", async () => {
 		cfgTuiMouse.set(session.settings, true);
 		await mode.init({ suppressWelcomeIntro: true });
 		void mode.getUserInput();
-		await term.waitForRender();
+		await term.settle();
 
-		for (let index = 0; index < 10; index++) {
+		for (let index = 0; index < 10; index++) startDetached(`ToggleAgent${index}`, index);
+		for (const [id, detached] of [
+			["InlineWorker", false],
+			["EvalWorker", undefined],
+		] as const) {
 			eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
-				id: `ToggleAgent${index}`,
-				index,
+				id,
 				agent: "task",
 				agentSource: "bundled",
-				description: `toggle job ${index}`,
+				description: "already shown with its tool call",
 				status: "started",
 				parentToolCallId: "tool-call",
-				detached: true,
+				detached,
 			});
 		}
-		const clickRow = async (marker: string): Promise<void> => {
-			await term.waitForRender(() => plainRows(term.getViewport()).some(row => row.includes(marker)));
-			const viewport = plainRows(term.getViewport());
-			const screenRow = viewport.findIndex(row => row.includes(marker));
-			expect(screenRow).toBeGreaterThanOrEqual(0);
-			term.sendInput(`\x1b[<0;5;${screenRow + 1}M`);
-		};
 
-		// The retained eight-agent window hides the remaining agents.
-		await term.waitForRender(() => plainRows(term.getViewport()).some(row => row.includes("more — expand")));
-		expect(plainRows(term.getViewport()).some(row => row.includes("ToggleAgent8"))).toBe(false);
+		// The collapsed jump list keeps the first eight agents visible.
+		await term.waitFor(() => term.screen().some(row => row.includes("2 more — expand")));
+		expect(term.screen().some(row => row.includes("ToggleAgent7"))).toBe(true);
+		expect(term.screen().some(row => row.includes("ToggleAgent8"))).toBe(false);
 
-		// Clicking the expander paints the slotted window with a collapse row.
 		await clickRow("more — expand");
-		await term.waitForRender(() => plainRows(term.getViewport()).some(row => row.includes("show less")));
-		expect(plainRows(term.getViewport()).some(row => row.includes("ToggleAgent9"))).toBe(true);
-		// Clicking it again collapses back to a few rows.
+		await term.waitFor(() => term.screen().some(row => row.includes("show less")));
+		expect(term.screen().some(row => row.includes("ToggleAgent9"))).toBe(true);
+		expect(term.screen().some(row => /InlineWorker|EvalWorker/.test(row))).toBe(false);
 		await clickRow("show less");
-		await term.waitForRender(() => plainRows(term.getViewport()).some(row => row.includes("more — expand")));
-		expect(plainRows(term.getViewport()).some(row => row.includes("ToggleAgent8"))).toBe(false);
+		await term.waitFor(() => term.screen().some(row => row.includes("2 more — expand")));
+		expect(term.screen().some(row => row.includes("ToggleAgent8"))).toBe(false);
+	});
+
+	it("routes an agent id equal to the old expander sentinel without confusing it with the expander", async () => {
+		cfgTuiMouse.set(session.settings, true);
+		await mode.init({ suppressWelcomeIntro: true });
+		const focus = vi.spyOn(mode, "focusAgentSession").mockResolvedValue();
+		startDetached(PINNED_HUD_TOGGLE_ID, 0, "sentinel job");
+		await clickRow("sentinel job");
+		await term.waitFor(() => focus.mock.calls.length > 0);
+		expect(focus.mock.calls).toEqual([[PINNED_HUD_TOGGLE_ID]]);
+		expect(mode.hud.subagents.expanded()).toBe(false);
+	});
+
+	it("keeps background agent clicks inert while the inline model picker holds focus", async () => {
+		cfgTuiMouse.set(session.settings, true);
+		cfgDisplayInlineModelPicker.set(session.settings, true);
+		cfgStartupQuiet.set(session.settings, true);
+		await mode.init({ suppressWelcomeIntro: true });
+		void mode.getUserInput();
+		const focus = vi.spyOn(mode, "focusAgentSession").mockResolvedValue();
+		registerPointerAgent("BackgroundAgent", "running");
+		await showLiveTask("BackgroundAgent");
+		for (let index = 0; index < 9; index++) startDetached(`DockWorker${index}`, index);
+		mode.hud.widgets.set("picker-backing", Array<string>(10).fill("Backing rows"), "aboveEditor");
+		await term.waitFor(rows => rows.some(row => row.includes("1 more — expand")));
+		term.press("alt+p");
+		await term.waitFor(() => mode.shell.focused()?.key() === "model-query");
+		await term.settle();
+		await clickRow("BackgroundAgent");
+		await clickRow("DockWorker0");
+		await clickRow("1 more — expand");
+		await term.settle();
+		expect(focus).not.toHaveBeenCalled();
+		expect(mode.hud.subagents.expanded()).toBe(false);
+		expect(mode.shell.focused()?.key()).toBe("model-query");
+
+		term.press("esc");
+		await term.waitFor(() => mode.shell.focused() === mode.composer.field);
+		await clickRow("BackgroundAgent");
+		await term.waitFor(() => focus.mock.calls.length > 0);
+		expect(focus.mock.calls).toEqual([["BackgroundAgent"]]);
+	});
+
+	it.each([
+		{ rows: 24, below: 1, lines: 1, paste: false },
+		{ rows: 24, below: 10, lines: 18, paste: true },
+		{ rows: 8, below: 1, lines: 1, paste: true },
+		{ rows: 5, below: 1, lines: 1, paste: false },
+	])("keeps the inline model search actionable in $rows rows with $below extension rows, $lines draft lines", async ({ rows, below, lines, paste }) => {
+		cfgDisplayInlineModelPicker.set(session.settings, true);
+		if (rows === 8) cfgTuiMouse.set(session.settings, true);
+		cfgStartupQuiet.set(session.settings, true);
+		const active = session.model!;
+		const choices = ["choice-alpha", "choice-beta"].map(id => ({ ...active, id, name: id }));
+		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue(choices);
+		vi.spyOn(modelRegistry, "refreshIfStale").mockResolvedValue(false);
+		const apply = vi.spyOn(session, "setModelTemporary").mockResolvedValue(undefined);
+		await mode.init({ suppressWelcomeIntro: true });
+		void mode.getUserInput();
+		term.resize(100, rows);
+		for (let index = 0; index < 25; index++)
+			mode.present(() => jsx("text", { text: `Settled chat ${index}` }));
+		mode.hud.widgets.set("below", Array<string>(below).fill("EXTENSION BELOW INPUT"), "belowEditor");
+		const draft = Array.from({ length: lines }, (_, index) => `Retained draft ${index}`).join("\n");
+		mode.composer.setText(draft);
+		await term.waitFor(screen => screen.some(line => line.includes("EXTENSION BELOW INPUT")));
+		await term.waitFor(() => term.scrollback().some(line => line.includes("Settled chat 0")), 1_500);
+		await term.settle();
+		const before = term.screen();
+		const scrollback = term.scrollback();
+		const output = term.memory.output.length;
+		term.press("alt+p");
+		await term.waitFor(screen => screen.some(line => line.includes("Search model")), 1_500);
+		if (paste) term.paste("choice-beta");
+		else term.type("choice-beta");
+		await term.waitFor(screen => screen.filter(line => line.includes("choice-beta")).length >= 2, 1_500);
+		const open = term.screen();
+		expect(open.filter(line => line.includes("EXTENSION BELOW INPUT"))).toHaveLength(below);
+		expect(open.findIndex(line => line.includes("EXTENSION BELOW INPUT"))).toBe(
+			before.findIndex(line => line.includes("EXTENSION BELOW INPUT")),
+		);
+		expect(term.scrollback()).toEqual(scrollback);
+		expect(mode.composer.text()).toBe(draft);
+		if (lines > 1) {
+			term.press("esc");
+			await term.waitFor(screen => screen.some(line => line.includes("Search model")), 1_000);
+			term.press("esc");
+		} else if (rows === 8) {
+			const queryRow = term.engine.cursor.y;
+			const itemRow = open.findIndex((line, index) => index !== queryRow && line.includes("choice-beta"));
+			expect(itemRow).toBeGreaterThanOrEqual(0);
+			term.feed(`\x1b[<0;5;${itemRow + 1}M`);
+		} else term.press("enter");
+		await term.waitFor(() => mode.shell.focused() === mode.composer.field, 1_500);
+		await term.settle();
+		expect(apply.mock.calls.map(([model]) => model.id)).toEqual(lines > 1 ? [] : ["choice-beta"]);
+		expect(mode.composer.text()).toBe(draft);
+		if (lines > 1) {
+			expect(term.screen()).toEqual(before);
+			expect(term.scrollback()).toEqual(scrollback);
+		} else {
+			expect(term.screen().some(line => line.includes("Retained draft 0"))).toBe(true);
+		}
+		expect(term.memory.output.slice(output).join("")).not.toMatch(/\x1b\[(?:2|3)J|\x1b\[\?1049h/);
+	});
+
+	it.each(["box", "pi", "claude"])("keeps %s composer chrome and the query caret when replacing completions", async shape => {
+		cfgDisplayInlineModelPicker.set(session.settings, true);
+		cfgComposerShape.set(session.settings, shape);
+		cfgStartupQuiet.set(session.settings, true);
+		cfgDisplayPopupFill.set(session.settings, false);
+		const active = session.model!;
+		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([{ ...active, id: "picker-choice", name: "picker-choice" }]);
+		vi.spyOn(modelRegistry, "refreshIfStale").mockResolvedValue(false);
+		await mode.init({ suppressWelcomeIntro: true });
+		void mode.getUserInput();
+		for (let index = 0; index < 24; index++)
+			mode.present(() => jsx("text", { text: `Settle picker backing ${index}` }));
+		mode.composer.setAutocomplete(new PromptActionAutocompleteProvider(
+			[{ name: "completion-only", description: "Only in autocomplete" }],
+			tempDir.path(),
+			[],
+		));
+		mode.hud.widgets.set("below", ["EXTENSION BELOW INPUT"], "belowEditor");
+		term.type("/com");
+		await term.waitFor(() => term.scrollback().some(line => line.includes("Settle picker backing 0")), 1_500);
+		await term.waitFor(lines => lines.some(line => line.includes("completion-only")), 1_500);
+		const before = term.screen();
+		const draftRow = before.findIndex(line => line.includes("/com") && !line.includes("completion-only"));
+		expect(draftRow).toBeGreaterThan(0);
+		term.press("alt+p");
+		await term.waitFor(lines => lines.some(line => line.includes("Search model")), 1_500);
+		const open = term.screen();
+		const searchRow = open.findIndex(line => line.includes("Search model"));
+		expect(searchRow).toBeGreaterThan(0);
+		expect(open[searchRow - 1]).toBe(before[draftRow - 1]);
+		if (shape !== "box") expect(open[searchRow + 1]).toBe(before[draftRow + 1]);
+		expect(open.findIndex(line => line.includes("EXTENSION BELOW INPUT")) - searchRow)
+			.toBe(shape === "box" ? 1 : 3);
+		expect(open.join("\n")).not.toContain("completion-only");
+		const modelRow = open.findIndex(line => line.includes("picker-choice"));
+		expect(modelRow).toBeGreaterThanOrEqual(0);
+		const noFill = term.engine.cell(100, modelRow)?.bg;
+		mode.composer.setCaret("terminal");
+		term.type("picker");
+		term.press("ctrl+a");
+		await term.waitFor(lines => lines[searchRow]?.includes("picker") === true, 1_500);
+		const queryCol = term.screen()[searchRow]!.indexOf("picker");
+		expect(term.engine.cursor.y).toBe(searchRow);
+		expect(term.engine.cursor.x).toBe(queryCol);
+		expect(term.engine.cell(queryCol, searchRow)?.reverse).not.toBe(true);
+		mode.composer.setCaret("drawn");
+		await term.waitFor(() => term.engine.cell(queryCol, searchRow)?.reverse === true, 1_500);
+		expect(mode.composer.text()).toBe("/com");
+		term.press("esc");
+		await term.waitFor(lines => lines[searchRow]?.includes("Search model") === true, 1_500);
+		term.press("esc");
+		await term.waitFor(() => mode.shell.focused() === mode.composer.field, 1_500);
+		await term.waitFor(lines => lines.some(line => line.includes("/com")), 1_500);
+		if (shape === "box") {
+			cfgDisplayPopupFill.set(session.settings, true);
+			term.press("alt+p");
+			await term.waitFor(lines => lines.some(line => line.includes("Search model")), 1_500);
+			const painted = term.screen().findIndex(line => line.includes("picker-choice"));
+			expect(painted).toBeGreaterThanOrEqual(0);
+			expect(term.engine.cell(100, painted)?.bg).not.toEqual(noFill);
+		}
+	});
+
+	it("does not turn wheel reports into task clicks and relinquishes pointer capture when disabled", async () => {
+		cfgTuiMouse.set(session.settings, true);
+		await mode.init({ suppressWelcomeIntro: true });
+		void mode.getUserInput();
+		const focus = vi.spyOn(mode, "focusAgentSession").mockResolvedValue();
+		await showLiveTask("WheelWorker");
+		await term.settle();
+		const row = term.screen().findIndex(line => line.includes("WheelWorker")) + 1;
+		const before = term.text();
+		expect(term.memory.output.join("")).toContain("\x1b[?1003h\x1b[?1006h");
+		term.feed(`\x1b[<64;5;${row}M\x1b[<65;5;${row}M`);
+		await term.settle();
+		expect(focus).not.toHaveBeenCalled();
+		expect(term.text()).toBe(before);
+		expect(mode.composer.text()).toBe("");
+
+		const start = term.memory.output.length;
+		cfgTuiMouse.set(session.settings, false);
+		await term.settle();
+		expect(term.memory.output.slice(start).join("")).toContain("\x1b[?1003l\x1b[?1006l");
 	});
 
 	/**
@@ -346,18 +598,29 @@ describe("inline click-to-focus geometry", () => {
 		});
 	}
 
+	/** A one-line panel that records the text (or id) of every key it takes. */
+	function keyCatcher(text: string, keys: string[]) {
+		return jsx("col", {
+			children: [jsx("text", { text })],
+			onKey: (key: KeyEvent) => {
+				keys.push(key.text ?? key.id);
+				return true;
+			},
+		});
+	}
+
 	/** Whether a hint tag (drawn in reverse video) covers the first cell of `label` on screen. */
 	function tagDrawnOver(label: string): boolean {
-		const rows = plainRows(term.getViewport());
+		const rows = term.screen();
 		const row = rows.findIndex(line => line.includes(label));
-		return row >= 0 && term.getViewportRowReverseColumns(row).includes(rows[row]!.indexOf(label));
+		return row >= 0 && term.engine.cell(rows[row]!.indexOf(label), row)?.reverse === true;
 	}
 
 	/** Draw one assistant reply with `text` and wait until `visible` shows on screen. */
 	async function showReply(text: string, visible: string): Promise<void> {
 		appendReply(text);
 		await mode.renderInitialMessages();
-		await term.waitForRender(() => plainRows(term.getViewport()).some(row => row.includes(visible)));
+		await term.waitFor(() => term.screen().some(row => row.includes(visible)));
 	}
 
 	it("leaves a link change before the startup replay to that replay, drawing the transcript once", async () => {
@@ -366,7 +629,7 @@ describe("inline click-to-focus geometry", () => {
 		appendReply("Open [the details](demo:open/7) now.");
 		await mode.init({ suppressWelcomeIntro: true });
 		void mode.getUserInput();
-		await term.waitForRender();
+		await term.settle();
 		// A startup notice (MCP, LSP) lands in the chat before the replay; then a scheme is claimed.
 		mode.showWarning("early notice");
 		extension.linkSchemes.push("demo");
@@ -374,7 +637,7 @@ describe("inline click-to-focus geometry", () => {
 		// Any rebuild the change queued runs as a microtask, before this continuation.
 		await Promise.resolve();
 		await mode.renderInitialMessages({ preserveExistingChat: true });
-		const chat = plainRows(mode.chatContainer.render(120)).join("\n");
+		const chat = transcriptText(mode.shell);
 		expect(chat.split("Open the details now.").length - 1).toBe(1);
 		expect(chat.split("early notice").length - 1).toBe(1);
 	});
@@ -385,26 +648,22 @@ describe("inline click-to-focus geometry", () => {
 		const { activated, firstActivation } = installDemoLinkExtension();
 		await mode.init({ suppressWelcomeIntro: true });
 		void mode.getUserInput();
-		await term.waitForRender();
+		await term.settle();
 
-		const written: string[] = [];
-		const write = term.write.bind(term);
-		vi.spyOn(term, "write").mockImplementation(data => {
-			written.push(data);
-			write(data);
-		});
+		const from = term.memory.output.length;
+		const written = () => term.memory.output.slice(from);
 		await showReply("Open [the details](demo:open/7) or read [the docs](https://example.com/docs).", "the details");
 		// The terminal never receives the extension URL, so it has no hyperlink of its own to open.
-		expect(written.join("")).not.toContain("demo:open/7");
-		expect(written.join("")).toContain("https://example.com/docs");
-		const viewport = plainRows(term.getViewport());
+		expect(written().join("")).not.toContain("demo:open/7");
+		expect(written().join("")).toContain("https://example.com/docs");
+		const viewport = term.screen();
 		const screenRow = viewport.findIndex(row => row.includes("the details"));
 		// The extension link draws without its URL; the web link keeps the suffix.
 		expect(viewport[screenRow]).not.toContain("demo:open/7");
 		expect(viewport[screenRow]).toContain("the docs (https://example.com/docs)");
 
 		const click = (label: string) =>
-			term.sendInput(`\x1b[<0;${viewport[screenRow]!.indexOf(label) + 2};${screenRow + 1}M`);
+			term.feed(`\x1b[<0;${viewport[screenRow]!.indexOf(label) + 2};${screenRow + 1}M`);
 		// A click on the web link raises nothing; the extension link's click reaches its extension.
 		click("the docs");
 		click("the details");
@@ -417,80 +676,57 @@ describe("inline click-to-focus geometry", () => {
 		const { activated, firstActivation } = installDemoLinkExtension();
 		await mode.init({ suppressWelcomeIntro: true });
 		void mode.getUserInput();
-		await term.waitForRender();
+		await term.settle();
 		// A user rebinding of the hint key is honored.
 		mode.keybindings.setUserBindings({ "app.links.hint": "alt+k" });
 		expect(cfgTuiMouse.get(mode.settings)).toBe(false);
 		expect(session.extensionRunner?.getUIContext()?.getLinkClicksAvailable()).toBe(true);
 
 		await showReply("Open [the details](demo:open/7) or read [the docs](https://example.com/docs).", "the details");
-		// The tag is the letter it covers, `t`.
+		// The hint key opens the link browser, every extension link tagged: the tag is the letter it covers, `t`.
 		const tagged = () => tagDrawnOver("the details");
+		const browsing = () => term.screen().some(row => row.includes("Extension links"));
 		const hintKey = "\x1bk";
 
-		// Esc leaves hint mode untouched by any pick, and the next letter types into the editor again.
-		term.sendInput(hintKey);
-		await term.waitForRender(tagged);
-		term.sendInput("\x1b");
-		await term.waitForRender(() => !tagged());
-		term.sendInput("a");
-		await term.waitForRender();
-		expect(mode.editor.getText()).toBe("a");
+		// Esc leaves without any pick, and the next letter types into the editor again.
+		term.feed(hintKey);
+		await term.waitFor(() => browsing() && tagged());
+		term.feed("\x1b");
+		await term.waitFor(() => !browsing());
+		term.feed("a");
+		await term.waitFor(() => mode.composer.text() === "a");
 		expect(activated).toEqual([]);
 
-		// The tag drawn over the label picks it.
-		term.sendInput(hintKey);
-		await term.waitForRender(tagged);
-		term.sendInput("t");
+		// The tag drawn over the label picks it, closing the browser.
+		term.feed(hintKey);
+		await term.waitFor(() => browsing() && tagged());
+		term.feed("t");
 		await firstActivation;
 		expect(activated).toEqual(["demo:open/7"]);
-		await term.waitForRender(() => !tagged());
-		expect(mode.editor.getText()).toBe("a");
+		await term.waitFor(() => !browsing());
+		expect(mode.composer.text()).toBe("a");
+		expect(mode.shell.focused()).toBe(mode.composer.field);
 
-		// An overlay opening mid-hint (e.g. an extension's custom UI) gets the keys; no link is picked.
-		term.sendInput(hintKey);
-		await term.waitForRender(tagged);
+		// An overlay opening over the browser (e.g. an extension's custom UI) gets the keys; no link is picked.
+		term.feed(hintKey);
+		await term.waitFor(() => browsing() && tagged());
 		const overlayInput: string[] = [];
-		const overlay = mode.ui.showOverlay({
-			render: () => ["overlay"],
-			handleInput: (data: string) => overlayInput.push(data),
-			invalidate: () => {},
-		});
-		term.sendInput("a");
-		await term.waitForRender(() => !tagged());
+		const overlay = mode.shell.overlays.show(() => keyCatcher("overlay", overlayInput));
+		term.feed("a");
+		await term.waitFor(() => overlayInput.length > 0);
 		expect(overlayInput).toEqual(["a"]);
 		expect(activated).toEqual(["demo:open/7"]);
-		overlay.hide();
+		overlay.close();
+		term.feed("\x1b");
+		await term.waitFor(() => !browsing());
 
-		// Same for a dialog that takes focus in the editor area (ask, selectors), which is no overlay.
-		term.sendInput(hintKey);
-		await term.waitForRender(tagged);
+		// The hint key does nothing while a dialog in the editor area (ask, selectors) has focus: it takes the key.
 		const dialogInput: string[] = [];
-		const dialog = {
-			render: () => [],
-			handleInput: (data: string) => dialogInput.push(data),
-			invalidate: () => {},
-		};
-		mode.ui.setFocus(dialog);
-		term.sendInput("a");
-		await term.waitForRender(() => !tagged());
-		expect(dialogInput).toEqual(["a"]);
-		expect(activated).toEqual(["demo:open/7"]);
-		// And the hint key does nothing while such a dialog has focus.
-		term.sendInput(hintKey);
-		await term.waitForRender();
-		expect(mode.linkHintsActive).toBe(false);
-		mode.ui.setFocus(mode.editor);
-
-		// A paste ends hint mode and still lands in the editor.
-		mode.editor.setText("");
-		term.sendInput(hintKey);
-		await term.waitForRender(tagged);
-		term.sendInput("\x1b[200~pasted\x1b[201~");
-		await term.waitForRender(() => !tagged());
-		await term.waitForRender(() => mode.editor.getText() === "pasted");
-		expect(mode.editor.getText()).toBe("pasted");
-		expect(mode.linkHintsActive).toBe(false);
+		const dialog = mode.showEditorAreaDialog(() => keyCatcher("dialog", dialogInput));
+		term.feed(hintKey);
+		await term.waitFor(() => dialogInput.length > 0);
+		expect(browsing()).toBe(false);
+		dialog.close();
 		expect(activated).toEqual(["demo:open/7"]);
 	});
 
@@ -499,14 +735,14 @@ describe("inline click-to-focus geometry", () => {
 		installDemoLinkExtension();
 		await mode.init({ suppressWelcomeIntro: true });
 		void mode.getUserInput();
-		await term.waitForRender();
+		await term.settle();
 		const ui = session.extensionRunner?.getUIContext();
 		expect(ui?.getLinkClicksAvailable()).toBe(true);
 		mode.keybindings.setUserBindings({ "app.links.hint": [] });
 		expect(ui?.getLinkClicksAvailable()).toBe(false);
 		cfgTuiMouse.set(mode.settings, true);
 		// The mode picks the change up from its settings listener, after `set` returns.
-		await term.waitForRender(() => ui?.getLinkClicksAvailable() === true);
+		await term.waitFor(() => ui?.getLinkClicksAvailable() === true);
 		expect(ui?.getLinkClicksAvailable()).toBe(true);
 	});
 
@@ -562,7 +798,7 @@ describe("inline click-to-focus geometry", () => {
 		Object.defineProperty(session, "extensionRunner", { configurable: true, get: () => mainRunner });
 		await mode.init({ suppressWelcomeIntro: true });
 		void mode.getUserInput();
-		await term.waitForRender();
+		await term.settle();
 		// Focus the subagent: its transcript, renderers and link schemes come from its runner.
 		const focused = new Proxy(session, {
 			get: (target, property) => {
@@ -590,22 +826,22 @@ describe("inline click-to-focus geometry", () => {
 			timestamp: 1,
 		});
 		await mode.renderInitialMessages();
-		await term.waitForRender(() => plainRows(term.getViewport()).some(row => row.includes("the details")));
+		await term.waitFor(() => term.screen().some(row => row.includes("the details")));
 		// The subagent's runner has no UI of its own, yet its links are picked here: it says so too.
 		expect(mainRunner.getUIContext()?.getLinkClicksAvailable()).toBe(true);
 		expect(childRunner.hasUI()).toBe(false);
 		expect(childRunner.getUIContext()?.getLinkClicksAvailable()).toBe(true);
-		const viewport = plainRows(term.getViewport());
+		const viewport = term.screen();
 		const screenRow = viewport.findIndex(row => row.includes("the details"));
-		term.sendInput(`\x1b[<0;${viewport[screenRow]!.indexOf("the details") + 2};${screenRow + 1}M`);
+		term.feed(`\x1b[<0;${viewport[screenRow]!.indexOf("the details") + 2};${screenRow + 1}M`);
 		await handled.promise;
-		await term.waitForRender(() => plainRows(term.getViewport()).some(row => row.includes("OPENED")));
-		expect(plainRows(term.getViewport()).some(row => row.includes("Open OPENED now."))).toBe(true);
+		await term.waitFor(() => term.screen().some(row => row.includes("OPENED")));
+		expect(term.screen().some(row => row.includes("Open OPENED now."))).toBe(true);
 
 		// Disabling the extension live suspends only the main copy; the subagent's copy stops drawing too.
 		mainRunner.setSuspendedExtensions(() => true);
 		await Promise.resolve();
-		const chat = plainRows(mode.chatContainer.render(120)).join("\n");
+		const chat = transcriptText(mode.shell);
 		expect(chat).toContain("Open the details (demo:toggle) now.");
 		expect(await childRunner.emitLinkActivate("demo:toggle")).toBe(false);
 	});
@@ -621,17 +857,17 @@ describe("inline click-to-focus geometry", () => {
 		);
 		await mode.init({ suppressWelcomeIntro: true });
 		void mode.getUserInput();
-		await term.waitForRender();
+		await term.settle();
 		await showReply("Open [the details](demo:open/7) now.", "the details");
-		const chat = () => plainRows(mode.chatContainer.render(120)).join("\n");
+		const chat = () => transcriptText(mode.shell);
 		expect(chat()).toContain("Open the details now.");
 		try {
-			setNativeRendering(true);
+			native.set(true);
 			// The redraw's rebuild runs as a microtask, before this continuation.
 			await Promise.resolve();
 			expect(chat()).toContain("Open INLINE now.");
 		} finally {
-			setNativeRendering(false);
+			native.set(false);
 		}
 		await Promise.resolve();
 		expect(chat()).toContain("Open the details now.");
@@ -643,9 +879,9 @@ describe("inline click-to-focus geometry", () => {
 		extension.assistantTextRenderers.push(({ text }) => text.replace("now", "NOW"));
 		await mode.init({ suppressWelcomeIntro: true });
 		void mode.getUserInput();
-		await term.waitForRender();
+		await term.settle();
 		await showReply("Open [the details](demo:open/7) now.", "the details");
-		const chat = () => plainRows(mode.chatContainer.render(120)).join("\n");
+		const chat = () => transcriptText(mode.shell);
 		expect(chat()).toContain("Open the details NOW.");
 
 		// A live `disabledExtensions` edit suspends it: its scheme is no longer claimed, its renderer gone.
@@ -659,7 +895,7 @@ describe("inline click-to-focus geometry", () => {
 		expect(chat()).toContain("Open the details NOW.");
 	});
 
-	it("browses to a link scrolled off the screen, picks it by tag, and redraws its reply in the browser", async () => {
+	it("browses to a link scrolled off the screen, picks it by tag, and redraws its reply", async () => {
 		cfgExtensionAssistantTextRenderers.set(mode.settings, true);
 		const { activated, extension } = installDemoLinkExtension();
 		// Opening the early link expands its reply; the handler asks omp to redraw it.
@@ -679,52 +915,41 @@ describe("inline click-to-focus geometry", () => {
 		});
 		await mode.init({ suppressWelcomeIntro: true });
 		void mode.getUserInput();
-		await term.waitForRender();
+		await term.settle();
 		expect(cfgTuiMouse.get(mode.settings)).toBe(false);
 
 		appendReply("Early [the early link](demo:early) here.", 1);
 		for (let index = 0; index < 40; index++) appendReply(`Filler paragraph ${index}.`, 10 + index);
 		appendReply("Late [the late link](demo:late) here.", 2);
 		await mode.renderInitialMessages();
-		await term.waitForRender(() => plainRows(term.getViewport()).some(row => row.includes("the late link")));
+		await term.waitFor(() => term.screen().some(row => row.includes("the late link")));
 		// The early link has scrolled into terminal scrollback, where no tag can reach it.
-		expect(plainRows(term.getViewport()).some(row => row.includes("the early link"))).toBe(false);
+		expect(term.screen().some(row => row.includes("the early link"))).toBe(false);
 
-		const resets = vi.spyOn(mode.ui, "resetDisplay");
+		const resets = vi.spyOn(mode.shell.host!, "replayHistory");
 		const hintKey = "\x1bo";
-		const screen = () => plainRows(term.getViewport());
-		// The hint key tags the late link on screen; pressed again it opens the browser, at the bottom.
-		term.sendInput(hintKey);
-		await term.waitForRender(() => tagDrawnOver("the late link"));
-		term.sendInput(hintKey);
-		await term.waitForRender(() => screen().some(row => row.includes("Extension links")));
+		const screen = () => term.screen();
+		// The hint key opens the browser, at the bottom, every link tagged.
+		term.feed(hintKey);
+		await term.waitFor(() => screen().some(row => row.includes("Extension links")));
 		expect(screen().some(row => row.includes("Extension links"))).toBe(true);
 		expect(tagDrawnOver("the late link")).toBe(true);
 		expect(screen().some(row => row.includes("Early"))).toBe(false);
 
 		// Scrolled to the top, the early link is tagged; typing its tag raises link_activate for it.
-		term.sendInput("\x1b[H");
-		await term.waitForRender(() => tagDrawnOver("the early link"));
+		term.feed("\x1b[H");
+		await term.waitFor(() => tagDrawnOver("the early link"));
 		expect(tagDrawnOver("the early link")).toBe(true);
-		const above = screen().slice(0, screen().findIndex(row => row.includes("Early")) + 1);
-		term.sendInput("t");
+		term.feed("t");
 		await handled.promise;
 		expect(activated).toEqual(["demo:early"]);
 
-		// The browser's copy grows in place: the rows down to the reply's first stay where they were.
-		await term.waitForRender(() => screen().some(row => row.includes("EXPANDED one.")));
-		expect(screen().some(row => row.includes("EXPANDED one."))).toBe(true);
-		const strip = (rows: string[]) => rows.map(row => row.slice(0, 119).trimEnd());
-		expect(strip(screen().slice(0, above.length))).toEqual(strip(above));
-		// The main transcript's scrollback is rebuilt only once the browser closes.
-		expect(resets).not.toHaveBeenCalled();
-
-		term.sendInput("\x1b");
-		await term.waitForRender(() => !screen().some(row => row.includes("Extension links")));
-		expect(screen().some(row => row.includes("Extension links"))).toBe(false);
+		// The pick closes the browser; the reply redrawn by the handler (in scrollback) replays history once.
+		await term.waitFor(() => !screen().some(row => row.includes("Extension links")));
+		expect(transcriptText(mode.shell)).toContain("EXPANDED two.");
+		await term.settle();
 		expect(resets).toHaveBeenCalledTimes(1);
-		expect(plainRows(mode.chatContainer.render(120)).join("\n")).toContain("EXPANDED two.");
-		expect(mode.ui.getFocused()).toBe(mode.editor);
+		expect(mode.shell.focused()).toBe(mode.composer.field);
 	});
 
 	it("opens the link browser from the hint key when no extension link is on screen", async () => {
@@ -738,27 +963,27 @@ describe("inline click-to-focus geometry", () => {
 		installDemoLinkExtension();
 		await mode.init({ suppressWelcomeIntro: true });
 		void mode.getUserInput();
-		await term.waitForRender();
-		const screen = () => plainRows(term.getViewport());
+		await term.settle();
+		const screen = () => term.screen();
 
 		// Nothing in the transcript draws a link: the status says so and nothing opens.
 		await showReply("Nothing to pick in this reply.", "Nothing to pick");
-		term.sendInput("\x1bo");
-		await term.waitForRender(() => statuses.includes("No extension links in the transcript"));
+		term.feed("\x1bo");
+		await term.waitFor(() => statuses.includes("No extension links in the transcript"));
 		expect(statuses).toContain("No extension links in the transcript");
-		expect(mode.ui.hasOverlay()).toBe(false);
+		expect(mode.shell.overlays.open()).toBe(false);
 
 		appendReply("Early [the early link](demo:early) here.", 1);
 		for (let index = 0; index < 40; index++) appendReply(`Filler paragraph ${index}.`, 10 + index);
 		await mode.renderInitialMessages();
-		await term.waitForRender(() => screen().some(row => row.includes("Filler paragraph 39.")));
+		await term.waitFor(() => screen().some(row => row.includes("Filler paragraph 39.")));
 		expect(screen().some(row => row.includes("the early link"))).toBe(false);
-		term.sendInput("\x1bo");
-		await term.waitForRender(() => screen().some(row => row.includes("Extension links")));
+		term.feed("\x1bo");
+		await term.waitFor(() => screen().some(row => row.includes("Extension links")));
 		expect(screen().some(row => row.includes("Extension links"))).toBe(true);
 	});
 
-	it("replays only the turns added since a transcript was found without extension links, until a reply is redrawn with one", async () => {
+	it("finds a link an assistant text renderer draws into a reply, once the reply is redrawn with it", async () => {
 		const statuses: string[] = [];
 		const showStatus = mode.showStatus.bind(mode);
 		vi.spyOn(mode, "showStatus").mockImplementation((message, options) => {
@@ -768,51 +993,31 @@ describe("inline click-to-focus geometry", () => {
 		cfgExtensionAssistantTextRenderers.set(mode.settings, true);
 		const { extension } = installDemoLinkExtension();
 		let linked = false;
-		// The replies the extension's renderer drew: what the link check replayed.
-		const drawn = new Set<number>();
-		extension.assistantTextRenderers.push(({ text, message }) => {
-			drawn.add(message.timestamp);
-			return linked && message.timestamp === 1
+		extension.assistantTextRenderers.push(({ text, message }) =>
+			linked && message.timestamp === 1
 				? text.replace("Early reply", "Early [the early link](demo:early)")
-				: undefined;
-		});
+				: undefined,
+		);
 		await mode.init({ suppressWelcomeIntro: true });
 		void mode.getUserInput();
-		await term.waitForRender();
-		const screen = () => plainRows(term.getViewport());
-		const appendTurn = (index: number) => {
-			session.sessionManager.appendMessage({
-				role: "user",
-				content: `Question ${index}?`,
-				timestamp: 100 + 2 * index,
-			});
-			appendReply(`Filler paragraph ${index}.`, 101 + 2 * index);
-		};
+		await term.settle();
+		const screen = () => term.screen();
 		appendReply("Early reply here.", 1);
-		for (let index = 0; index < 20; index++) appendTurn(index);
+		for (let index = 0; index < 20; index++) appendReply(`Filler paragraph ${index}.`, 10 + index);
 		await mode.renderInitialMessages();
-		await term.waitForRender(() => screen().some(row => row.includes("Filler paragraph 19.")));
+		await term.waitFor(() => screen().some(row => row.includes("Filler paragraph 19.")));
 
-		const misses = () => statuses.filter(status => status === "No extension links in the transcript").length;
-		const press = async (miss: number) => {
-			drawn.clear();
-			term.sendInput("\x1bo");
-			await term.waitForRender(() => misses() === miss);
-			return [...drawn].sort((a, b) => a - b);
-		};
-		expect(await press(1)).toContain(1);
-		// A new turn: only the last turn found before (which may still change) and the new one replay.
-		appendTurn(20);
-		expect(await press(2)).toEqual([139, 141]);
-		expect(await press(3)).toEqual([141]);
+		// No reply draws a link yet: the hint key says so and opens nothing.
+		term.feed("\x1bo");
+		await term.waitFor(() => statuses.includes("No extension links in the transcript"));
+		expect(mode.shell.overlays.open()).toBe(false);
 
 		// The extension redraws the early reply, now with a link (in scrollback): the key finds it.
 		linked = true;
 		session.extensionRunner!.getUIContext().rerenderMessage(1);
-		term.sendInput("\x1bo");
-		await term.waitForRender(() => screen().some(row => row.includes("Extension links")));
-		expect(screen().some(row => row.includes("Extension links"))).toBe(true);
-		expect(misses()).toBe(3);
+		term.feed("\x1bo");
+		await term.waitFor(() => screen().some(row => row.includes("Extension links")));
+		expect(statuses.filter(status => status === "No extension links in the transcript")).toHaveLength(1);
 	});
 
 	it("closes the link browser when extension renderers are turned off or the extension is suspended", async () => {
@@ -820,21 +1025,21 @@ describe("inline click-to-focus geometry", () => {
 		const { runner } = installDemoLinkExtension();
 		await mode.init({ suppressWelcomeIntro: true });
 		void mode.getUserInput();
-		await term.waitForRender();
-		const screen = () => plainRows(term.getViewport());
+		await term.settle();
+		const screen = () => term.screen();
 		await showReply("See [the late link](demo:late) here.", "the late link");
 		const openBrowser = async () => {
-			term.sendInput("\x1bo");
-			await term.waitForRender(() => tagDrawnOver("the late link"));
-			term.sendInput("\x1bo");
-			await term.waitForRender(() => screen().some(row => row.includes("Extension links")));
-			expect(mode.ui.hasOverlay()).toBe(true);
+			term.feed("\x1bo");
+			await term.waitFor(() => tagDrawnOver("the late link"));
+			term.feed("\x1bo");
+			await term.waitFor(() => screen().some(row => row.includes("Extension links")));
+			expect(mode.shell.overlays.open()).toBe(true);
 		};
 		const expectClosed = async () => {
-			await term.waitForRender(() => !screen().some(row => row.includes("Extension links")));
+			await term.waitFor(() => !screen().some(row => row.includes("Extension links")));
 			expect(screen().some(row => row.includes("Extension links"))).toBe(false);
-			expect(mode.ui.hasOverlay()).toBe(false);
-			expect(mode.ui.getFocused()).toBe(mode.editor);
+			expect(mode.shell.overlays.open()).toBe(false);
+			expect(mode.shell.focused()).toBe(mode.composer.field);
 		};
 
 		// Suspended live, its renderers and scheme are gone: the browser's copy would draw with them.
@@ -843,7 +1048,7 @@ describe("inline click-to-focus geometry", () => {
 		await expectClosed();
 		runner.setSuspendedExtensions(() => false);
 		// Resumed, the reply is rebuilt with its link drawn as a label again.
-		await term.waitForRender(() => screen().some(row => row.includes("See the late link here.")));
+		await term.waitFor(() => screen().some(row => row.includes("See the late link here.")));
 
 		await openBrowser();
 		cfgExtensionAssistantTextRenderers.set(mode.settings, false);
@@ -855,31 +1060,27 @@ describe("inline click-to-focus geometry", () => {
 		const { runner } = installDemoLinkExtension();
 		await mode.init({ suppressWelcomeIntro: true });
 		void mode.getUserInput();
-		await term.waitForRender();
-		const screen = () => plainRows(term.getViewport());
+		await term.settle();
+		const screen = () => term.screen();
 		await showReply("See [the late link](demo:late) here.", "the late link");
-		term.sendInput("\x1bo");
-		await term.waitForRender(() => tagDrawnOver("the late link"));
-		term.sendInput("\x1bo");
-		await term.waitForRender(() => screen().some(row => row.includes("Extension links")));
+		term.feed("\x1bo");
+		await term.waitFor(() => tagDrawnOver("the late link"));
+		term.feed("\x1bo");
+		await term.waitFor(() => screen().some(row => row.includes("Extension links")));
 		// A link handler's `ctx.ui.custom(…, { overlay: true })` draws over the browser and takes the keys.
 		const keys: string[] = [];
-		const panel = {
-			render: () => ["Handler panel"],
-			invalidate() {},
-			handleInput: (data: string) => keys.push(data),
-		};
-		const handle = mode.ui.showOverlay(panel, { anchor: "center", width: 30 });
-		expect(mode.ui.getFocused()).toBe(panel);
+		const handle = mode.shell.overlays.show(() => keyCatcher("Handler panel", keys));
+		const panel = handle.node;
+		expect(mode.shell.focused()).toBe(panel);
 
 		runner.setSuspendedExtensions(() => true);
-		await term.waitForRender(() => !screen().some(row => row.includes("Extension links")));
-		expect(mode.ui.getFocused()).toBe(panel);
-		term.sendInput("x");
-		await term.waitForRender();
+		await term.waitFor(() => !screen().some(row => row.includes("Extension links")));
+		expect(mode.shell.focused()).toBe(panel);
+		term.feed("x");
+		await term.settle();
 		expect(keys).toEqual(["x"]);
-		handle.hide();
-		expect(mode.ui.getFocused()).toBe(mode.editor);
+		handle.close();
+		expect(mode.shell.focused()).toBe(mode.composer.field);
 	});
 
 	it("closes the link browser when a picked link's handler opens a dialog, so the dialog gets the keys", async () => {
@@ -892,20 +1093,85 @@ describe("inline click-to-focus geometry", () => {
 		});
 		await mode.init({ suppressWelcomeIntro: true });
 		void mode.getUserInput();
-		await term.waitForRender();
-		const screen = () => plainRows(term.getViewport());
+		await term.settle();
+		const screen = () => term.screen();
 		await showReply("See [the late link](demo:late) here.", "the late link");
 
-		term.sendInput("\x1bo");
-		await term.waitForRender(() => tagDrawnOver("the late link"));
-		term.sendInput("\x1bo");
-		await term.waitForRender(() => screen().some(row => row.includes("Extension links")));
-		term.sendInput("t");
-		await term.waitForRender(() => screen().some(row => row.includes("Open the link?")));
+		term.feed("\x1bo");
+		await term.waitFor(() => tagDrawnOver("the late link"));
+		term.feed("\x1bo");
+		await term.waitFor(() => screen().some(row => row.includes("Extension links")));
+		term.feed("t");
+		await term.waitFor(() => screen().some(row => row.includes("Open the link?")));
 		expect(screen().some(row => row.includes("Extension links"))).toBe(false);
-		expect(mode.ui.hasOverlay()).toBe(false);
+		expect(mode.shell.overlays.open()).toBe(false);
 		// The keys reach the dialog: Enter takes its first choice.
-		term.sendInput("\r");
+		term.feed("\r");
 		expect(await answered.promise).toBe(true);
+	});
+
+	it("keeps a fullscreen overlay's owned keys while an approval replaces the editor underneath it", async () => {
+		await term.start();
+		const overlayKeys: string[] = [];
+		const approvalKeys: string[] = [];
+		const overlay = mode.shell.overlays.show(
+			() => jsx("overlay", { size: "full", children: keyCatcher("FOCUSED_SETTINGS", overlayKeys) }),
+			{ focus: root => root.children()[0]! },
+		);
+		await term.waitFor(rows => rows.some(row => row.includes("FOCUSED_SETTINGS")));
+		const approval = mode.showEditorAreaDialog(() => keyCatcher("PENDING_APPROVAL", approvalKeys));
+		mode.shell.focus(approval.node); // Explicit requests from a hidden surface cannot steal the keys either.
+		term.press("x");
+		expect(overlayKeys).toEqual(["x"]);
+		expect(approvalKeys).toEqual([]);
+		expect(mode.shell.focused()).toBe(overlay.node.children()[0]!);
+
+		overlay.close();
+		await term.waitFor(rows => rows.some(row => row.includes("PENDING_APPROVAL")));
+		term.press("down");
+		term.press("enter");
+		await term.waitFor(() => approvalKeys.length === 2);
+		expect(approvalKeys).toEqual(["down", "enter"]);
+		expect(mode.shell.focused()).toBe(approval.node);
+		expect(mode.composer.text()).toBe("");
+		approval.close();
+		term.press("a");
+		expect(mode.composer.text()).toBe("a");
+	});
+
+	it("raises a menu with its keyboard ownership and restores the covered menu's last focused child", async () => {
+		await term.start();
+		const aKeys: string[] = [];
+		const bKeys: string[] = [];
+		const a = mode.shell.overlays.show(
+			() => jsx("overlay", { size: "full", children: keyCatcher("MENU_A", aKeys) }),
+			{ focus: root => root.children()[0]! },
+		);
+		const b = mode.shell.overlays.show(
+			() =>
+				jsx("overlay", {
+					size: "full",
+					children: [keyCatcher("MENU_B_FIRST", []), keyCatcher("MENU_B_SECOND", bKeys)],
+				}),
+			{ focus: root => root.children()[0]! },
+		);
+		mode.shell.focus(b.node.children()[1]!);
+		const toast = mode.shell.overlays.show(() => jsx("text", { text: "PASSIVE_TOAST" }), { focus: false });
+		await term.waitFor(rows => rows.some(row => row.includes("MENU_B_SECOND")));
+		mode.shell.overlays.raise(a);
+		mode.shell.overlays.raise(toast);
+		await term.waitFor(rows => rows.some(row => row.includes("MENU_A")));
+		term.press("x");
+		expect(aKeys).toEqual(["x"]);
+		expect(bKeys).toEqual([]);
+
+		a.close();
+		await term.waitFor(rows => rows.some(row => row.includes("MENU_B_SECOND")));
+		toast.close();
+		term.press("y");
+		expect(bKeys).toEqual(["y"]);
+		b.close();
+		term.press("z");
+		expect(mode.composer.text()).toBe("z");
 	});
 });

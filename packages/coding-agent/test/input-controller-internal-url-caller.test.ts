@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
+import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls/router";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { Composer } from "../src/ui/composer";
+import { key, sendKey, sendPaste, settle } from "./ui/composer/harness";
 
 const SHARED_CWD = "/tmp/input-controller-internal-url-caller";
 
@@ -67,5 +69,27 @@ describe("InputController autocomplete caller binding", () => {
 		viewSession = child;
 		const forChild = await provider.getSuggestions([line], 0, line.length);
 		expect(forChild?.items.map(item => item.value) ?? []).not.toContain("memory://root");
+	});
+
+	it("executes #undo past the trigger and restores the preceding edit, not just its hashtag", async () => {
+		const session = registerSession("undo-session", "main", "off");
+		for (const before of ["", "unchanged draft"]) {
+			const composer = new Composer({ text: before });
+			const ctx = {
+				composer,
+				session,
+				settings: session.settings,
+				keybindings: KeybindingsManager.inMemory(),
+			} as unknown as InteractiveModeContext;
+			composer.setAutocomplete(new InputController(ctx).createAutocompleteProvider([], SHARED_CWD));
+			if (before) sendPaste(composer.node, composer.field, " added text");
+			for (const char of "#undo") sendKey(composer.node, composer.field, key(char));
+			await settle();
+			expect(composer.completing()).toBe(true);
+			sendKey(composer.node, composer.field, key("\t"));
+			expect(composer.text()).toBe(before);
+			expect(composer.cursor()).toBe(before.length);
+			expect(composer.completing()).toBe(false);
+		}
 	});
 });

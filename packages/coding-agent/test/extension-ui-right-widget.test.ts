@@ -1,31 +1,40 @@
 import { describe, expect, it } from "bun:test";
-import { Container, type RightPanelBlockInput } from "@oh-my-pi/pi-tui";
-import type { ExtensionUiComponentFactory, WidgetLayoutEvent } from "../src/extensibility/extensions";
+import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
+import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
+import { compositeRightPanelsInRange, type PanelLayoutResult } from "../../tui/src/right-panel";
+import type { ExtensionUiFactory, WidgetLayoutEvent } from "../src/extensibility/extensions";
 import { ExtensionUiController } from "../src/modes/controllers/extension-ui-controller";
-import type { InteractiveModeContext } from "../src/modes/types";
+import type { InteractiveModeContext, RightInfoProvider } from "../src/modes/types";
+import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 
-// Minimal context: setHookWidget / clearHookWidgets only touch the two hook
-// containers, ui.requestRender, and setRightInfo.
-function makeCtx(): {
-	ctx: InteractiveModeContext;
-	rightInfo: (string[][] | undefined)[];
-	currentRightInfo: (width?: number) => string[][] | undefined;
-} {
+function makeCtx() {
 	const rightInfo: (string[][] | undefined)[] = [];
-	let provider: ((width: number) => readonly RightPanelBlockInput[]) | undefined;
+	const layouts: WidgetLayoutEvent[] = [];
+	let provider: RightInfoProvider | undefined;
+	let layout: ((result: PanelLayoutResult) => void) | undefined;
+	const paint: Parameters<RightInfoProvider>[1] = (node, width) => renderBlock(node, width, { theme: PLAIN_THEME }).rows;
 	const snapshot = (width = 80): string[][] | undefined =>
-		provider?.(width).map(block => [...("lines" in block ? block.lines : block)]);
-	const ctx = {
-		hookWidgetContainerAbove: new Container(),
-		hookWidgetContainerBelow: new Container(),
-		ui: { requestRender: () => {} },
-		setRightInfo: (blocks: string[][] | ((width: number) => readonly RightPanelBlockInput[]) | undefined) => {
+		provider?.(width, paint).map(block => [...("lines" in block ? block.lines : block)]);
+	const ctx = createInteractiveModeContext({
+		session: {
+			extensionRunner: {
+				hasHandlers: name => name === "widget_layout",
+				emit: (async (event: WidgetLayoutEvent) => {
+					layouts.push(event);
+				}) as NonNullable<InteractiveModeContext["session"]["extensionRunner"]>["emit"],
+			},
+		},
+		setRightInfo(blocks, onLayout) {
 			provider = typeof blocks === "function" ? blocks : blocks === undefined ? undefined : () => blocks;
+			layout = onLayout;
 			rightInfo.push(snapshot());
 		},
-		editorTopGapContainer: new Container(),
-	} as unknown as InteractiveModeContext;
-	return { ctx, rightInfo, currentRightInfo: snapshot };
+	});
+	const frame = (width = 80) => {
+		const rows = Array<string>(15).fill("chat");
+		compositeRightPanelsInRange(rows, provider?.(width, paint) ?? [], width, 0, rows.length, undefined, undefined, layout);
+	};
+	return { ctx, rightInfo, currentRightInfo: snapshot, frame, layouts };
 }
 
 describe("ExtensionUiController rightEditor widgets", () => {
@@ -161,8 +170,8 @@ describe("ExtensionUiController rightEditor widgets", () => {
 		// or compositeRightPanels would drop it as "too narrow".
 		const factory = (() => ({
 			render: (width: number) => [`hi${" ".repeat(Math.max(0, width - 2))}`],
-			dispose() {},
-		})) as unknown as ExtensionUiComponentFactory;
+			dispose() { },
+		})) satisfies ExtensionUiFactory;
 		c.setHookWidget("comp", factory, { placement: "rightEditor" });
 
 		expect(rightInfo.at(-1)).toEqual([["hi"]]);
@@ -174,8 +183,8 @@ describe("ExtensionUiController rightEditor widgets", () => {
 
 		const factory = (() => ({
 			render: (width: number) => [`\x1b[31mhi${" ".repeat(Math.max(0, width - 2))}\x1b[0m`],
-			dispose() {},
-		})) as unknown as ExtensionUiComponentFactory;
+			dispose() { },
+		})) satisfies ExtensionUiFactory;
 		c.setHookWidget("styled", factory, { placement: "rightEditor" });
 
 		expect(rightInfo.at(-1)).toEqual([["\x1b[31mhi\x1b[0m"]]);
@@ -195,7 +204,7 @@ describe("ExtensionUiController rightEditor widgets", () => {
 					disposed++;
 				},
 			};
-		}) as ExtensionUiComponentFactory;
+		}) satisfies ExtensionUiFactory;
 
 		c.setHookWidget("live", factory, { placement: "rightEditor" });
 		expect(rightInfo.at(-1)).toEqual([["first"]]);
@@ -210,21 +219,6 @@ describe("ExtensionUiController rightEditor widgets", () => {
 		expect(rightInfo.at(-1)).toBeUndefined();
 		expect(disposed).toBe(1);
 	});
-	it("re-renders component-factory right widgets when the right panel provider is read", () => {
-		const { ctx, currentRightInfo } = makeCtx();
-		const c = new ExtensionUiController(ctx);
-		let renderCount = 0;
-		const factory = (() => ({
-			render: () => [`render-${++renderCount}`],
-			dispose() {},
-		})) as unknown as ExtensionUiComponentFactory;
-
-		c.setHookWidget("live", factory, { placement: "rightEditor" });
-
-		expect(currentRightInfo()).toEqual([["render-2"]]);
-		expect(currentRightInfo()).toEqual([["render-3"]]);
-	});
-
 	it("keeps the old right widget when a replacement component factory throws", () => {
 		const { ctx, currentRightInfo } = makeCtx();
 		const c = new ExtensionUiController(ctx);
@@ -234,14 +228,15 @@ describe("ExtensionUiController rightEditor widgets", () => {
 			dispose() {
 				disposed++;
 			},
-		})) as unknown as ExtensionUiComponentFactory;
+		})) satisfies ExtensionUiFactory;
 		const throwingFactory = (() => {
 			throw new Error("boom");
-		}) as unknown as ExtensionUiComponentFactory;
+		}) satisfies ExtensionUiFactory;
 
 		c.setHookWidget("live", oldFactory, { placement: "rightEditor" });
 
-		expect(() => c.setHookWidget("live", throwingFactory, { placement: "rightEditor" })).toThrow("boom");
+		c.setHookWidget("live", throwingFactory, { placement: "rightEditor" });
+		expect(ctx.showWarning).toHaveBeenCalledWith(expect.stringContaining("boom"));
 		expect(disposed).toBe(0);
 		expect(currentRightInfo()).toEqual([["old"]]);
 	});
@@ -255,16 +250,17 @@ describe("ExtensionUiController rightEditor widgets", () => {
 			dispose() {
 				disposed++;
 			},
-		})) as unknown as ExtensionUiComponentFactory;
+		})) satisfies ExtensionUiFactory;
 		const throwingFactory = (() => {
 			throw new Error("boom");
-		}) as unknown as ExtensionUiComponentFactory;
+		}) satisfies ExtensionUiFactory;
 
 		c.setHookWidget("live", oldFactory, { placement: "rightEditor" });
 
 		// Move right → aboveEditor with a throwing factory: the inline replacement is
 		// built before the old right entry is dropped, so the old widget must survive.
-		expect(() => c.setHookWidget("live", throwingFactory, { placement: "aboveEditor" })).toThrow("boom");
+		c.setHookWidget("live", throwingFactory, { placement: "aboveEditor" });
+		expect(ctx.showWarning).toHaveBeenCalledWith(expect.stringContaining("boom"));
 		expect(disposed).toBe(0);
 		expect(currentRightInfo()).toEqual([["old"]]);
 	});
@@ -278,16 +274,17 @@ describe("ExtensionUiController rightEditor widgets", () => {
 			dispose() {
 				disposed++;
 			},
-		})) as unknown as ExtensionUiComponentFactory;
+		})) satisfies ExtensionUiFactory;
 		const throwingFactory = (() => {
 			throw new Error("boom");
-		}) as unknown as ExtensionUiComponentFactory;
+		}) satisfies ExtensionUiFactory;
 
 		c.setHookWidget("live", oldInline, { placement: "aboveEditor" });
 
 		// Refresh inline → rightEditor with a throwing factory: the right replacement is
 		// built before the inline widget is dropped, so the inline widget must survive.
-		expect(() => c.setHookWidget("live", throwingFactory, { placement: "rightEditor" })).toThrow("boom");
+		c.setHookWidget("live", throwingFactory, { placement: "rightEditor" });
+		expect(ctx.showWarning).toHaveBeenCalledWith(expect.stringContaining("boom"));
 		expect(disposed).toBe(0);
 		expect(rightInfo.at(-1)).toBeUndefined(); // no right widget got installed on failure
 	});
@@ -301,8 +298,8 @@ describe("ExtensionUiController rightEditor widgets", () => {
 				receivedWidth = width;
 				return [`w${width}${" ".repeat(Math.max(0, width - String(width).length - 1))}`];
 			},
-			dispose() {},
-		})) as unknown as ExtensionUiComponentFactory;
+			dispose() { },
+		})) satisfies ExtensionUiFactory;
 
 		c.setHookWidget("sized", factory, { placement: "rightEditor" });
 		const panelWidth = 120 - 30 - 1; // RIGHT_PANEL_MIN_COL=30, 1-col gap
@@ -310,181 +307,26 @@ describe("ExtensionUiController rightEditor widgets", () => {
 		expect(receivedWidth).toBe(panelWidth);
 	});
 
-	it("binds non-overridden TUI methods to the real instance so #private access works", () => {
-		// A component-backed rightEditor widget may call any TUI API, not just the two
-		// overridden render methods. Those methods touch #private fields, so the proxy
-		// must invoke them with `this` bound to the real TUI — never the proxy itself.
-		class FakeTui {
-			#calls: string[] = [];
-			requestRender(): void {}
-			addChild(name: string): void {
-				this.#calls.push(name); // throws if `this` is the proxy, not this instance
-			}
-			getCalls(): string[] {
-				return this.#calls;
-			}
-		}
-		const fakeTui = new FakeTui();
-		const ctx = {
-			hookWidgetContainerAbove: new Container(),
-			hookWidgetContainerBelow: new Container(),
-			ui: fakeTui,
-			setRightInfo: () => {},
-			editorTopGapContainer: new Container(),
-		} as unknown as InteractiveModeContext;
-		const c = new ExtensionUiController(ctx);
-		let caught: unknown;
-		const factory = ((tui: { addChild: (name: string) => void }) => {
-			try {
-				tui.addChild("from-widget");
-			} catch (e) {
-				caught = e;
-			}
-			return { render: () => ["x"], dispose() {} };
-		}) as unknown as ExtensionUiComponentFactory;
-		c.setHookWidget("w", factory, { placement: "rightEditor" });
-		expect(caught).toBeUndefined(); // no #private-access crash
-		expect(fakeTui.getCalls()).toEqual(["from-widget"]); // ran on the real instance
-	});
-	it("clears layout cache on widget removal so re-add emits widget_layout", async () => {
-		let provider: ((width: number) => string[][]) | undefined;
-		let layoutCb: ((result: { placedBlockIndices: number[]; availableWidth: number }) => void) | undefined;
-		const ctx = {
-			session: {
-				extensionRunner: {
-					hasHandlers: (type: string) => type === "widget_layout",
-					emit: async (event: WidgetLayoutEvent) => {
-						layouts.push(event.key);
-					},
-				},
-			},
-			hookWidgetContainerAbove: new Container(),
-			hookWidgetContainerBelow: new Container(),
-			ui: { requestRender: () => {} },
-			setRightInfo: (
-				p: unknown,
-				onLayout?: (result: { placedBlockIndices: number[]; availableWidth: number }) => void,
-			) => {
-				provider = typeof p === "function" ? (p as (width: number) => string[][]) : undefined;
-				layoutCb = onLayout;
-			},
-			editorTopGapContainer: new Container(),
-		} as unknown as InteractiveModeContext;
-		const c = new ExtensionUiController(ctx);
-		const layouts: string[] = [];
-
-		// Add widget → invoke provider (populates block tracking) + trigger layout
-		c.setHookWidget("w", ["line1", "line2"], { placement: "rightEditor" });
-		provider?.(80);
-		layoutCb?.({ placedBlockIndices: [0], availableWidth: 30 });
-		await Promise.resolve(); // flush queueMicrotask
-		expect(layouts).toEqual(["w"]);
-
-		// Remove widget
-		c.setHookWidget("w", undefined, { placement: "rightEditor" });
-
-		// Re-add with identical content → invoke provider + trigger layout again
-		c.setHookWidget("w", ["line1", "line2"], { placement: "rightEditor" });
-		provider?.(80);
-		layoutCb?.({ placedBlockIndices: [0], availableWidth: 30 });
+	it.each(["remove", "empty-blocks", "inline"] as const)("re-emits a visible widget layout after %s", async transition => {
+		const { ctx, frame, layouts } = makeCtx();
+		const controller = new ExtensionUiController(ctx);
+		const options = { placement: "rightEditor" } as const;
+		const content = [{ id: "primary", lines: ["One row"] }];
+		controller.setHookWidget("w", content, options);
+		frame();
 		await Promise.resolve();
-
-		// Without cache fix: second "w" event suppressed (cache matched).
-		// With fix: cache was deleted on removal, so event fires again.
-		expect(layouts).toEqual(["w", "w"]);
-	});
-	it("clears layout cache when every right widget sub-block becomes empty", async () => {
-		let provider: ((width: number) => string[][]) | undefined;
-		let layoutCb: ((result: { placedBlockIndices: number[]; availableWidth: number }) => void) | undefined;
-		const ctx = {
-			session: {
-				extensionRunner: {
-					hasHandlers: (type: string) => type === "widget_layout",
-					emit: async (event: WidgetLayoutEvent) => {
-						layouts.push(event.key);
-					},
-				},
-			},
-			hookWidgetContainerAbove: new Container(),
-			hookWidgetContainerBelow: new Container(),
-			ui: { requestRender: () => {} },
-			setRightInfo: (
-				p: unknown,
-				onLayout?: (result: { placedBlockIndices: number[]; availableWidth: number }) => void,
-			) => {
-				provider = typeof p === "function" ? (p as (width: number) => string[][]) : undefined;
-				layoutCb = onLayout;
-			},
-			editorTopGapContainer: new Container(),
-		} as unknown as InteractiveModeContext;
-		const c = new ExtensionUiController(ctx);
-		const layouts: string[] = [];
-
-		const visibleBlocks = [{ id: "section", lines: ["line"] }];
-		c.setHookWidget("w", visibleBlocks, { placement: "rightEditor" });
-		provider?.(80);
-		layoutCb?.({ placedBlockIndices: [0], availableWidth: 30 });
+		expect(layouts).toEqual([expect.objectContaining({ key: "w", visible: true, visibleRows: 1 })]);
+		frame();
 		await Promise.resolve();
-		expect(layouts).toEqual(["w"]);
+		expect(layouts).toHaveLength(1);
 
-		c.setHookWidget("w", [{ id: "section", lines: [] }], {
-			placement: "rightEditor",
-		});
-		provider?.(80);
-		layoutCb?.({ placedBlockIndices: [], availableWidth: 30 });
-
-		c.setHookWidget("w", visibleBlocks, { placement: "rightEditor" });
-		provider?.(80);
-		layoutCb?.({ placedBlockIndices: [0], availableWidth: 30 });
+		if (transition === "remove") controller.setHookWidget("w", undefined, options);
+		else if (transition === "empty-blocks") controller.setHookWidget("w", [{ id: "primary", lines: [] }], options);
+		else controller.setHookWidget("w", content, { placement: "aboveEditor" });
+		frame();
+		controller.setHookWidget("w", content, options);
+		frame();
 		await Promise.resolve();
-
-		expect(layouts).toEqual(["w", "w"]);
-	});
-	it("clears layout cache on right-to-inline move so re-add emits widget_layout", async () => {
-		let provider: ((width: number) => string[][]) | undefined;
-		let layoutCb: ((result: { placedBlockIndices: number[]; availableWidth: number }) => void) | undefined;
-		const ctx = {
-			session: {
-				extensionRunner: {
-					hasHandlers: (type: string) => type === "widget_layout",
-					emit: async (event: WidgetLayoutEvent) => {
-						layouts.push(event.key);
-					},
-				},
-			},
-			hookWidgetContainerAbove: new Container(),
-			hookWidgetContainerBelow: new Container(),
-			ui: { requestRender: () => {} },
-			setRightInfo: (
-				p: unknown,
-				onLayout?: (result: { placedBlockIndices: number[]; availableWidth: number }) => void,
-			) => {
-				provider = typeof p === "function" ? (p as (width: number) => string[][]) : undefined;
-				layoutCb = onLayout;
-			},
-			editorTopGapContainer: new Container(),
-		} as unknown as InteractiveModeContext;
-		const c = new ExtensionUiController(ctx);
-		const layouts: string[] = [];
-
-		// Add as rightEditor → trigger layout
-		c.setHookWidget("w", ["line1"], { placement: "rightEditor" });
-		provider?.(80);
-		layoutCb?.({ placedBlockIndices: [0], availableWidth: 30 });
-		await Promise.resolve();
-		expect(layouts).toEqual(["w"]);
-
-		// Move to aboveEditor (inline) — should clear right cache
-		c.setHookWidget("w", ["line1"], { placement: "aboveEditor" });
-
-		// Move back to rightEditor with identical content → should emit again
-		c.setHookWidget("w", ["line1"], { placement: "rightEditor" });
-		provider?.(80);
-		layoutCb?.({ placedBlockIndices: [0], availableWidth: 30 });
-		await Promise.resolve();
-
-		// Without cache fix: second event suppressed (stale cache from first add).
-		// With fix: cache cleared on right-to-inline move, so event fires again.
-		expect(layouts).toEqual(["w", "w"]);
+		expect(layouts.map(event => [event.key, event.visible, event.visibleRows])).toEqual([["w", true, 1], ["w", true, 1]]);
 	});
 });

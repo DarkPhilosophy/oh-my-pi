@@ -1,470 +1,481 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
-import type { AgentTool } from "@oh-my-pi/pi-agent-core";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ToolExecutionComponent } from "@oh-my-pi/pi-tui/chat/tool-execution";
-import { theme as activeTheme, initTheme } from "@oh-my-pi/pi-tui/theme";
-import { previewWindowRows } from "@oh-my-pi/pi-tui/render/render-utils";
+import { describe, expect, test } from "bun:test";
 import { editDiffString } from "@oh-my-pi/pi-natives";
-import { TUI, visibleWidth } from "@oh-my-pi/pi-tui";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
-import { VirtualTerminal } from "../../tui/test/virtual-terminal";
-import { withoutTerminalMultiplexer } from "../../tui/test/helpers/terminal-multiplexer";
+import { jsx } from "@oh-my-pi/pi-tui/jsx-runtime";
+import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { EventController } from "../src/modes/controllers/event-controller";
+import { usageRowBlock } from "../src/modes/controllers/event-blocks";
+import "../src/ui/styles";
+import "../src/ui/tools";
+import { defaultPresenter } from "../src/ui/tools/default";
+import { legacyPresenter } from "../src/ui/tools/legacy";
+import { ToolBlock, ToolCall } from "../src/ui/transcript/tool-block";
+import { attachTerminal, createInteractiveModeContext } from "./helpers/interactive-mode-context";
+import { createModeTerminal } from "./helpers/mode-terminal";
 
-// The streaming edit preview is a fixed-height tail window ("cursor"): the last
-// EDIT_STREAMING_PREVIEW_LINES rows of the recomputed diff are pinned to the
-// bottom, so the box stays a steady, full window of real diff context.
-//
-// A whole-file Myers re-diff is recomputed on every streamed chunk; its optimal
-// alignment is not monotonic in payload length, so a hunk-aware window that kept
-// whole change segments grew and shrank tick to tick (the stutter), and the
-// earlier high-water fix padded the deficit with blank rows (the "large
-// rectangle that is half empty" regression). The tail window has neither.
-withoutTerminalMultiplexer();
+const path = "example.ts";
 
-describe("streaming edit preview height (stable, full tail window)", () => {
-	const oldBlock = ["function foo() {", "  const x = 1;", "  return x;", "}"].join("\n");
-	const tail = ["", "function bar() {", "  return 2;", "}", "", "function baz() {", "  return 3;", "}", ""].join("\n");
-	const fileContent = `${oldBlock}\n${tail}`;
-	const fullNew = [
-		"function foo() {",
-		"  const x = 1;",
-		"  const y = 2;",
-		"  const z = 3;",
-		"  return x + y + z;",
-		"}",
-	].join("\n");
+function editCall(): ToolCall {
+	const call = new ToolCall({ id: "edit", name: "edit", args: { path } });
+	call.setRenderContext({ editMode: "replace" });
+	return call;
+}
 
-	let tmpDir: string;
-	let file: string;
-	let themed = false;
+function updatePreview(call: ToolCall, oldText: string, newText: string, generation: number, streaming: boolean): void {
+	call.updateArgs({ path, old_string: oldText, new_string: newText });
+	const { diff, firstChangedLine } = editDiffString(oldText, newText, path);
+	call.updateStreamPreview({ generation, streaming, files: [{ path, diff, firstChangedLine }] });
+}
 
-	// The streaming edit window is sized as min(EDIT_STREAMING_PREVIEW_LINES,
-	// previewWindowRows()), and previewWindowRows() reads process.stdout.rows.
-	// Pin a tall, stable viewport so the "full window of real diff" height
-	// assertions don't shrink (and flake) under a short ambient terminal when the
-	// file runs inside the full suite. Restored in afterAll.
-	let originalRowsDescriptor: PropertyDescriptor | undefined;
-	beforeAll(() => {
-		originalRowsDescriptor = Object.getOwnPropertyDescriptor(process.stdout, "rows");
-		Object.defineProperty(process.stdout, "rows", { value: 50, configurable: true });
-	});
-	afterAll(() => {
-		if (originalRowsDescriptor) {
-			Object.defineProperty(process.stdout, "rows", originalRowsDescriptor);
-		} else {
-			delete (process.stdout as { rows?: number }).rows;
+function bodyRows(rows: readonly string[]): string[] {
+	return rows.flatMap(row => (row.startsWith("│") && row.endsWith("│") ? [row.slice(1, -1).trim()] : []));
+}
+
+describe("streaming edit previews", () => {
+	test("keeps the first usable preview when the empty terminal batch arrives before the card mounts", async () => {
+		const ctx = createInteractiveModeContext();
+		const controller = new EventController(ctx);
+		const toolCallId = "early-edit";
+		const name = "edit";
+		for (const update of [
+			{ generation: 1, streaming: true, files: [{ path, diff: "+1|computed-before-mount" }] },
+			{ generation: 2, streaming: false, files: [] },
+			{ generation: 1, streaming: true, files: [{ path, diff: "+1|stale-before-mount" }] },
+		]) {
+			await controller.handleEvent({ type: "tool_stream_update", toolCallId, toolName: name, update });
+		}
+		await controller.handleEvent({ type: "tool_execution_start", toolCallId, toolName: name, args: { path } });
+		const term = attachTerminal(ctx);
+		try {
+			const text = term.screen().join("\n");
+			expect(text).toContain("computed-before-mount");
+			expect(text).not.toContain("stale-before-mount");
+		} finally {
+			term.dispose();
 		}
 	});
 
-	beforeEach(async () => {
-		if (!themed) {
-			await initTheme();
-			themed = true;
-		}
-		tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "stream-height-"));
-		file = path.join(tmpDir, "mod.ts");
-		await fs.writeFile(file, fileContent);
-		resetSettingsForTest();
-		await Settings.init({ inMemory: true, cwd: tmpDir });
-	});
-
-	afterEach(async () => {
-		resetSettingsForTest();
-		await removeWithRetries(tmpDir);
-	});
-
-	// Deterministic render scheduler. The live TUI throttles renders behind
-	// setTimeout (~33ms/frame) and resize settles, and the harness's
-	// waitForRender sleeps 40ms per settle, so a finalization loop burns ~16
-	// real frame waits in wall-clock time for cadence this test never asserts.
-	// This queue-backed scheduler records every immediate/throttled render the
-	// TUI requests (including resize-settle repaints) and replays them on demand
-	// via flush(), so the scrollback-replace and stable-window contracts are
-	// driven by explicit render flushes instead of the clock.
-	type DrainableScheduler = {
-		now(): number;
-		scheduleImmediate(cb: () => void): void;
-		scheduleRender(cb: () => void, delayMs: number): { cancel(): void };
-		flush(): void;
-	};
-	function makeDrainableScheduler(): DrainableScheduler {
-		let clock = 0;
-		const queue: Array<{ run: () => void; cancelled: boolean }> = [];
-		const enqueue = (cb: () => void) => {
-			const item = { run: cb, cancelled: false };
-			queue.push(item);
-			return item;
-		};
-		return {
-			now: () => clock,
-			scheduleImmediate(cb) {
-				enqueue(cb);
-			},
-			scheduleRender(cb) {
-				const item = enqueue(cb);
-				return {
-					cancel() {
-						item.cancelled = true;
-					},
-				};
-			},
-			// Drain to quiescence: a render callback may queue follow-up renders
-			// (the post-frame re-schedule, a resize settle's forced clear), which
-			// this loop picks up. The guard trips only on a pathological render
-			// that re-arms itself unconditionally.
-			flush() {
-				let guard = 0;
-				while (queue.length > 0) {
-					if (++guard > 100_000) throw new Error("render scheduler did not settle");
-					const item = queue.shift()!;
-					clock += 1;
-					if (!item.cancelled) item.run();
-				}
-			},
-		};
-	}
-
-	// Real TUI + virtual terminal harness: drives the component through the
-	// actual differential renderer so native scrollback (not just the in-memory
-	// component height) is exercised. Mirrors makeComponent's construction but
-	// swaps the stub for a live TUI wired to a kitty-vt-backed terminal and the
-	// drainable scheduler in place of wall-clock frame timers.
-	function makeTuiComponent(): {
-		component: ToolExecutionComponent;
-		term: VirtualTerminal;
-		tui: TUI;
-		scheduler: DrainableScheduler;
-	} {
-		const term = new VirtualTerminal(80, 8);
-		const scheduler = makeDrainableScheduler();
-		const tui = new TUI(term, undefined, { renderScheduler: scheduler });
-		const tool = { mode: "replace" } as unknown as AgentTool;
-		const component = new ToolExecutionComponent(
-			"edit",
-			{ path: file, old_string: oldBlock, new_string: fullNew.slice(0, 1) },
-			{},
-			tool,
-			tui,
-			tmpDir,
-		);
-		tui.addChild(component);
-		return { component, term, tui, scheduler };
-	}
-
-	// Native preview batches arrive before this helper is called; replay every
-	// queued render synchronously and drain the terminal without frame sleeps.
-	async function settleTerminal(
-		_component: ToolExecutionComponent,
-		scheduler: DrainableScheduler,
-		term: VirtualTerminal,
-	): Promise<void> {
-		scheduler.flush();
-		await term.flush();
-	}
-
-	// Whole native buffer (scrollback + viewport) with trailing padding trimmed.
-	function normalizedBufferRows(term: VirtualTerminal): string[] {
-		return term.getScrollBuffer().map(row => row.trimEnd());
-	}
-
-	test("stays a stable, full window (no half-empty padded box) while streaming", async () => {
-		// A large oscillating diff: replace a block of duplicate-ish lines so the
-		// recomputed alignment gains and loses rows tick to tick. The diff outgrows
-		// the window from the first chunk, so the tail window stays saturated and
-		// the box height must hold steady — without padding the deficit with blanks.
-		const RENDER_WIDTH_WIDE = 100;
-		const dup = Array.from({ length: 24 }, () => "\tstep();").join("\n");
-		const bigOld = `function gen() {\n${dup}\n\treturn out;\n}`;
-		const bigTail = `\nfunction other() {\n${dup}\n\treturn 0;\n}\n`;
-		const bigFile = path.join(tmpDir, "big.ts");
-		await fs.writeFile(bigFile, `${bigOld}\n${bigTail}`);
-		const bigNew = [
+	test("keeps a full, steady tail as recomputed diff hunks change", () => {
+		const duplicate = Array.from({ length: 24 }, () => "\tstep();").join("\n");
+		const original = `function gen() {\n${duplicate}\n\treturn out;\n}`;
+		const replacement = [
 			"function gen() {",
-			...Array.from({ length: 24 }, (_v, i) => `\tconst k${i} = ${i};`),
+			...Array.from({ length: 24 }, (_, i) => `\tconst k${i} = ${i};`),
 			"\treturn out;",
 			"}",
-		].join("\n");
-		// Stream a line at a time ("as lines come in"): each chunk recomputes the
-		// whole-file diff, which the tail window pins to its last rows.
-		const bigLines = bigNew.split("\n");
-		const bigPartials = bigLines.map((_v, i) => bigLines.slice(0, i + 1).join("\n"));
-
-		const uiStub = { requestRender() {}, requestComponentRender() {} } as unknown as TUI;
-		const tool = { mode: "replace" } as unknown as AgentTool;
-		const component = new ToolExecutionComponent(
-			"edit",
-			{ path: bigFile, old_string: bigOld, new_string: bigNew.slice(0, 1) },
-			{},
-			tool,
-			uiStub,
-			tmpDir,
-		);
-		const trailingBlankRows = (rows: readonly string[]): number => {
-			let n = 0;
-			for (let i = rows.length - 1; i >= 0; i--) {
-				if (rows[i].replace(/\x1b\[[0-9;]*m/gu, "").trimEnd() === "") n++;
-				else break;
-			}
-			return n;
-		};
-
-		const heights: number[] = [];
-		let maxTrailingBlank = 0;
-		for (const [generation, newText] of bigPartials.entries()) {
-			component.updateArgs({ path: bigFile, old_string: bigOld, new_string: newText });
-			const preview = editDiffString(bigOld, newText, bigFile);
-			component.updateStreamPreview({
-				generation,
-				streaming: true,
-				files: [{ path: bigFile, diff: preview.diff, firstChangedLine: preview.firstChangedLine }],
-			});
-			const rows = component.render(RENDER_WIDTH_WIDE);
-			heights.push(rows.length);
-			maxTrailingBlank = Math.max(maxTrailingBlank, trailingBlankRows(rows));
-		}
-
-		// Finalize still renders a real diff.
-		component.setArgsComplete();
-		const finalPreview = editDiffString(bigOld, bigNew, bigFile);
-		component.updateStreamPreview({
-			generation: bigPartials.length,
-			streaming: false,
-			files: [{ path: bigFile, diff: finalPreview.diff, firstChangedLine: finalPreview.firstChangedLine }],
-		});
-		const finalizedHeight = component.render(RENDER_WIDTH_WIDE).length;
-		component.stopAnimation();
-
-		// The tail window saturates immediately and the box height holds dead
-		// steady for the rest of the stream — it neither stutters larger/smaller
-		// (the pre-fix overshoot) nor balloons to a high-water peak. Only the very
-		// first chunk is a warmup (the unbalanced-removal stabilizer trims the
-		// removals-only diff before any addition arrives).
-		const steady = heights.slice(1);
-		expect(steady.length).toBeGreaterThan(5);
-		expect(Math.min(...steady)).toBeGreaterThan(12); // a full window of real diff
-		expect(Math.max(...steady) - Math.min(...steady)).toBe(0);
-		// And it is never padded into a half-empty rectangle (the regression).
-		expect(maxTrailingBlank).toBeLessThanOrEqual(1);
-		expect(finalizedHeight).toBeGreaterThan(1);
-	}, 30_000);
-
-	test("real TUI finalization leaves no preview at or below the committed diff", async () => {
-		const previewPrefix = "PREVIEW_ONLY_STREAM_SENTINEL_";
-		const finalSentinel = "FINAL_RESULT_SENTINEL_committed_edit";
-		const streamedReplacements = Array.from({ length: 12 }, (_unused, i) =>
-			[
-				"function foo() {",
-				"  const x = 1;",
-				...Array.from({ length: 10 + (i % 5) }, (_value, j) => `  const p${j} = "${previewPrefix}${i}_${j}";`),
-				`  return "${previewPrefix}${i}_tail";`,
-				"}",
-			].join("\n"),
-		);
-		const finalDiff = [
-			"@@ -1,4 +1,5 @@",
-			" function foo() {",
-			"   const x = 1;",
-			"-  return x;",
-			`+  const finalValue = "${finalSentinel}";`,
-			"+  return finalValue;",
-			" }",
-		].join("\n");
-		const { component, term, tui, scheduler } = makeTuiComponent();
-
+		];
+		const call = editCall();
+		const term = createTestTerminal(() => ({ main: ToolBlock({ call }) }), { columns: 100, rows: 50 });
 		try {
-			tui.start();
-			await settleTerminal(component, scheduler, term);
-
-			let maxStreamingHeight = 0;
-			let sawPreviewSentinel = false;
-			const streamingStepCount = streamedReplacements.length;
-			const lifecycleSteps = [
-				...streamedReplacements.map((newText, i) => () => {
-					component.updateArgs({ path: file, old_string: oldBlock, new_string: newText });
-					const preview = editDiffString(oldBlock, newText, file);
-					component.updateStreamPreview({
-						generation: i,
-						streaming: true,
-						files: [{ path: file, diff: preview.diff, firstChangedLine: preview.firstChangedLine }],
-					});
-					if (i % 4 === 1) {
-						component.setExpanded(true);
-					} else if (i % 4 === 3) {
-						component.setExpanded(false);
-					}
-					if (i % 5 === 2) {
-						term.resize(68, 7);
-					} else if (i % 5 === 4) {
-						term.resize(72, 8);
-					}
-				}),
-				() => {
-					component.setArgsComplete();
-					const preview = editDiffString(oldBlock, streamedReplacements.at(-1) ?? "", file);
-					component.updateStreamPreview({
-						generation: streamingStepCount,
-						streaming: false,
-						files: [{ path: file, diff: preview.diff, firstChangedLine: preview.firstChangedLine }],
-					});
-				},
-				() => {
-					component.updateResult(
-						{
-							content: [{ type: "text", text: finalSentinel }],
-							details: { path: file, diff: finalDiff, firstChangedLine: 3 },
-						},
-						false,
-					);
-					component.setExpanded(true);
-					term.resize(70, 9);
-				},
-			];
-
-			for (const [i, applyStep] of lifecycleSteps.entries()) {
-				applyStep();
-				term.scrollLines(1_000);
-				tui.requestRender(i % 3 === 0 || i >= streamingStepCount);
-				await settleTerminal(component, scheduler, term);
-
-				if (i < streamingStepCount) {
-					const rows = normalizedBufferRows(term);
-					sawPreviewSentinel ||= rows.some(row => row.includes(previewPrefix));
-					maxStreamingHeight = Math.max(maxStreamingHeight, component.render(term.columns).length);
-					expect(term.isNativeViewportAtBottom()).toBe(true);
-				}
+			const heights: number[] = [];
+			for (let i = 1; i < replacement.length; i++) {
+				updatePreview(call, original, replacement.slice(0, i + 1).join("\n"), i, true);
+				term.render();
+				const body = bodyRows(term.screen());
+				expect(body.every(Boolean)).toBe(true);
+				heights.push(body.length);
 			}
-
-			expect(sawPreviewSentinel).toBe(true);
-			expect(maxStreamingHeight).toBeGreaterThan(term.rows);
-
-			term.scrollLines(1_000);
-			await settleTerminal(component, scheduler, term);
-
-			// Mid-stream shrinks make the terminal reflow-push live preview rows into
-			// scrollback before the app hears about the resize; an inline app cannot
-			// erase another buffer's history without ED3 (forbidden outside explicit
-			// user gestures). The enforceable contract: the finalized diff is
-			// present, appears exactly once, and no preview row survives at or
-			// below it — the screen itself ends preview-free.
-			const bufferRows = normalizedBufferRows(term);
-			const finalRows = bufferRows.filter(row => row.includes(finalSentinel));
-			expect(finalRows.length).toBe(1);
-			const firstFinal = bufferRows.findIndex(row => row.includes(finalSentinel));
-			expect(bufferRows.slice(firstFinal).some(row => row.includes(previewPrefix))).toBe(false);
-			const screenText = term
-				.getViewport()
-				.map(row => Bun.stripANSI(row).trimEnd())
-				.join("\n");
-			expect(screenText).toContain(finalSentinel);
-			expect(screenText).not.toContain(previewPrefix);
+			expect(new Set(heights)).toEqual(new Set([13])); // twelve real rows and one overflow marker
+			call.setArgsComplete();
+			call.setExpanded(true);
+			updatePreview(call, original, replacement.join("\n"), replacement.length, false);
+			term.resize(100, 72);
+			term.render();
+			const final = bodyRows(term.screen()).join("\n");
+			expect(final).toContain("const k0");
+			expect(final).toContain("const k23");
+			expect(final).not.toContain("earlier lines");
 		} finally {
-			component.stopAnimation();
-			tui.stop();
-			await term.flush();
+			term.dispose();
 		}
-		// Real TUI + Ghostty WASM integration can exceed Bun's default budget on CI:
-		// startup, repeated native scrollback refreshes, and throttled render frames are
-		// intentionally exercised here. Keep the contract assertions above; only widen
-		// the integration-test budget.
-	}, 30_000);
+	});
+
+	test("replaces a resized live preview with one finalized diff in the real terminal", async () => {
+		const previewPrefix = "PREVIEW_ONLY_STREAM_";
+		const finalSentinel = "FINAL_RESULT_committed_edit";
+		const original = "function sample() {\n  const old = 1;\n  return old;\n}";
+		const term = createModeTerminal({ columns: 80, rows: 10 });
+		const { shell } = term.frame;
+		const call = editCall();
+		try {
+			await term.start();
+			const block = shell.transcript.append(() => ToolBlock({ call }));
+			for (let i = 0; i < 12; i++) {
+				const tail = `${previewPrefix}${i}_tail`;
+				const replacement = [
+					"function sample() {",
+					...Array.from({ length: 10 + (i % 5) }, (_, j) => `  const p${j} = "${previewPrefix}${i}_${j}";`),
+					`  return "${tail}";`,
+					"}",
+				].join("\n");
+				call.setExpanded(i % 4 === 1 || i % 4 === 2);
+				if (i % 5 === 2) term.resize(68, 9);
+				if (i % 5 === 4) term.resize(72, 10);
+				updatePreview(call, original, replacement, i, true);
+				await term.waitFor(rows => rows.some(row => row.includes(tail)), 2_500);
+				expect(term.screen().some(row => row.startsWith("╭") && row.includes(path))).toBe(true);
+				expect(shell.transcript.retired(block)).toBe(false);
+			}
+			call.setArgsComplete();
+			updatePreview(call, original, `return "${previewPrefix}final_preview";`, 12, false);
+			await term.waitFor(rows => rows.some(row => row.includes(`${previewPrefix}final_preview`)), 2_500);
+			call.setExecutionStarted();
+			call.updateResult(
+				{ content: [{ type: "text", text: "Updated example.ts" }], details: { diff: `+1|${finalSentinel}`, path } },
+				false,
+			);
+			shell.transcript.settle(block);
+			term.resize(70, 11);
+			await term.waitFor(rows => rows.some(row => row.includes(finalSentinel)), 2_500);
+			await term.settle();
+			const transcript = [...term.scrollback(), ...term.screen()];
+			expect(transcript.filter(row => row.includes(finalSentinel))).toHaveLength(1);
+			const committed = transcript.findIndex(row => row.includes(finalSentinel));
+			expect(transcript.slice(committed).join("\n")).not.toContain(previewPrefix);
+			expect(term.screen().join("\n")).not.toContain(previewPrefix);
+		} finally {
+			await shell.stop();
+			term.dispose();
+		}
+	}, 15_000);
+
+	test("keeps the newest file's diff colors and the following text when the terminal shrinks", async () => {
+		const term = createModeTerminal({ columns: 100, rows: 60 });
+		const { shell } = term.frame;
+		const call = editCall();
+		const latest = "TARGET_19";
+		const following = "FOLLOWING_TEXT";
+		const cells = (rows: readonly string[], text: string) => {
+			const row = rows.findLastIndex(line => line.includes(text));
+			expect(row).toBeGreaterThanOrEqual(0);
+			const col = visibleWidth(rows[row]!.slice(0, rows[row]!.indexOf(text)));
+			return Array.from({ length: text.length }, (_, i) => {
+				const cell = term.engine.cell(col + i, row)!;
+				return { fg: cell.fg, bg: cell.bg, dim: cell.dim };
+			});
+		};
+		try {
+			await term.start();
+			shell.transcript.append(() => ToolBlock({ call }));
+			shell.transcript.append(() => jsx("text", { text: following }));
+			call.updateStreamPreview({
+				generation: 1,
+				streaming: true,
+				files: ["first.ts", "second.ts"].map(path => ({
+					path,
+					diff: Array.from({ length: 20 }, (_, i) => `+${i + 1}|const TARGET_${i} = ${i};`).join("\n"),
+					firstChangedLine: 1,
+				})),
+			});
+			await term.waitFor(rows => rows.some(row => row.includes(following)));
+			const roomy = term.screen();
+			expect(roomy.filter(row => row.includes(latest))).toHaveLength(2);
+			const baseline = cells(roomy, latest);
+			const plain = cells(roomy, following);
+			expect(baseline[0]?.bg).not.toEqual(plain[0]?.bg);
+			for (const height of [14, 11]) {
+				term.resize(100, height);
+				await term.settle();
+				await term.waitFor(
+					rows =>
+						rows.filter(row => row.includes(latest)).length === 1 &&
+						rows.some(row => row.includes("second.ts")) &&
+						rows.some(row => row.includes(following)),
+					1500,
+				);
+				const screen = term.screen();
+				expect(screen.filter(row => row.includes(latest))).toHaveLength(1);
+				expect(screen.join("\n")).toContain("second.ts");
+				expect(screen.some(row => row.includes("TARGET_0 ="))).toBe(false);
+				expect(cells(screen, latest)).toEqual(baseline);
+				const followingCells = cells(screen, following);
+				expect(followingCells).toEqual(plain);
+				expect(followingCells.every(cell => !cell.dim)).toBe(true);
+			}
+		} finally {
+			await shell.stop();
+			term.dispose();
+		}
+	});
+
+	test("uses a readable edit summary below three rows and fits a one-line diff in three", () => {
+		const call = editCall();
+		const diff = Array.from({ length: 15 }, (_, i) => `+${i + 1}|const change${i} = ${i};`).join("\n");
+		call.updateStreamPreview({ generation: 1, streaming: true, files: [{ path, diff }] });
+		const term = createTestTerminal(() => ({ main: ToolBlock({ call }) }), { columns: 80, rows: 4 });
+		try {
+			const clipped = term.screen();
+			expect(clipped[0]).toStartWith("╭");
+			expect(clipped.at(-1)).toStartWith("╰");
+			expect(clipped.join("\n")).toContain("14 earlier lines, showing 1 of 15");
+			expect(clipped.join("\n")).toContain("const change14 = 14;");
+			for (const height of [2, 1]) {
+				term.resize(80, height);
+				const rows = term.screen();
+				expect(rows.join("\n")).toContain("Edit");
+				expect(rows.some(row => /^(?:╭|╰)/.test(row))).toBe(false);
+			}
+			term.resize(80, 3);
+			const literal = 'print("… (5 earlier lines, showing 10 of 15)")';
+			call.updateStreamPreview({ generation: 2, streaming: true, files: [{ path, diff: `+1|${literal}` }] });
+			term.render();
+			const [top, body, bottom] = term.screen();
+			expect(top).toStartWith("╭");
+			expect(body).toContain(literal);
+			expect(bottom).toStartWith("╰");
+		} finally {
+			term.dispose();
+		}
+	});
+
+	test.each(["call", "result"] as const)(
+		"retains a custom %s renderer's tail and title convention when clipped",
+		phase => {
+			const name = "custom_preview";
+			const label = "Custom preview label";
+			const render = () => ({ render: () => Array.from({ length: 20 }, (_, i) => `CUSTOM_${i}`) });
+			const call = new ToolCall({
+				id: name,
+				name,
+				label,
+				presenter: legacyPresenter(
+					phase === "call" ? { renderCall: render } : { renderResult: render },
+					defaultPresenter,
+				),
+			});
+			if (phase === "result") call.updateResult({ content: [{ type: "text", text: "partial" }] }, true);
+			const term = createTestTerminal(() => ({ main: ToolBlock({ call }) }), { columns: 80, rows: 35 });
+			try {
+				const assertTitle = (rows: readonly string[]) =>
+					expect(rows.some(row => row.includes(label))).toBe(phase === "result");
+				const tall = term.screen();
+				expect(tall.join("\n")).toContain("CUSTOM_0");
+				assertTitle(tall);
+				term.resize(80, 5);
+				const rows = term.screen();
+				expect(rows[0]).toStartWith("╭");
+				expect(rows.at(-1)).toStartWith("╰");
+				expect(rows.join("\n").match(/CUSTOM_\d+/g)).toEqual(["CUSTOM_17", "CUSTOM_18", "CUSTOM_19"]);
+				assertTitle(rows);
+				term.resize(80, 35);
+				expect(term.screen()).toEqual(tall);
+			} finally {
+				term.dispose();
+			}
+		},
+	);
 });
 
-describe("streaming tool call preview height (bounded across renderers)", () => {
-	beforeAll(async () => {
-		// `evalToolRenderer.renderCall` walks the theme during highlighting; the
-		// bash/eval pending previews exercised below DO NOT read
-		// `settings.*`, so the global Settings singleton is intentionally left
-		// untouched here. Resetting/initialising it in `beforeEach` raced with
-		// parallel test files that do the same dance (issue #2582), flipping the
-		// proxy under us and timing the eval test out.
-		await initTheme();
-	});
-	function renderPending(toolName: string, args: unknown): { lines: readonly string[]; text: string } {
-		const term = new VirtualTerminal(80, 20);
-		const tui = new TUI(term);
-		const component = new ToolExecutionComponent(toolName, args, {}, undefined, tui, process.cwd());
-		try {
-			const lines = component.render(80);
-			return { lines, text: lines.map(line => Bun.stripANSI(line)).join("\n") };
-		} finally {
-			component.stopAnimation();
-		}
-	}
+function pendingTool(name: "bash" | "eval", args: unknown, rows = 50) {
+	const call = new ToolCall({ id: name, name, args });
+	return createTestTerminal(() => ({ main: ToolBlock({ call }) }), { columns: 80, rows });
+}
 
-	function getRenderedLines(lines: readonly string[]): string[] {
-		return lines
-			.map(line => Bun.stripANSI(line).trim())
-			.filter(line => line.startsWith("│") && line.endsWith("│"))
-			.map(line => line.slice(1, -1).trim())
-			.filter(line => line !== "" && !line.includes("earlier lines"));
-	}
+const commandLines = Array.from({ length: 21 }, (_, i) => `echo preview_${i};`);
+const codeLines = Array.from({ length: 21 }, (_, i) => `const preview_${i} = 1;`);
 
-	test("framed inline tool previews span the full tool width", () => {
-		const width = 80;
-		const { lines } = renderPending("bash", { command: "echo hi" });
-		const strippedLines = lines.map(line => Bun.stripANSI(line));
-		const topBorder = strippedLines.find(line => line.includes(activeTheme.boxRound.topLeft));
-
-		expect(topBorder).toBeDefined();
-		expect(topBorder?.[0]).toBe(activeTheme.boxRound.topLeft);
-		expect(topBorder?.endsWith(activeTheme.boxRound.topRight)).toBe(true);
-		expect(visibleWidth(topBorder ?? "")).toBe(width);
-	});
-
-	test("bash pending previews stay short even with very long multiline args", () => {
-		// bash windows the collapsed command to a viewport-sized TAIL: the end
-		// (the live edge while args stream) stays visible behind an "… N earlier
-		// lines" marker on top; the head is elided.
-		const window = previewWindowRows();
-		const total = window + 5;
-		const longLines = Array.from({ length: total }, (_, i) => `line-${i}`);
-		// Tail window = marker row + the last (window - 1) command lines.
-		const hidden = total - (window - 1);
-		const lastHidden = `line-${hidden - 1}`;
-		const firstVisible = `line-${hidden}`;
-		const lastVisible = `line-${total - 1}`;
-		const cases: Array<{ name: string; args: unknown }> = [{ name: "bash", args: { command: longLines.join("\n") } }];
-
-		for (const testCase of cases) {
-			const { lines, text } = renderPending(testCase.name, testCase.args);
-			expect(lines.length, `${testCase.name} preview should stay bounded`).toBeLessThan(window + 10);
-			const renderedLines = getRenderedLines(lines);
-			expect(renderedLines, `${testCase.name} preview should keep ${firstVisible}`).toContain(firstVisible);
-			expect(renderedLines, `${testCase.name} preview should keep ${lastVisible}`).toContain(lastVisible);
-			expect(renderedLines, `${testCase.name} preview should elide line-0`).not.toContain("line-0");
-			expect(renderedLines, `${testCase.name} preview should elide ${lastHidden}`).not.toContain(lastHidden);
-			expect(text, `${testCase.name} preview should advertise the elided head`).toContain(
-				`… (${hidden} earlier lines, showing ${window - 1} of ${total})`,
-			);
-		}
-	}, 30_000);
-
-	test("eval pending preview windows the code to the viewport tail", () => {
-		// Eval cell code is capped to the same viewport-sized TAIL window as
-		// bash: the live edge stays visible behind an "… N earlier lines"
-		// marker on top; ctrl+o uncaps. Unlike bash, the marker row sits above
-		// the window, so previewWindowRows() code lines stay visible.
-		const window = previewWindowRows();
-		const total = window + 5;
-		const hidden = total - window;
-		// Underscore identifiers: the display formatter would space `line-1` as a
-		// subtraction, and this test asserts windowing, not operator layout.
-		const longLines = Array.from({ length: total }, (_, i) => `line_${i}`);
-		const { lines, text } = renderPending("eval", {
-			language: "js",
-			title: "big",
-			code: longLines.map(line => `const ${line} = 1;`).join("\n"),
+describe("pending command and code previews", () => {
+	test.each(["bash", "eval"] as const)("animates a one-row %s preview only after execution starts", name => {
+		const args = name === "bash" ? { command: commandLines.join("\n") } : { language: "js", code: codeLines.join("\n") };
+		let now = 0;
+		const call = new ToolCall({ id: name, name, args, now: () => now });
+		const term = createTestTerminal(() => ({ main: ToolBlock({ call }) }), {
+			columns: 80, rows: 1, spinnerInterval: () => 80,
 		});
+		try {
+			const waiting = term.screen();
+			expect(waiting[0]).toMatch(/Bash|Eval/i);
+			term.tick(80);
+			now += 80;
+			expect(term.screen()).toEqual(waiting);
+			call.setExecutionStarted();
+			term.render();
+			const active = term.screen()[0]!;
+			term.tick(80);
+			expect(term.screen()[0]?.slice(0, 1)).not.toBe(active.slice(0, 1));
+			expect(term.screen()[0]?.slice(1)).toBe(active.slice(1));
+		} finally {
+			term.dispose();
+		}
+	});
 
-		expect(lines.length, "eval code preview should stay bounded").toBeLessThan(window + 10);
-		const renderedLines = getRenderedLines(lines);
-		expect(renderedLines).toContain(`const line_${total - 1} = 1;`);
-		expect(renderedLines).toContain(`const line_${hidden} = 1;`);
-		expect(renderedLines).not.toContain("const line_0 = 1;");
-		expect(renderedLines).not.toContain(`const line_${hidden - 1} = 1;`);
-		expect(text).toContain(`… (${hidden} earlier lines, showing ${window} of ${total})`);
-	}, 30_000);
+	test("draws the Bash frame at the full tool width", () => {
+		const term = pendingTool("bash", { command: "echo hi" });
+		try {
+			const top = term.screen().find(row => row.startsWith("╭"));
+			expect(top?.endsWith("╮")).toBe(true);
+			expect(visibleWidth(top ?? "")).toBe(80);
+		} finally {
+			term.dispose();
+		}
+	});
+
+	test("keeps a single source marker while a live Bash command is squeezed and expanded", async () => {
+		const term = createModeTerminal({ columns: 90, rows: 11 });
+		const { shell } = term.frame;
+		const command = Array.from({ length: 60 }, (_, i) => `echo COMMAND_ROW_${i};`).join("\n");
+		const call = new ToolCall({ name: "bash", id: "squeezed-bash", args: { command } });
+		try {
+			await term.start();
+			shell.transcript.append(() => ToolBlock({ call }));
+			await term.waitFor(rows => rows.some(row => row.includes("COMMAND_ROW_59")), 800);
+			const squeezed = term.screen().join("\n");
+			const counts = [...squeezed.matchAll(/(\d+) earlier lines, showing (\d+) of 60/g)];
+			expect(counts).toHaveLength(1);
+			expect(Number(counts[0]![1]) + Number(counts[0]![2])).toBe(60);
+			expect(squeezed.match(/COMMAND_ROW_\d+\b/g)).toHaveLength(Number(counts[0]![2]));
+			expect(squeezed).toMatch(/COMMAND_ROW_0\b/);
+			expect(squeezed).not.toContain("COMMAND_ROW_15");
+			call.setExpanded(true);
+			term.resize(90, 75);
+			await term.waitFor(rows => rows.some(row => row.includes("COMMAND_ROW_15")));
+			const expanded = term.screen().join("\n");
+			expect(expanded.match(/COMMAND_ROW_\d+\b/g)).toHaveLength(60);
+			expect(expanded).not.toContain("earlier lines");
+		} finally {
+			await shell.stop();
+			term.dispose();
+		}
+	});
+
+	test("keeps the active Bash Output divider and newest rows when the viewport clips its output", async () => {
+		const term = createModeTerminal({ columns: 90, rows: 14 });
+		const { shell } = term.frame;
+		const call = new ToolCall({ name: "bash", id: "squeezed-output", args: { command: "echo running" } });
+		try {
+			await term.start();
+			shell.transcript.append(() => ToolBlock({ call }));
+			call.setArgsComplete();
+			call.setExecutionStarted();
+			const output = Array.from({ length: 30 }, (_, i) => `OUTPUT_${i};`).join("\n");
+			call.updateResult({ content: [{ type: "text", text: output }] }, true);
+			await term.waitFor(rows => rows.some(row => /Output.*Running/.test(row)), 800);
+			await term.settle();
+			const screen = term.screen();
+			expect(screen.some(row => row.startsWith("├") && /Output.*Running/.test(row))).toBe(true);
+			expect(screen.join("\n")).toContain("OUTPUT_29;");
+			expect(screen.join("\n")).not.toContain("OUTPUT_0;");
+			expect(screen.join("\n").match(/earlier lines/g)).toHaveLength(1);
+			expect(screen.some(row => row.startsWith("╰"))).toBe(true);
+
+			call.setExpanded(true);
+			call.updateResult(
+				{
+					content: [{ type: "text", text: output }],
+					details: {
+						meta: {
+							truncation: {
+								direction: "tail",
+								truncatedBy: "lines",
+								totalLines: 100,
+								totalBytes: 1200,
+								outputLines: 30,
+								outputBytes: output.length,
+								shownRange: { start: 71, end: 100 },
+							},
+						},
+					},
+				},
+				true,
+			);
+			term.resize(90, 11);
+			await term.settle();
+			const expanded = term.screen();
+			expect(expanded.length).toBeLessThanOrEqual(11);
+			expect(expanded.some(row => row.startsWith("├") && /Output.*Running/.test(row))).toBe(true);
+			expect(expanded.join("\n")).toContain("OUTPUT_29;");
+			expect(expanded.join("\n")).toMatch(/71.\s*100/);
+			expect(expanded.some(row => row.startsWith("╰"))).toBe(true);
+			term.resize(90, 50);
+			await term.waitFor(rows => rows.some(row => row.includes("OUTPUT_0;")), 1500);
+			expect(
+				term
+					.screen()
+					.join("\n")
+					.match(/OUTPUT_\d+;/g),
+			).toHaveLength(30);
+		} finally {
+			await shell.stop();
+			term.dispose();
+		}
+	});
+
+	test("keeps the first and newest Bash command rows around a counted, one-row marker", () => {
+		const term = pendingTool("bash", { command: commandLines.join("\n") });
+		try {
+			const body = bodyRows(term.screen());
+			expect(body).toHaveLength(16);
+			expect(body[0]).toContain("preview_0");
+			expect(body[1]).toContain("6 earlier lines, showing 15 of 21");
+			expect(body[2]).toContain("preview_7");
+			expect(body.at(-1)).toContain("preview_20");
+			term.resize(80, 31);
+			const smaller = bodyRows(term.screen());
+			expect(smaller).toHaveLength(11);
+			expect(smaller[0]).toContain("preview_0");
+			expect(smaller[1]).toContain("11 earlier lines, showing 10 of 21");
+			expect(smaller[2]).toContain("preview_12");
+			expect(smaller.at(-1)).toContain("preview_20");
+		} finally {
+			term.dispose();
+		}
+	});
+
+	test("keeps the newest Eval source lines with the counted marker above the code window", () => {
+		const term = pendingTool("eval", { language: "js", title: "preview", code: codeLines.join("\n") });
+		try {
+			const body = bodyRows(term.screen());
+			expect(body[0]).toContain("5 earlier lines, showing 16 of 21");
+			expect(body.slice(1)).toEqual(codeLines.slice(-16));
+		} finally {
+			term.dispose();
+		}
+	});
+});
+
+test("keeps a blank row either side of request statistics when a live Edit squeezes Bash", async () => {
+	const term = createModeTerminal({ columns: 90, rows: 35 });
+	const { shell } = term.frame;
+	const bash = new ToolCall({ name: "bash", id: "waiting", args: { command: "echo waiting" } });
+	const edit = editCall();
+	const usageText = "419.0/s";
+	const assertSpacing = (rows: readonly string[]) => {
+		const at = rows.findIndex(row => row.includes(usageText));
+		expect(at).toBeGreaterThan(0);
+		expect(rows[at - 1]).toBe("");
+		expect(rows[at + 1]).toBe("");
+	};
+	try {
+		await term.start();
+		const first = shell.transcript.append(() => ToolBlock({ call: bash }));
+		bash.setArgsComplete();
+		bash.setExecutionStarted();
+		const usage = shell.transcript.append(() =>
+			usageRowBlock({
+				usage: { input: 627, output: 419, cacheRead: 0, cacheWrite: 0 },
+				durationMs: 1000,
+			}),
+		);
+		shell.transcript.settle(usage);
+		const last = shell.transcript.append(() => ToolBlock({ call: edit }));
+		const lines = Array.from({ length: 60 }, (_, i) => `+${i + 1}|edit-line-${i}`).join("\n");
+		edit.updateStreamPreview({ generation: 1, streaming: true, files: [{ path, diff: lines }] });
+		await term.waitFor(rows => rows.some(row => row.includes("edit-line-59")), 1500);
+		assertSpacing(term.screen());
+		term.resize(90, 15);
+		await term.settle();
+		expect(term.screen().join("\n")).toContain("edit-line-59");
+		assertSpacing(term.screen());
+		bash.updateResult({ content: [{ type: "text", text: "done" }] }, false);
+		edit.updateResult({ content: [{ type: "text", text: "edited" }], details: { diff: lines } }, false);
+		shell.transcript.settle(first);
+		shell.transcript.settle(last);
+		await term.settle();
+		const all = term.text().split("\n");
+		expect(all.filter(row => row.includes(usageText))).toHaveLength(1);
+		assertSpacing(all);
+	} finally {
+		await shell.stop();
+		term.dispose();
+	}
 });

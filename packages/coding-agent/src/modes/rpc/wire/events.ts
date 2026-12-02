@@ -159,6 +159,7 @@ export const eventDefs = {
 	ModelChangedEvent: { type: "'model_changed'" },
 	ConfigWarningsChangedEvent: { type: "'config_warnings_changed'" },
 	AdvisorCostChangedEvent: { type: "'advisor_cost_changed'" },
+	AdvisorReviewStartedEvent: { type: "'advisor_review_started'" },
 	AdvisorYieldedEvent: { type: "'advisor_yielded'" },
 	TtsrTriggeredEvent: doc(
 		{ type: "'ttsr_triggered'", rules: `${JSON_OBJECT}[]` },
@@ -228,6 +229,7 @@ export const eventDefs = {
 			"ModelChangedEvent",
 			"ConfigWarningsChangedEvent",
 			"AdvisorCostChangedEvent",
+			"AdvisorReviewStartedEvent",
 			"AdvisorYieldedEvent",
 			"TtsrTriggeredEvent",
 			"TodoReminderEvent",

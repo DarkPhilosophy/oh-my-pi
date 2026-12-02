@@ -1,132 +1,81 @@
 import { describe, expect, test } from "bun:test";
-import type { Terminal, TerminalAppearance, TerminalStartOptions } from "@oh-my-pi/pi-tui";
+import { EventEmitter } from "node:events";
+import { createTerminalDriver } from "@oh-my-pi/pi-tui/driver/index";
 import { ClientTerminalBridge, HostedTerminal } from "../src/session-daemon/terminal-bridge";
 
-class FakeTerminal implements Terminal {
+class FakeTerminal extends EventEmitter {
+	readonly isTTY = true;
+	isRaw = false;
 	readonly writes: string[] = [];
 	columns = 120;
 	rows = 40;
-	kittyProtocolActive = true;
-	kittyEnableSequence = "\x1b[>7u";
-	keyboardEnhancementEnterSequence = "\x1b[>7u";
-	keyboardEnhancementExitSequence = "\x1b[<u";
-	appearance: TerminalAppearance | undefined = "dark";
-	#input?: (data: string) => void;
-	#resize?: () => void;
-	#appearance?: (appearance: TerminalAppearance) => void;
-	#focus?: (focused: boolean) => void;
-	start(
-		onInput: (data: string) => void,
-		onResize: () => void,
-		_onDisconnect?: () => void,
-		options?: TerminalStartOptions,
-	): void {
-		this.#input = onInput;
-		this.#resize = onResize;
-		this.#focus = options?.onFocusChange;
+	setRawMode(active: boolean): void {
+		this.isRaw = active;
 	}
-	stop(): void {}
-	drainInput(): Promise<void> {
-		return Promise.resolve();
-	}
+	resume(): void {}
+	pause(): void {}
 	write(data: string): void {
 		this.writes.push(data);
+		let reply = "";
+		if (data.includes("\x1b]11;?")) reply += "\x1b]11;rgb:ffff/ffff/ffff\x1b\\";
+		for (const _query of data.matchAll(/\x1b\[c/g)) reply += "\x1b[?62c";
+		if (data.includes("\x1b[6n")) reply += "\x1b[1;1R";
+		if (reply) queueMicrotask(() => this.emit("data", Buffer.from(reply)));
 	}
-	moveBy(lines: number): void {
-		this.write(lines > 0 ? `\x1b[${lines}B` : `\x1b[${-lines}A`);
-	}
-	hideCursor(): void {
-		this.write("\x1b[?25l");
-	}
-	showCursor(): void {
-		this.write("\x1b[?25h");
-	}
-	clearLine(): void {
-		this.write("\x1b[2K");
-	}
-	clearFromCursor(): void {
-		this.write("\x1b[0J");
-	}
-	clearScreen(): void {
-		this.write("\x1b[2J\x1b[H");
-	}
-	setTitle(title: string): void {
-		this.write(`title:${title}`);
-	}
-	setProgress(active: boolean): void {
-		this.write(`progress:${active}`);
-	}
-	onAppearanceChange(callback: (appearance: TerminalAppearance) => void): void {
-		this.#appearance = callback;
-	}
-	emitInput(data: string): void {
-		this.#input?.(data);
-	}
-	emitResize(columns: number, rows: number): void {
+	resize(columns: number, rows: number): void {
 		this.columns = columns;
 		this.rows = rows;
-		this.#resize?.();
-	}
-	emitAppearance(appearance: TerminalAppearance): void {
-		this.appearance = appearance;
-		this.#appearance?.(appearance);
-	}
-	emitFocus(focused: boolean): void {
-		this.#focus?.(focused);
+		this.emit("resize");
 	}
 }
 
 describe("daemon terminal bridge", () => {
-	test("forwards the real terminal byte stream and live capabilities in both directions", async () => {
+	test("probes, resizes and decodes input over the attached client's bytes, then restores raw mode", async () => {
 		const physical = new FakeTerminal();
 		const hosted = new HostedTerminal({
 			columns: physical.columns,
 			rows: physical.rows,
-			kittyProtocolActive: physical.kittyProtocolActive,
-			kittyEnableSequence: physical.kittyEnableSequence,
-			keyboardEnhancementEnterSequence: physical.keyboardEnhancementEnterSequence,
-			keyboardEnhancementExitSequence: physical.keyboardEnhancementExitSequence,
-			appearance: physical.appearance,
+			rawInput: true,
+			kittyProtocolActive: false,
+			kittyEnableSequence: null,
 		});
-		const focusStates: boolean[] = [];
-		const client = new ClientTerminalBridge(physical, {
-			onInput: data => hosted.input(data),
-			onResize: size => hosted.resize(size),
-			onAppearance: appearance => hosted.setAppearance(appearance),
-			onFocus: focused => {
-				focusStates.push(focused);
-				hosted.setFocus(focused);
+		const client = new ClientTerminalBridge(
+			{
+				onInput: data => hosted.input(data),
+				onResize: size => hosted.resize(size),
+				onDisconnect: () => {},
 			},
-		});
-		hosted.setOutput(data => client.output(data));
-
-		let input = "";
-		let resized = 0;
-		hosted.start(
-			data => {
-				input += data;
-			},
-			() => {
-				resized++;
-			},
+			physical,
+			physical,
 		);
+		const driver = createTerminalDriver(hosted.driverOptions);
+		hosted.setOutput(data => client.output(data));
 		client.start();
-
-		hosted.write("\x1b[32mOMP\x1b[0m");
-		physical.emitInput("/resume\r");
-		physical.emitResize(160, 50);
-		physical.emitAppearance("light");
-		physical.emitFocus(false);
-		physical.emitFocus(true);
-		await Promise.resolve();
-
-		expect(physical.writes).toContain("\x1b[32mOMP\x1b[0m");
-		expect(input).toBe("/resume\r");
-		expect(hosted.columns).toBe(160);
-		expect(hosted.rows).toBe(50);
-		expect(resized).toBe(1);
-		expect(hosted.appearance).toBe("light");
-		expect(focusStates).toEqual([false, true]);
+		try {
+			await driver.start();
+			expect(physical.isRaw).toBe(true);
+			expect(driver.capabilities.dark).toBe(false);
+			const keys: string[] = [];
+			const focus: boolean[] = [];
+			driver.onInput(event => {
+				if (event.type === "key" && event.key.text) keys.push(event.key.text);
+				if (event.type === "focus") focus.push(event.focused);
+			});
+			const bytes = Buffer.from("é");
+			physical.emit("data", bytes.subarray(0, 1));
+			physical.emit("data", bytes.subarray(1));
+			physical.emit("data", Buffer.from("\x1b[O\x1b[I"));
+			expect(keys).toEqual(["é"]);
+			expect(focus).toEqual([false, true]);
+			physical.resize(160, 50);
+			expect([driver.columns, driver.rows]).toEqual([160, 50]);
+		} finally {
+			await driver.stop();
+			hosted.setOutput(undefined);
+			client.stop();
+		}
+		expect(physical.isRaw).toBe(false);
+		expect(physical.writes.join("")).toContain("\x1b[?25h");
 	});
 	test("coalesces synchronous hosted output without losing pending bytes on detach", async () => {
 		const hosted = new HostedTerminal({

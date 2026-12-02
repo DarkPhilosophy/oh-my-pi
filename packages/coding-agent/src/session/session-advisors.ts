@@ -42,7 +42,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { extractHttpStatusFromError, logger, prompt } from "@oh-my-pi/pi-utils";
-import type { AdvisorConfig } from "@oh-my-pi/pi-tui/overlays/advisor-config";
+import type { AdvisorConfig } from "../advisor/advisor-config-types";
 import {
 	AdviseTool,
 	ADVISOR_DEFAULT_BUDGET_PER_UPDATE,
@@ -92,7 +92,7 @@ import { serviceTierForAllFamilies, serviceTierSettingToTier } from "../config/s
 import type { Settings } from "../config/settings";
 import { CursorExecHandlers, type CursorMcpResourceAdapter } from "../cursor";
 import { bridgeToolMap } from "../cursor-bridge-tools";
-import { estimateContextToolSchemaTokens } from "@oh-my-pi/pi-tui/status-line/context-usage";
+import { estimateContextToolSchemaTokens } from "./context-usage";
 import type { PlanModeState } from "../plan-mode/state";
 import advisorBoundaryGuidance from "../prompts/advisor/boundary-guidance.md" with { type: "text" };
 import advisorSystemPrompt from "../prompts/advisor/system.md" with { type: "text" };
@@ -104,7 +104,7 @@ import {
 	shouldDisableReasoning,
 	toReasoningEffort,
 	automaticThinkingLevel,
-} from "@oh-my-pi/pi-tui/thinking";
+} from "../thinking/levels";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ClientBridge } from "./client-bridge";
 import { resolveCompactionMethodOrder, resolveMethodSettings } from "./compaction-methods";
@@ -631,6 +631,7 @@ export interface AdvisorStatusOverviewEntry {
 	name: string;
 	status: AdvisorRuntimeStatus;
 	yielded: boolean;
+	reviewing: boolean;
 	backlog: number;
 	isPaused: boolean;
 }
@@ -1851,6 +1852,11 @@ export class SessionAdvisors {
 						`Advisor "${advisorName}" quota exhausted — pausing until reset.`,
 						"advisor",
 					);
+				},
+				notifyReviewStarted: () => {
+					void this.#host
+						.emitSessionEvent({ type: "advisor_review_started" })
+						.catch(err => logger.debug("advisor start notification failed", { err: String(err) }));
 				},
 				notifyIdle: () => {
 					// Repaint on every idle transition, streaming or not: the status
@@ -3409,15 +3415,13 @@ export class SessionAdvisors {
 	getAdvisorStatusOverview(): { configured: boolean; advisors: AdvisorStatusOverviewEntry[] } {
 		// Override stale map entries with live runtime status: failureNotified/quotaExhausted
 		// clear on reset() but #advisorStatuses lags until the next build.
-		const liveStatusBySlug = new Map<
-			string,
-			{ status: AdvisorRuntimeStatus; yielded: boolean; canReview: boolean; backlog: number; isPaused: boolean }
-		>();
+		const liveStatusBySlug = new Map<string, Omit<AdvisorStatusOverviewEntry, "name"> & { canReview: boolean }>();
 		for (const a of this.#advisors) {
 			liveStatusBySlug.set(a.slug, {
 				status: a.runtime.quotaExhausted ? "quota_exhausted" : a.runtime.failureNotified ? "error" : "running",
 				backlog: a.runtime.backlog,
 				yielded: a.runtime.yielded,
+				reviewing: a.runtime.reviewing,
 				canReview: !a.runtime.quotaExhausted && !a.runtime.halted && !a.runtime.disposed,
 				isPaused: a.agent.isPaused,
 			});
@@ -3428,6 +3432,7 @@ export class SessionAdvisors {
 				name,
 				status: live?.status ?? status,
 				backlog: live?.backlog ?? 0,
+				reviewing: live?.reviewing ?? false,
 				isPaused: live?.isPaused ?? false,
 				// The eye only closes after the primary itself has yielded: while it
 				// is streaming, an advisor that can still accept review work may

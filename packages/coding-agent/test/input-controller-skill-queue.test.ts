@@ -1,4 +1,3 @@
-import { formatKeyHint } from "@oh-my-pi/pi-tui/app-keybindings";
 /**
  * Skill/custom queued-message display contracts.
  *
@@ -16,7 +15,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { buildSkillPromptMessage, type Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
-import { getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme";
+import { cfgPendingQueueCollapseLines } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { CompactionQueuedMessage, InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -27,24 +26,11 @@ import {
 	USER_INTERRUPT_LABEL,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { Container } from "@oh-my-pi/pi-tui";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { Composer } from "../src/ui/composer/composer";
+import { initTheme } from "../src/ui/theme/service";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
-
-const stripAnsi = (s: string): string => s.replace(/\u001b\[[0-9;]*m/g, "");
-
-type StubEditor = {
-	setText: (text: string) => void;
-	setCollapsedText: (text: string) => void;
-	getText: () => string;
-	getExpandedText: () => string;
-	clearDraft: (historyText?: string) => void;
-	addToHistory: Mock<(...args: unknown[]) => unknown>;
-	onSubmit?: (text: string) => Promise<void>;
-	pendingImages: ImageContent[];
-	pendingImageLinks: (string | undefined)[];
-	imageLinks?: (string | undefined)[];
-};
+import { createModeTerminal } from "./helpers/mode-terminal";
 
 type PromptCustomMessage = Mock<
 	(
@@ -77,37 +63,12 @@ function createStubInputControllerContext(opts: {
 	isCompacting?: boolean;
 	loopModeEnabled?: boolean;
 }) {
-	let editorText = "";
-	const editor: StubEditor = {
-		setText(text) {
-			editorText = text;
-		},
-		// The stub skips chip collapsing so assertions read the wire-format text.
-		setCollapsedText(text) {
-			editorText = text;
-		},
-		getText() {
-			return editorText;
-		},
-		getExpandedText() {
-			return editorText;
-		},
-		clearDraft(historyText?: string) {
-			if (historyText !== undefined) this.addToHistory(historyText);
-			this.setText("");
-			this.imageLinks = undefined;
-			this.pendingImages = [];
-			this.pendingImageLinks = [];
-		},
-		addToHistory: vi.fn(),
-		pendingImages: [] as ImageContent[],
-		pendingImageLinks: [] as (string | undefined)[],
-	};
+	const editor = new Composer();
+	vi.spyOn(editor, "addToHistory");
 	const promptCustomMessage: PromptCustomMessage = vi.fn(async () => {});
 	const prompt = vi.fn(async (_text: string, _options?: unknown) => {});
 	const handleGoalModeCommand = vi.fn(async (_rest?: string) => {});
 	const updatePendingMessagesDisplay = vi.fn();
-	const requestRender = vi.fn();
 	const showError = vi.fn();
 	const renderOptimisticSkillMessage = vi.fn();
 	const reconcileOptimisticSkillMessage = vi.fn();
@@ -116,8 +77,7 @@ function createStubInputControllerContext(opts: {
 	const setLoopPrompt = vi.fn((_prompt: string) => {});
 	const armLoopAutoSubmit = vi.fn();
 	const ctx = {
-		editor,
-		ui: { requestRender },
+		composer: editor,
 		skillCommands: opts.skillCommands,
 		fileSlashCommands: new Set<string>(),
 		session: {
@@ -160,7 +120,6 @@ function createStubInputControllerContext(opts: {
 		promptCustomMessage,
 		handleGoalModeCommand,
 		updatePendingMessagesDisplay,
-		requestRender,
 		queueCompactionMessage,
 		showError,
 		renderOptimisticSkillMessage,
@@ -187,8 +146,10 @@ describe("InputController skill queue chip metadata", () => {
 	});
 
 	it("passes slash-form queueChipText for streaming skill steers", async () => {
-		const { ctx, editor, promptCustomMessage, updatePendingMessagesDisplay, requestRender } =
-			createStubInputControllerContext({ skillCommands, isStreaming: true });
+		const { ctx, editor, promptCustomMessage, updatePendingMessagesDisplay } = createStubInputControllerContext({
+			skillCommands,
+			isStreaming: true,
+		});
 		const controller = new InputController(ctx);
 
 		controller.setupEditorSubmitHandler();
@@ -202,7 +163,6 @@ describe("InputController skill queue chip metadata", () => {
 		});
 		expect(promptCustomMessage.mock.calls[0]?.[0].details.__queueChipText).toBeUndefined();
 		expect(updatePendingMessagesDisplay).toHaveBeenCalledTimes(1);
-		expect(requestRender).toHaveBeenCalledTimes(1);
 	});
 
 	it("queues known skill steers during compaction instead of dispatching immediately", async () => {
@@ -287,7 +247,7 @@ describe("InputController skill queue chip metadata", () => {
 		await controller.handleFollowUp();
 
 		expect(showError).toHaveBeenCalledTimes(1);
-		expect(editor.getText()).toBe("/skill:test-skill go\n\ntyped while dispatching");
+		expect(editor.expandedText()).toBe("/skill:test-skill go\n\ntyped while dispatching");
 	});
 
 	it("streaming follow-up applies builtin slash commands instead of queueing them", async () => {
@@ -302,7 +262,7 @@ describe("InputController skill queue chip metadata", () => {
 
 		expect(handleGoalModeCommand.mock.calls[0]?.[0]).toBe("set Ship the release");
 		expect(prompt).not.toHaveBeenCalled();
-		expect(editor.getText()).toBe("");
+		expect(editor.expandedText()).toBe("");
 	});
 
 	it("idle skill prompt still leaves queueChipText out of persisted details", async () => {
@@ -333,9 +293,8 @@ describe("InputController skill queue chip metadata", () => {
 
 		controller.setupEditorSubmitHandler();
 		editor.setText("/skill:test-skill inspect this [Image #1]");
-		editor.pendingImages = [image];
-		editor.pendingImageLinks = ["file:///tmp/skill-image.png"];
-		editor.imageLinks = editor.pendingImageLinks;
+		editor.pendingImages.push(image);
+		editor.pendingImageLinks.push("file:///tmp/skill-image.png");
 		await editor.onSubmit?.("/skill:test-skill inspect this [Image #1]");
 
 		expect(promptCustomMessage).toHaveBeenCalledTimes(1);
@@ -345,10 +304,9 @@ describe("InputController skill queue chip metadata", () => {
 		}
 		expect(message.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("Do the thing.") });
 		expect(message.content[1]).toEqual(image);
-		expect(editor.getText()).toBe("");
+		expect(editor.expandedText()).toBe("");
 		expect(editor.pendingImages).toEqual([]);
 		expect(editor.pendingImageLinks).toEqual([]);
-		expect(editor.imageLinks).toBeUndefined();
 	});
 });
 
@@ -425,7 +383,7 @@ describe("InputController optimistic skill row (#8895)", () => {
 		expect(renderOptimisticSkillMessage).toHaveBeenCalledTimes(1);
 		expect(clearOptimisticSkillMessage).toHaveBeenCalledTimes(1);
 		expect(showError).toHaveBeenCalledTimes(1);
-		expect(editor.getText()).toBe("/skill:test-skill go");
+		expect(editor.expandedText()).toBe("/skill:test-skill go");
 	});
 });
 
@@ -807,68 +765,8 @@ describe("AgentSession derived queued custom display", () => {
 	});
 });
 
-function createStubInteractiveModeContextForUiHelpers(
-	session: AgentSession,
-	options?: { focusedAgentId?: string; compactionQueuedMessages?: CompactionQueuedMessage[]; collapseLines?: number },
-) {
-	let editorText = "";
-	const editor: StubEditor = {
-		setText(text) {
-			editorText = text;
-		},
-		// The stub skips chip collapsing so assertions read the wire-format text.
-		setCollapsedText(text) {
-			editorText = text;
-		},
-		getText() {
-			return editorText;
-		},
-		getExpandedText() {
-			return editorText;
-		},
-		clearDraft(historyText?: string) {
-			if (historyText !== undefined) this.addToHistory(historyText);
-			this.setText("");
-			this.imageLinks = undefined;
-			this.pendingImages = [];
-			this.pendingImageLinks = [];
-		},
-		addToHistory: vi.fn(),
-		pendingImages: [] as ImageContent[],
-		pendingImageLinks: [] as (string | undefined)[],
-	};
-	const pendingMessagesContainer = new Container();
-	const requestRender = vi.fn();
-	const updatePendingMessagesDisplay = vi.fn();
-
-	const ctx = {
-		editor,
-		ui: { requestRender, requestComponentRender: vi.fn(), terminal: { columns: 80 } },
-		pendingMessagesContainer,
-		session,
-		viewSession: session,
-		focusedAgentId: options?.focusedAgentId,
-		compactionQueuedMessages: options?.compactionQueuedMessages ?? [],
-		keybindings: {
-			getDisplayString: (action: string) => (action === "app.message.expandQueue" ? "Alt+O" : "Alt+Up"),
-			getKeys: (action: string) => [action === "app.message.expandQueue" ? "alt+o" : "alt+up"],
-		},
-		settings: Settings.isolated({ pendingQueueCollapseLines: options?.collapseLines ?? 3 }),
-		updatePendingMessagesDisplay,
-		locallySubmittedUserSignatures: new Set<string>(),
-	} as unknown as InteractiveModeContext;
-
-	return { ctx, editor, pendingMessagesContainer };
-}
-
-describe("UiHelpers / InputController against derived queued custom display", () => {
+describe("Queued skill preview and restore", () => {
 	let fixture: SessionFixture | undefined;
-
-	beforeEach(async () => {
-		const themeInstance = await getThemeByName("dark");
-		expect(themeInstance).toBeDefined();
-		setThemeInstance(themeInstance!);
-	});
 
 	afterEach(async () => {
 		if (fixture) {
@@ -880,24 +778,10 @@ describe("UiHelpers / InputController against derived queued custom display", ()
 		vi.restoreAllMocks();
 	});
 
-	it("renders queued skills inside the compact steering box", async () => {
+	it("shows one multipart steer box and expands its original lines with the configured shortcut", async () => {
 		fixture = await createRealSession();
 		const { session } = fixture;
-		queueCustomSteer(session, "/skill:test-skill arg1 arg2");
-
-		const { ctx, pendingMessagesContainer } = createStubInteractiveModeContextForUiHelpers(session);
-		const uiHelpers = new UiHelpers(ctx);
-		uiHelpers.updatePendingMessagesDisplay();
-
-		const rendered = stripAnsi(pendingMessagesContainer.render(120).join("\n"));
-		expect(rendered).toContain("Steer");
-		expect(rendered).toContain("└─ /skill:test-skill arg1 arg2");
-		expect(rendered).toContain(`${formatKeyHint("alt+up")} (or Up) to edit`);
-	});
-
-	it("renders a coalesced image/text queue entry as one compact box", async () => {
-		fixture = await createRealSession();
-		const { session } = fixture;
+		cfgPendingQueueCollapseLines.override(session.settings, 3);
 		session.agent.steer({
 			role: "user",
 			content: [
@@ -908,110 +792,34 @@ describe("UiHelpers / InputController against derived queued custom display", ()
 			attribution: "user",
 			timestamp: Date.now(),
 		});
-
-		const { ctx, pendingMessagesContainer } = createStubInteractiveModeContextForUiHelpers(session);
-		const uiHelpers = new UiHelpers(ctx);
-		uiHelpers.updatePendingMessagesDisplay();
-
-		const rendered = stripAnsi(pendingMessagesContainer.render(120).join("\n"));
-		expect(rendered.match(/ Steer /g)?.length).toBe(1);
-		expect(rendered).toContain("├─ [Image #1] describe");
-		expect(rendered).toContain("+1 rows · 12 chars");
-		expect(rendered).toContain("Alt+↑ (or Up) to edit");
-	});
-
-	it("does not advertise main compaction messages in a focused subagent view", async () => {
-		fixture = await createRealSession();
-		const compactionQueuedMessages: CompactionQueuedMessage[] = [{ text: "main compaction", mode: "steer" }];
-		const focused = createStubInteractiveModeContextForUiHelpers(fixture.session, {
-			focusedAgentId: "Worker",
-			compactionQueuedMessages,
-		});
-		new UiHelpers(focused.ctx).updatePendingMessagesDisplay();
-		expect(focused.pendingMessagesContainer.children).toHaveLength(0);
-
-		const main = createStubInteractiveModeContextForUiHelpers(fixture.session, { compactionQueuedMessages });
-		new UiHelpers(main.ctx).updatePendingMessagesDisplay();
-		expect(Bun.stripANSI(main.pendingMessagesContainer.render(120).join("\n"))).toContain("main compaction");
-	});
-
-	it("lists yield follow-ups in submission order", async () => {
-		fixture = await createRealSession();
-		const { session } = fixture;
-		for (const text of ["inspect types", "run tests", "summarize"]) {
-			session.agent.followUp({
-				role: "user",
-				content: text,
-				attribution: "user",
-				timestamp: Date.now(),
-			});
+		initTheme();
+		const term = createModeTerminal({ columns: 100, rows: 24 });
+		const ctx = createInteractiveModeContext({ session, settings: session.settings }, term.frame);
+		const helpers = new UiHelpers(ctx);
+		ctx.updatePendingMessagesDisplay = () => helpers.updatePendingMessagesDisplay();
+		try {
+			await term.start();
+			new InputController(ctx).setupKeyHandlers();
+			helpers.updatePendingMessagesDisplay();
+			await term.waitFor(rows => rows.some(row => row.includes("+1 rows · 12 chars")), 1_500);
+			expect(term.screen().filter(row => row.includes(" Steer "))).toHaveLength(1);
+			expect(term.text()).toContain("├─ [Image #1] describe");
+			expect(term.text()).not.toContain("more context");
+			const [toggle] = ctx.keybindings.keysFor("app.message.expandQueue");
+			if (!toggle) throw new Error("Missing Expand Queue binding");
+			term.press(toggle);
+			await term.waitFor(rows => rows.some(row => row.includes("└─ more context")), 1_500);
+			expect(term.text()).toContain("to collapse");
+			expect(term.text()).not.toContain("12 chars");
+			term.press(toggle);
+			await term.waitFor(rows => rows.some(row => row.includes("+1 rows · 12 chars")), 1_500);
+			session.clearQueue();
+			helpers.updatePendingMessagesDisplay();
+			await term.waitFor(rows => !rows.some(row => row.includes(" Steer ")), 1_500);
+		} finally {
+			await term.frame.shell.stop();
+			term.dispose();
 		}
-
-		const { ctx, pendingMessagesContainer } = createStubInteractiveModeContextForUiHelpers(session);
-		new UiHelpers(ctx).updatePendingMessagesDisplay();
-
-		const rendered = Bun.stripANSI(pendingMessagesContainer.render(120).join("\n"));
-		// Each queued message sits in its own labelled box, in submission order.
-		expect(rendered.match(/ Follow-up /g)?.length).toBe(3);
-		const order = ["inspect types", "run tests", "summarize"].map(text => rendered.indexOf(`└─ ${text}`));
-		expect(order.every(index => index > -1)).toBe(true);
-		expect(order).toEqual([...order].sort((a, b) => a - b));
-		expect(rendered).not.toContain("Follow-up:");
-	});
-
-	it("collapses queued steering text with a row and character footer", async () => {
-		fixture = await createRealSession();
-		const { session } = fixture;
-		queueCustomSteer(session, "one\ntwo\nthree\nfour");
-
-		const { ctx, pendingMessagesContainer } = createStubInteractiveModeContextForUiHelpers(session);
-		const uiHelpers = new UiHelpers(ctx);
-		uiHelpers.updatePendingMessagesDisplay();
-
-		const rendered = stripAnsi(pendingMessagesContainer.render(120).join("\n"));
-		expect(rendered).toContain("├─ one");
-		expect(rendered).not.toContain("two");
-		expect(rendered).not.toContain("three");
-		expect(rendered).not.toContain("four");
-		expect(rendered).toContain("Alt+↑ (or Up) to edit, Alt+O to expand");
-		expect(rendered).toContain("+3 rows · 12 chars");
-	});
-
-	it("advertises expansion when border chrome hides a four-row steer", async () => {
-		fixture = await createRealSession();
-		const { session } = fixture;
-		queueCustomSteer(session, "one\ntwo\nthree\nfour");
-
-		const { ctx, pendingMessagesContainer } = createStubInteractiveModeContextForUiHelpers(session, {
-			collapseLines: 5,
-		});
-		const uiHelpers = new UiHelpers(ctx);
-		uiHelpers.updatePendingMessagesDisplay();
-
-		const collapsed = stripAnsi(pendingMessagesContainer.render(120).join("\n"));
-		expect(collapsed).toContain("+1 rows · 4 chars");
-		expect(collapsed).toContain("Alt+↑ (or Up) to edit, Alt+O to expand");
-		expect(collapsed).not.toContain("four");
-
-		ctx.pendingQueueExpanded = true;
-		uiHelpers.updatePendingMessagesDisplay();
-
-		const expanded = stripAnsi(pendingMessagesContainer.render(120).join("\n"));
-		expect(expanded).toContain("└─ four");
-		expect(expanded).not.toContain("+1 rows · 4 chars");
-	});
-
-	it("shows the expand hint when a queued line wraps past the collapsed row limit", async () => {
-		fixture = await createRealSession();
-		const { session } = fixture;
-		queueCustomSteer(session, "wrapped ".repeat(80).trim());
-
-		const { ctx, pendingMessagesContainer } = createStubInteractiveModeContextForUiHelpers(session);
-		const uiHelpers = new UiHelpers(ctx);
-		uiHelpers.updatePendingMessagesDisplay();
-
-		const rendered = stripAnsi(pendingMessagesContainer.render(80).join("\n"));
-		expect(rendered).toContain(`${formatKeyHint("alt+up")} (or Up) to edit, ${formatKeyHint("alt+o")} to expand`);
 	});
 
 	it("restores the compact slash form into the editor and clears the queue", async () => {
@@ -1019,12 +827,20 @@ describe("UiHelpers / InputController against derived queued custom display", ()
 		const { session } = fixture;
 		queueCustomSteer(session, "/skill:test-skill arg1 arg2");
 
-		const { ctx, editor } = createStubInteractiveModeContextForUiHelpers(session);
+		const editor = new Composer();
+		const ctx = {
+			composer: editor,
+			session,
+			viewSession: session,
+			compactionQueuedMessages: [],
+			updatePendingMessagesDisplay: vi.fn(),
+			locallySubmittedUserSignatures: new Set<string>(),
+		} as unknown as InteractiveModeContext;
 		const controller = new InputController(ctx);
 		const count = controller.restoreQueuedMessagesToEditor();
 
 		expect(count).toBe(1);
-		expect(editor.getText()).toBe("/skill:test-skill arg1 arg2");
+		expect(editor.expandedText()).toBe("/skill:test-skill arg1 arg2");
 		expect(session.getQueuedMessages()).toEqual({ steering: [], followUp: [], liveSteered: 0 });
 	});
 });

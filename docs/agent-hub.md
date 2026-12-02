@@ -83,9 +83,9 @@ Contexts without a local focusable session use the Hub's full-screen transcript 
 
 ## Pinned jump list and click to focus
 
-While subagents run, a pinned `Subagents` block above the editor lists every live agent — sync task calls and detached background spawns alike.
+In text terminals, the pinned `Subagents` block above the editor lists live detached agents. Synchronous task and Eval agents show their progress inline instead.
 
-The list stays short: it shows a few rows plus an expander (`display.pinnedAgents: collapsed`, the default), lists everything (`full`), or hides entirely (`off`). Clicking the expander toggles between the two while `tui.mouse` is on.
+The list shows up to eight agents and an expander (`display.pinnedAgents: collapsed`, the default), lists every detached agent (`full`), or hides entirely (`off`). Clicking the expander toggles between collapsed and full while `tui.mouse` is on.
 
 Set `display.subagentLivePreview: true` to add a second line under each row showing what that agent is doing: its current tool call (or, between calls, the most recent one) with a one-line detail, plus the elapsed time once a call runs longer than five seconds. Off by default.
 

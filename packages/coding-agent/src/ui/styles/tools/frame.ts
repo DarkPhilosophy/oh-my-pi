@@ -1,0 +1,462 @@
+/**
+ * Shared pieces of the `omp.tool.*` terminal looks: the rounded frame with a
+ * head in its top edge, labelled section dividers and a footer in its bottom
+ * edge; status glyphs (spinner while running); the expand hints collapsed
+ * bodies end with.
+ */
+import type { UiNode } from "@oh-my-pi/pi-tui";
+import type { PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { spinnerFrame } from "@oh-my-pi/pi-tui/term/painters/spinner";
+import { padTo, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { pluralize } from "@oh-my-pi/pi-utils";
+import type { RunState } from "../../tools/run";
+import { type ToolProps, toolProps } from "./look";
+
+/** The run of rule glyphs before a head, a section label or a footer. */
+const LEAD = 3;
+
+/** Cells a framed row gives its content (`│ ` … ` │`). */
+export function frameInner(width: number): number {
+	return Math.max(0, width - 4);
+}
+
+interface FrameTone {
+	readonly border?: string;
+	readonly bg?: string;
+}
+
+/** One part of a frame: a divider (with `label`, or plain when `separator`) above its lines. */
+export interface FrameSection {
+	readonly label?: string;
+	/** Optional right-aligned link or action; omitted if it cannot fit whole. */
+	readonly action?: string;
+	/** Draw a plain divider above an unlabelled section (never above the first). */
+	readonly separator?: boolean;
+	readonly lines: readonly string[];
+	/** A tag per line (in step with `lines`): the rows it draws carry it (see {@link frameRows}). */
+	readonly tags?: readonly (string | undefined)[];
+	/** Override the frame colors from this section's divider through its body. */
+	readonly tone?: FrameTone;
+}
+
+export interface StageWidths {
+	readonly sourceWidth?: number;
+	readonly liveWidth?: number;
+	/** A source already in scrollback cannot expand to straighten the output divider. */
+	readonly keepSourceWidth?: boolean;
+}
+
+/** What a frame draws (all styled strings). */
+export interface FrameSpec {
+	/** Text in the top edge. */
+	readonly head?: string;
+	readonly sections: readonly FrameSection[];
+	/** Text in the bottom edge (wrapped above it when it does not fit). */
+	readonly foot?: string;
+	readonly footAction?: string;
+	readonly footTone?: FrameTone;
+	/** Size the source (the first section) independently of the changing result below it. */
+	readonly stage?: StageWidths;
+	/** Use a compact frame when the complete one-stage card is comfortably narrower than the row. */
+	readonly fitToContent?: boolean;
+	/** Border color key (default `dim`). */
+	readonly border?: string;
+	/** Background key filling every row. */
+	readonly bg?: string;
+	/** The tag whose rows draw on the hover band (`selectedBg`) instead of `bg`. */
+	readonly band?: string;
+}
+
+/** Fit a caption and an optional complete action between the frame's glyphs. */
+function edgeWidth(text: string | undefined, action?: string, hasLeft = true): number {
+	return LEAD + (hasLeft ? 2 : 1) + (text ? visibleWidth(text) + 2 : 0) + (action ? visibleWidth(action) + 3 : 0);
+}
+
+function bodyWidth(sections: readonly FrameSection[]): number {
+	let width = 4;
+	for (const section of sections)
+		for (const line of section.lines)
+			for (const part of line.split("\n")) width = Math.max(width, visibleWidth(part.trimEnd()) + 4);
+	return width;
+}
+
+/** An edge row: `left───` + ` text ` (cut to fit) + rule fill + `right`. */
+export function edgeRow(
+	theme: Theme,
+	width: number,
+	left: string,
+	right: string,
+	text: string | undefined,
+	border = "dim",
+	action?: string,
+): string {
+	const line = theme.symbols.box.horizontal;
+	const lead = `${left}${line.repeat(Math.min(LEAD, Math.max(0, width - visibleWidth(left) - visibleWidth(right))))}`;
+	const leadWidth = visibleWidth(lead);
+	const rightWidth = visibleWidth(right);
+	const room = Math.max(0, width - leadWidth - rightWidth);
+	const label = text ? truncate(` ${text} `, room) : "";
+	const chip = action ? ` ${action} ${line}` : "";
+	const leftOver = room - visibleWidth(label);
+	const actionWidth = visibleWidth(chip);
+	const shown = actionWidth <= leftOver ? chip : "";
+	const fill = Math.max(0, leftOver - (shown ? actionWidth : 0));
+	return `${theme.fg(border, lead)}${label}${theme.fg(border, line.repeat(fill))}${shown ? ` ${action} ${theme.fg(border, line)}` : ""}${theme.fg(border, right)}`;
+}
+
+/** A content row: `│ ` + row padded to the inner width + ` │`. */
+export function frameRow(theme: Theme, width: number, row: string, border = "dim"): string {
+	const v = theme.fg(border, theme.symbols.box.vertical);
+	return `${v} ${padTo(row, frameInner(width))} ${v}`;
+}
+
+/** A row filled with a background that survives the row's own resets. */
+function fillRow(theme: Theme, key: string | undefined, row: string, width: number): string {
+	const padded = padTo(row, width);
+	if (!key) return padded;
+	const fill = (theme as { bgFill?: (color: string, text: string) => string }).bgFill;
+	return fill ? fill.call(theme, key, padded) : theme.bg(key, padded);
+}
+
+/** The rows of a rounded frame: lines wrap at the inner width. */
+export function frameRows(theme: Theme, width: number, spec: FrameSpec, rowTags?: (string | undefined)[]): string[] {
+	return paintFrame(theme, width, spec, rowTags).rows;
+}
+
+/** Render the frame and identify the prefix before its output divider. */
+export function paintFrame(
+	theme: Theme,
+	width: number,
+	spec: FrameSpec,
+	rowTags?: (string | undefined)[],
+): { rows: string[]; sourceRows: number; sourceWidth: number; liveWidth: number } {
+	const box = theme.symbols.box;
+	const baseBorder = spec.border ?? "dim";
+	const split = spec.stage ? spec.sections[1] : undefined;
+	let sourceWidth = width;
+	if (spec.stage) {
+		const source = spec.sections[0];
+		sourceWidth = Math.min(width, Math.max(source ? bodyWidth([source]) : 0, edgeWidth(spec.head), spec.stage.sourceWidth ?? 0));
+	} else if (spec.fitToContent) {
+		let natural = Math.max(bodyWidth(spec.sections), edgeWidth(spec.head), edgeWidth(spec.foot, spec.footAction));
+		for (const section of spec.sections) natural = Math.max(natural, edgeWidth(section.label, section.action));
+		if (natural < width * 0.6) sourceWidth = natural;
+	}
+	let liveWidth = 0;
+	let labelOnLeft = false;
+	let actionOnLeft = false;
+	let dividerInBody = false;
+	if (split) {
+		const { label, action } = split;
+		const fullEdge = edgeWidth(label, action);
+		labelOnLeft = edgeWidth(label) <= sourceWidth;
+		actionOnLeft = labelOnLeft && fullEdge <= sourceWidth;
+		const needsRight = (!labelOnLeft && label) || (!actionOnLeft && action);
+		const rightWidth = needsRight
+			? edgeWidth(labelOnLeft ? undefined : label, actionOnLeft ? undefined : action, false)
+			: 0;
+		dividerInBody = sourceWidth + rightWidth > width;
+		liveWidth = Math.min(
+			width,
+			Math.max(
+				sourceWidth + (dividerInBody ? 0 : rightWidth),
+				fullEdge,
+				edgeWidth(spec.foot, spec.footAction),
+				bodyWidth(spec.sections.slice(1)),
+				spec.stage?.liveWidth ?? 0,
+			),
+		);
+		// If there is no room for a proper step beside the source, prefer one straight
+		// divider carrying the caption and copy link. Decide at the first split, not
+		// when the output eventually fills the last column.
+		if (
+			action &&
+			!spec.stage?.keepSourceWidth &&
+			sourceWidth + edgeWidth(labelOnLeft ? undefined : label, action, false) > width &&
+			fullEdge <= width
+		) {
+			sourceWidth = width;
+			liveWidth = width;
+		}
+	}
+	let rowWidth = sourceWidth;
+	let sourceRows = 0;
+	const rows: string[] = [];
+	let border = baseBorder;
+	let bg = spec.bg;
+	let tag: string | undefined;
+	const push = (row: string): void => {
+		rows.push(
+			fillRow(
+				theme,
+				spec.band !== undefined && tag === spec.band ? "selectedBg" : bg,
+				truncate(row, rowWidth, ""),
+				rowWidth,
+			),
+		);
+		rowTags?.push(tag);
+	};
+	const tone = (value: FrameTone | undefined): void => {
+		border = value?.border ?? baseBorder;
+		bg = value ? value.bg : spec.bg;
+	};
+	push(edgeRow(theme, rowWidth, box.topLeft, box.topRight, spec.head, border));
+	const content = (line: string): void => {
+		const wrapped = wrap(line.trimEnd(), Math.max(1, frameInner(rowWidth)));
+		for (const part of wrapped.length > 0 ? wrapped : [""]) push(frameRow(theme, rowWidth, part, border));
+	};
+	spec.sections.forEach((section, index) => {
+		tag = undefined;
+		tone(section.tone);
+		if (split && index === 1) {
+			sourceRows = rows.length;
+			rowWidth = liveWidth;
+			if (liveWidth === sourceWidth) {
+				push(edgeRow(theme, rowWidth, box.teeRight, box.teeLeft, section.label, border, section.action));
+			} else {
+				const left = edgeRow(
+					theme,
+					sourceWidth,
+					box.teeRight,
+					box.teeUp,
+					labelOnLeft ? section.label : undefined,
+					border,
+					actionOnLeft ? section.action : undefined,
+				);
+				const right = edgeRow(
+					theme,
+					liveWidth - sourceWidth,
+					"",
+					box.topRight,
+					dividerInBody || labelOnLeft ? undefined : section.label,
+					border,
+					dividerInBody || actionOnLeft ? undefined : section.action,
+				);
+				push(left + right);
+				if (dividerInBody) {
+					const label = labelOnLeft ? undefined : section.label;
+					const action = actionOnLeft ? undefined : section.action;
+					const gap = frameInner(rowWidth) - visibleWidth(label ?? "") - visibleWidth(action ?? "");
+					if (action && gap >= (label ? 1 : 0)) content(`${label ?? ""}${" ".repeat(gap)}${action}`);
+					else if (label) content(label);
+				}
+			}
+		} else if (section.label) {
+			push(edgeRow(theme, rowWidth, box.teeRight, box.teeLeft, section.label, border, section.action));
+		} else if (section.separator && index > 0) {
+			push(edgeRow(theme, rowWidth, box.teeRight, box.teeLeft, undefined, border));
+		}
+		section.lines.forEach((line, at) => {
+			tag = section.tags?.[at];
+			for (const part of line.split("\n")) content(part);
+		});
+		tag = undefined;
+	});
+	if (!split) sourceRows = rows.length;
+	const foot = spec.foot;
+	tone(spec.footTone);
+	const footFits = foot === undefined || edgeWidth(foot) <= rowWidth;
+	if (foot !== undefined && !footFits)
+		for (const wrapped of wrap(foot, Math.max(1, frameInner(rowWidth))))
+			push(frameRow(theme, rowWidth, wrapped, border));
+	push(edgeRow(theme, rowWidth, box.bottomLeft, box.bottomRight, footFits ? foot : undefined, border, spec.footAction));
+	return { rows, sourceRows, sourceWidth, liveWidth };
+}
+
+/** `⟦⌃O: Expand⟧`, dim. */
+export function expandHint(theme: Theme): string {
+	return theme.fg("dim", bracketed(theme, "⌃O: Expand"));
+}
+
+/** `… N more lines ⟦⌃O: Expand⟧`, dim. */
+export function moreLinesHint(theme: Theme, hidden: number): string {
+	return `${theme.fg("dim", `… ${hidden} more lines `)}${expandHint(theme)}`;
+}
+
+/** The status spinner frame at the terminal clock; reduced motion draws the pending glyph. */
+export function spinnerGlyph(cx: PaintContext): string {
+	const theme = cx.theme;
+	return (cx.reduceMotion ? "" : spinnerFrame(cx)) || theme.fg("muted", theme.symbols.symbol("status.pending"));
+}
+
+/** Whether the tool is still working (its head animates). */
+export function isActive(props: ToolProps): boolean {
+	return props.status === "pending" || props.status === "running";
+}
+
+/** The head glyph of a tool: spinner while active, else a status glyph in its color. */
+export function statusGlyph(node: UiNode, cx: PaintContext): string {
+	const props = toolProps(node);
+	const theme = cx.theme;
+	if (isActive(props)) return spinnerGlyph(cx);
+	if (props.tone === "info") return theme.fg("accent", theme.symbols.symbol("status.info"));
+	switch (props.status) {
+		case "error":
+			return theme.fg("error", theme.symbols.symbol("status.error"));
+		case "cancelled":
+			return theme.fg("muted", theme.symbols.symbol("status.pending"));
+		default:
+			return theme.fg("success", theme.symbols.symbol("status.success"));
+	}
+}
+
+/** Ms a running tool has been running at the terminal clock (its `age` when no start time is known). */
+export function runningMs(props: ToolProps, cx: PaintContext): number {
+	const startedAt = props.term?.startedAt;
+	return startedAt === undefined ? (props.age ?? 0) : Math.max(0, cx.now() - startedAt);
+}
+
+/** A one-row status header: glyph, title, `: description`, `⟦badge⟧`, dim ` · `-joined meta. */
+export interface StatusLine {
+	readonly glyph?: string;
+	readonly title: string;
+	/** Title color (default `accent`). */
+	readonly titleColor?: string;
+	readonly description?: string;
+	readonly badge?: { readonly label: string; readonly color: string };
+	readonly meta?: readonly string[];
+}
+
+/** Newlines flattened so a header stays one row. */
+function headerText(text: string): string {
+	return text.replace(/\r\n?|\n/g, " ");
+}
+
+/** The styled status header row. */
+export function statusLine(theme: Theme, line: StatusLine): string {
+	const title = theme.fg(line.titleColor ?? "accent", headerText(line.title));
+	let out = line.glyph ? `${line.glyph} ${title}` : title;
+	if (line.description) out += `: ${theme.fg("muted", headerText(line.description))}`;
+	if (line.badge) {
+		const left = theme.symbols.symbol("format.bracketLeft");
+		const right = theme.symbols.symbol("format.bracketRight");
+		out += ` ${theme.fg(line.badge.color, `${left}${headerText(line.badge.label)}${right}`)}`;
+	}
+	const meta = (line.meta ?? []).map(headerText).filter(part => part.trim().length > 0);
+	if (meta.length > 0) out += ` ${theme.fg("dim", meta.join(theme.symbols.symbol("sep.dot")))}`;
+	return out;
+}
+
+/** A status glyph by name, styled as tool headers draw it (`running` is the spinner). */
+export function statusIcon(
+	cx: PaintContext,
+	icon: "success" | "error" | "warning" | "info" | "pending" | "running" | "aborted",
+): string {
+	const theme = cx.theme;
+	const symbol = (key: string, color: string): string => theme.fg(color, theme.symbols.symbol(key));
+	switch (icon) {
+		case "success":
+			return symbol("status.success", "success");
+		case "error":
+			return symbol("status.error", "error");
+		case "warning":
+			return symbol("status.warning", "warning");
+		case "info":
+			return symbol("status.info", "accent");
+		case "pending":
+			return symbol("status.pending", "muted");
+		case "aborted":
+			return symbol("status.aborted", "error");
+		case "running":
+			// Reduced motion stills the spinner to the running glyph.
+			return cx.reduceMotion ? symbol("status.running", "accent") : spinnerGlyph(cx);
+	}
+}
+
+/** A stable Output divider; only the running stage follows the spinner clock. */
+export function outputStageLabel(cx: PaintContext, stage?: RunState): string {
+	const theme = cx.theme;
+	const output = theme.fg("toolTitle", "Output");
+	if (!stage) return output;
+	const dot = theme.symbols.symbol("sep.dot");
+	switch (stage) {
+		case "running":
+			return `${output}${dot}${statusIcon(cx, "running")} Running`;
+		case "background":
+			return `${output}${dot}${theme.fg("muted", "Backgrounded")}`;
+		case "done":
+			return `${output}${dot}${statusIcon(cx, "success")}`;
+		case "failed":
+			return `${output}${dot}${statusIcon(cx, "error")} failed`;
+		case "timed-out":
+			return `${output}${dot}${statusIcon(cx, "warning")} timed out`;
+		case "cancelled":
+			return `${output}${dot}${statusIcon(cx, "aborted")} Cancelled`;
+	}
+}
+
+/**
+ * A collapsed shell command: keep its first row and the streaming tail within
+ * `max` rows. The omission marker is one row even at a narrow viewport width.
+ */
+export function capCommandLines(theme: Theme, lines: readonly string[], max: number, width: number): string[] {
+	if (lines.length <= max) return [...lines];
+	const head = max >= 3 ? lines.slice(0, 1) : [];
+	const tail = Math.max(0, max - head.length - 1);
+	const shown = head.length + tail;
+	const marker = `${formatEarlierLines(lines.length - shown, shown)} ${bracketed(theme, "⌃O: Expand")}`;
+	return [...head, theme.fg("dim", truncate(marker, Math.max(1, width))), ...(tail ? lines.slice(-tail) : [])];
+}
+
+/** Counts for the portion hidden above and kept in a tail preview. */
+export function formatEarlierLines(hidden: number, shown: number): string {
+	return `… (${hidden} earlier ${pluralize("line", hidden)}, showing ${shown} of ${hidden + shown})`;
+}
+
+/**
+ * The tail of an output pane at `width`: lines wrapped, the last `limit`
+ * rows kept under a dim `… (N earlier lines, showing S of T) ⟦⌃O: Expand⟧`.
+ */
+export function tailRows(theme: Theme, lines: readonly string[], limit: number, width: number): string[] {
+	const rows: string[] = [];
+	for (const line of lines) {
+		const wrapped = wrap(line, Math.max(1, width));
+		rows.push(...(wrapped.length > 0 ? wrapped : [""]));
+	}
+	if (rows.length <= limit) return rows;
+	const shown = limit <= 0 ? [] : rows.slice(rows.length - limit);
+	const hidden = rows.length - shown.length;
+	const marker = `${formatEarlierLines(hidden, shown.length)} ${bracketed(theme, "⌃O: Expand")}`;
+	return [theme.fg("dim", truncate(marker, Math.max(0, width))), ...shown];
+}
+
+/** `⟦text⟧` with the theme's brackets. */
+export function bracketed(theme: Theme, text: string): string {
+	return `${theme.symbols.symbol("format.bracketLeft")}${text}${theme.symbols.symbol("format.bracketRight")}`;
+}
+
+/** Collapsed command/code previews show at most this many rows (the viewport tail window). */
+export const PREVIEW_WINDOW_ROWS = 20;
+
+/** Room for tool content after the editor, status and other card sections. */
+export function viewportBodyRows(cx: PaintContext): number {
+	return cx.viewportRows === undefined ? PREVIEW_WINDOW_ROWS : cx.viewportRows - 20;
+}
+
+/** Short tail window for mutable command, code and diff previews. */
+export function viewportPreviewRows(cx: PaintContext, ceiling = 16): number {
+	return Math.min(ceiling, Math.max(6, viewportBodyRows(cx)));
+}
+
+/** `content` wrapped beside `prefix` (first row) and `continuation` (later rows). */
+export function hangingWrap(prefix: string, continuation: string, content: string, width: number): string[] {
+	const lead = Math.max(visibleWidth(prefix), visibleWidth(continuation));
+	if (width <= lead) return wrap(prefix + content, width);
+	return wrap(content, width - lead).map((row, index) => `${index === 0 ? prefix : continuation}${row}`);
+}
+
+/** `lines` capped at `limit` under a dim `… N more lines` row (indented). */
+export function capMoreLines(theme: Theme, lines: readonly string[], limit: number, indent: string): string[] {
+	if (lines.length <= limit) return [...lines];
+	const hidden = lines.length - limit;
+	return [
+		...lines.slice(0, limit),
+		`${indent}${theme.fg("dim", `… ${hidden} more ${hidden === 1 ? "line" : "lines"}`)}`,
+	];
+}
+
+/** Background of a framed card's tint by outcome. */
+export function outcomeBg(outcome: "pending" | "running" | "success" | "warning" | "error"): string {
+	return outcome === "success" ? "toolSuccessBg" : outcome === "error" ? "toolErrorBg" : "toolPendingBg";
+}

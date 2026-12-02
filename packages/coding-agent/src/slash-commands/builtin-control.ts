@@ -1,4 +1,3 @@
-import { type PauseWorkStatus, runPauseScreen } from "@oh-my-pi/pi-tui/overlays/pause-screen";
 import { AgentRegistry } from "../registry/agent-registry";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
@@ -9,6 +8,13 @@ import { clearSubmittedText } from "./helpers/draft";
 import { shutdownHandlerTui } from "./builtin-lifecycle";
 import { commandConsumed, errorMessage, usage } from "./helpers/parse";
 import type { SlashCommandSpec } from "./types";
+import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
+import { signal } from "@oh-my-pi/pi-tui";
+import type { InteractiveModeContext } from "../modes/types";
+import { formatCoarseDuration } from "../modes/view-model/chrome/format";
+import type { PauseWorkStatus } from "../modes/view-model/overlays/pause-screen";
+import { presentFullscreen } from "../ui/apps/fullscreen";
+import { PAUSE_SHEET, PauseScreen } from "../ui/overlays/panels/pause-screen";
 
 const RENDER_USAGE_HINT = `[all|${Object.keys(RENDER_SCENARIOS)
 	.filter(name => name !== "all")
@@ -71,6 +77,44 @@ function pauseWorkStatus(root: AgentSession): PauseWorkStatus {
 	return { unsettledTurns, unfinishedJobs };
 }
 
+/** How often the pause screen re-reads outstanding work. */
+const PAUSE_WORK_POLL_MS = 1_000;
+
+/**
+ * Engage the global pause gate and hold the fullscreen pause screen until the
+ * user resumes. No-op when the gate is already engaged. Always releases the
+ * gate on the way out (including teardown throws) — a leaked pause would
+ * freeze every agent in the process with no UI left to release it.
+ */
+async function runPauseScreen(ctx: InteractiveModeContext): Promise<void> {
+	if (!agentPauseGate.pause()) return;
+	try {
+		const startedAt = Date.now();
+		const work = signal(pauseWorkStatus(ctx.session), {
+			equals: (a, b) => a.unsettledTurns === b.unsettledTurns && a.unfinishedJobs === b.unfinishedJobs,
+		});
+		const timer = setInterval(() => work.set(pauseWorkStatus(ctx.session)), PAUSE_WORK_POLL_MS);
+		const resumed = Promise.withResolvers<void>();
+		await presentFullscreen(ctx.shell, () => ({
+			view: () =>
+				PauseScreen({
+					sessionName: ctx.sessionName,
+					since: () => startedAt,
+					work,
+					onResume: () => resumed.resolve(),
+				}),
+			sheet: PAUSE_SHEET,
+			done: resumed.promise,
+			dispose: () => clearInterval(timer),
+		}));
+	} finally {
+		const heldMs = agentPauseGate.resume();
+		if (heldMs !== undefined) {
+			ctx.showStatus(`Resumed after ${formatCoarseDuration(heldMs)} — agents are running again.`);
+		}
+	}
+}
+
 export const BUILTIN_CONTROL_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "render",
@@ -79,8 +123,9 @@ export const BUILTIN_CONTROL_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			"Exercise streaming Markdown, large edits, edit failures, advisor display, and interactive cards without tokens",
 		allowArgs: true,
 		inlineHint: RENDER_USAGE_HINT,
-		handleTui: async (command, { ctx }) => {
-			ctx.editor.setText("");
+		handleTui: async (command, runtime) => {
+			const { ctx } = runtime;
+			clearSubmittedText(runtime);
 			try {
 				await ctx.session.runRenderTest(parseRenderTestArgs(command.args), ctx.getToolUIContext());
 			} catch (error) {
@@ -162,8 +207,7 @@ export const BUILTIN_CONTROL_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		description: "Freeze all agents (main, subagents, advisor) until resumed",
 		handleTui: async (_command, runtime) => {
 			clearSubmittedText(runtime);
-			const ctx = runtime.ctx;
-			await runPauseScreen(ctx, { getWorkStatus: () => pauseWorkStatus(ctx.session) });
+			await runPauseScreen(runtime.ctx);
 		},
 	},
 	{

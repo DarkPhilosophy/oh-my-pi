@@ -13,19 +13,16 @@
  *     sharing an email address.
  */
 
-import { beforeAll, describe, expect, it } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import { stripVTControlCharacters } from "node:util";
 import type { UsageReport } from "@oh-my-pi/pi-ai";
 import { renderUsageReports } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
-import { initTheme, theme } from "@oh-my-pi/pi-tui/theme";
-import { loadTheme } from "@oh-my-pi/pi-tui/theme/loader";
-import { renderFractionBar } from "@oh-my-pi/pi-tui/overlays/usage-bar";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { renderFractionBar } from "../src/modes/view-model/overlays/usage-bar";
 
 const HOUR = 3_600_000;
 
-beforeAll(async () => {
-	await initTheme();
-});
+const theme = loadThemeSync("dark");
 
 function limit(label: string, windowId: string, durationMs: number, frac: number, notes?: string[]) {
 	return {
@@ -137,8 +134,8 @@ describe("renderUsageReports (#3268 TUI aggregate)", () => {
 
 		const text = stripVTControlCharacters(renderUsageReports(reports, theme, Date.now(), 120));
 
-		expect(text).toContain(theme.status.info);
-		expect(text).not.toContain(theme.status.pending);
+		expect(text).toContain(theme.symbols.symbol("status.info"));
+		expect(text).not.toContain(theme.symbols.symbol("status.pending"));
 		expect(text).toContain("$123.45 used");
 		expect(text).not.toContain("1 accts");
 	});
@@ -173,7 +170,7 @@ describe("renderUsageReports (#3268 TUI aggregate)", () => {
 
 		const text = stripVTControlCharacters(renderUsageReports(reports, theme, Date.now(), 160));
 
-		expect(text).toContain(theme.status.success);
+		expect(text).toContain(theme.symbols.symbol("status.success"));
 		expect(text).toContain("$123.45 used");
 		expect(text).toContain("2 accts");
 	});
@@ -358,8 +355,8 @@ describe("renderUsageReports terminal width", () => {
 		expect(barLine(0.2)?.indexOf("80% free")).toBeGreaterThan(barLine(0.8)?.indexOf("20% free") ?? Number.MAX_VALUE);
 	});
 
-	it("uses a gradual red-to-green fill and lets the boundary cross the label only near exhaustion", async () => {
-		const truecolorTheme = await loadTheme("dark", { mode: "truecolor" });
+	it("uses a gradual red-to-green fill and lets the boundary cross the label only near exhaustion", () => {
+		const truecolorTheme = loadThemeSync("dark", { depth: "truecolor" });
 		const renderBarLine = (usedFraction: number) => {
 			const reports = [
 				report("anthropic", "account@example.test", [limit("Claude 7 Day", "weekly", 7 * 24 * HOUR, usedFraction)]),
@@ -403,8 +400,8 @@ describe("renderUsageReports terminal width", () => {
 			expect(Bun.stringWidth(Bun.stripANSI(rendered))).toBe(width);
 		}
 	});
-	it("uses ANSI-256 escapes for both bar foreground and inverse background", async () => {
-		const ansi256Theme = await loadTheme("dark", { mode: "256color" });
+	it("uses ANSI-256 escapes for both bar foreground and inverse background", () => {
+		const ansi256Theme = loadThemeSync("dark", { depth: "256" });
 		const rendered = renderFractionBar(0.5, 20, ansi256Theme);
 		expect(rendered).toMatch(/\x1b\[38;5;\d+m/);
 		expect(rendered).toMatch(/\x1b\[48;5;\d+m/);

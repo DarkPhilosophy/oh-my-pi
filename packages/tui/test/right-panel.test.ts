@@ -1,9 +1,8 @@
 import { describe, expect, it } from "bun:test";
-import { type Component, type PanelLayoutResult, type TerminalFrameProvider, TUI } from "@oh-my-pi/pi-tui";
-import { RESERVED_IMAGE_ROW } from "../src/components/image";
+import { anchoredRows, RESERVED_ROW } from "../src/driver/images/anchor";
+import { kittyPlacementRows, KITTY_UNDERLAY_LAYER } from "../src/driver/images/kitty";
+import { hasGraphics } from "../src/driver/output/ansi";
 import { compositeRightPanel, compositeRightPanels } from "../src/right-panel";
-import { encodeKittyPlacementLine } from "../src/terminal-capabilities";
-import { VirtualTerminal } from "./virtual-terminal";
 
 // A 20-column panel: ┌──┐ / body / └──┘. Plain ASCII so visibleWidth === length.
 function panel(lines: number): string[] {
@@ -120,17 +119,16 @@ describe("compositeRightPanel", () => {
 
 	it("never composites over a terminal image block", () => {
 		const widget = panel(8);
-		const isImage = (l: string) => l === "IMG";
-		// 5 blank placeholder rows + the raw image escape line, then free rows.
-		const base = ["", "", "", "", "", "IMG", ...Array.from({ length: 12 }, () => "hi")];
+		const image = anchoredRows("\x1bPq~\x1b\\", 6);
+		const base = [...image, ...Array.from({ length: 12 }, () => "hi")];
 
 		// Without image awareness the run swallows the image block (the bug).
 		const naive = compositeRightPanel(base, widget, WIDTH, 40);
 		expect(naive.some((line, i) => i <= 5 && line.endsWith(widget[0]))).toBe(true);
 
-		// With image awareness the panel lands strictly below the image block.
-		const safe = compositeRightPanel(base, widget, WIDTH, 40, isImage, isImage);
-		expect(safe[5]).toBe("IMG"); // image escape line untouched
+		// With image awareness the panel lands strictly below the reserved rows.
+		const safe = compositeRightPanel(base, widget, WIDTH, 40, hasGraphics, hasGraphics);
+		expect(safe.slice(0, 6)).toEqual(image);
 		for (let i = 0; i <= 5; i++) expect(safe[i].endsWith(widget[0])).toBe(false);
 		expect(safe.findIndex(line => line.endsWith(widget[0]))).toBeGreaterThan(5);
 	});
@@ -167,28 +165,20 @@ describe("compositeRightPanel", () => {
 
 	it("keeps panels outside every row of an image with a visible text underlay", () => {
 		const widget = panel(3);
-		const placement = encodeKittyPlacementLine({
-			imageId: 1,
-			placementId: 1,
-			columns: 70,
-			rows: 4,
-			screenRow: 3,
-			imageHeightPx: 40,
-			zIndex: 1,
-			underlay: "╰────╯",
-		});
-		const base = ["╭────╮", "│ ▧  │", "│    │", placement, ...Array<string>(10).fill("")];
-		const isImage = (line: string) => line.includes("\x1b_G");
-		const result = compositeRightPanel(base, widget, WIDTH, 40, isImage, isImage);
+		const underlay = ["╭────╮", "│ ▧  │", "│    │", "╰────╯"];
+		const image = kittyPlacementRows({ id: 1, widthPx: 700, heightPx: 40 }, 70, 4, 1, null, KITTY_UNDERLAY_LAYER)
+			.map((sequence, row) => sequence + underlay[row]);
+		const base = [...image, ...Array<string>(10).fill("")];
+		const result = compositeRightPanel(base, widget, WIDTH, 40, hasGraphics, hasGraphics);
 		expect(result.slice(0, 4)).toEqual(base.slice(0, 4));
-		expect(result.findIndex(line => line.endsWith(widget[0]))).toBeGreaterThan(3);
+		expect(result.findIndex(line => line.endsWith(widget[0]))).toBe(4);
 	});
 
 	it("backfills only renderer-reserved rows above an image, not plain blank spacers", () => {
 		// PR #1632 Codex P2 (r3440329546): the backward walk above a raw image escape must
 		// stop at ordinary blank Markdown spacers ("") and only mark the renderer's own
-		// reserved rows (RESERVED_IMAGE_ROW, a non-plain zero-width sentinel the image
-		// component emits for the cells it reserves). Walking every zero-width row would
+		// reserved rows (RESERVED_ROW, a non-plain zero-width sentinel the driver
+		// emits for the cells it reserves). Walking every zero-width row would
 		// wrongly occupy an unrelated blank spacer above the image and hide a panel.
 		const widget = panel(3);
 		const isOccupied = (l: string) => l === "IMGESC";
@@ -201,9 +191,8 @@ describe("compositeRightPanel", () => {
 		expect(out.findIndex(line => line.endsWith(widget[0]))).toBe(0);
 		expect(out[3]).toBe("IMGESC"); // escape row itself untouched
 
-		// Contrast: RESERVED_IMAGE_ROW rows above the escape ARE the cells the image
-		// reserves, so they backfill as occupied and the panel must land below them.
-		const reserved = [RESERVED_IMAGE_ROW, RESERVED_IMAGE_ROW, "IMGESC", ...Array.from({ length: 10 }, () => "")];
+		// Contrast: the driver's reserved image rows backfill as occupied.
+		const reserved = [RESERVED_ROW, RESERVED_ROW, "IMGESC", ...Array.from({ length: 10 }, () => "")];
 		const outReserved = compositeRightPanel(reserved, widget, WIDTH, 40, isOccupied, isEscape);
 		for (let i = 0; i <= 2; i++) expect(outReserved[i].endsWith(widget[0])).toBe(false);
 		expect(outReserved.findIndex(line => line.endsWith(widget[0]))).toBeGreaterThan(2);
@@ -278,365 +267,5 @@ describe("compositeRightPanels", () => {
 	it("returns base unchanged when there are no blocks", () => {
 		const base = ["a", "b", "c"];
 		expect(compositeRightPanels(base, [], WIDTH, 40)).toBe(base);
-	});
-});
-
-// Engine integration: the panel is composited into the visible window only,
-// restricted to rows owned by the target roots — the transcript stays a
-// directly reusable root child and committed scrollback rows never carry
-// panel text.
-class Lines implements Component {
-	lines: string[];
-	constructor(lines: string[]) {
-		this.lines = lines;
-	}
-	invalidate(): void {}
-	render(): string[] {
-		return [...this.lines];
-	}
-}
-
-async function settle(term: VirtualTerminal): Promise<void> {
-	const nextTick = Promise.withResolvers<void>();
-	process.nextTick(nextTick.resolve);
-	await nextTick.promise;
-	await Bun.sleep(1);
-	await term.flush();
-}
-
-// Synchronous, throttle-free scheduler: every request renders immediately,
-// so streaming scenarios stay deterministic without real-time sleeps.
-function immediateScheduler() {
-	let now = 0;
-	return {
-		now: () => (now += 40),
-		scheduleImmediate: (callback: () => void) => callback(),
-		scheduleRender: (callback: () => void, _delayMs: number) => {
-			callback();
-			return { cancel: () => {} };
-		},
-	};
-}
-describe("TUI.setRightPanel", () => {
-	it("composites into chat rows of the visible window, never into chrome rows", async () => {
-		const term = new VirtualTerminal(80, 12);
-		const tui = new TUI(term, false, { renderScheduler: immediateScheduler() });
-		const chat = new Lines(Array.from({ length: 6 }, (_, i) => `msg-${i}`));
-		const chrome = new Lines(["[status]", "[editor]"]);
-		tui.addChild(chat);
-		tui.addChild(chrome);
-		tui.setRightPanel(() => [["<W0>", "<W1>", "<W2>"]], [chat]);
-		tui.start();
-		await settle(term);
-		try {
-			const viewport = term.getViewport();
-			// Chat content is visible.
-			expect(viewport.some(line => line.includes("msg-0"))).toBeTrue();
-			// The widget landed on chat rows (0..5), right-aligned.
-			const widgetRows = viewport.flatMap((line, i) => (line.includes("<W") ? [i] : []));
-			expect(widgetRows.length).toBe(3);
-			for (const row of widgetRows) expect(row).toBeLessThan(6);
-			// Chrome rows stay clean.
-			expect(viewport[6]).not.toContain("<W");
-			expect(viewport[7]).not.toContain("<W");
-		} finally {
-			tui.stop();
-		}
-	});
-
-	it("lets exclusion roots override broad right-panel targets", async () => {
-		const term = new VirtualTerminal(80, 12);
-		const tui = new TUI(term, false, { renderScheduler: immediateScheduler() });
-		const chat = new Lines(["chat-0", "chat-1", "chat-2"]);
-		const editor = new Lines(["[editor-0]", "[editor-1]", "[editor-2]"]);
-		tui.addChild(chat);
-		tui.addChild(editor);
-		tui.setRightPanel(() => [["<W0>", "<W1>", "<W2>", "<W3>"]], [chat, editor], undefined, [editor]);
-		tui.start();
-		await settle(term);
-		try {
-			const viewport = term.getViewport();
-			expect(viewport.some(line => line.includes("<W"))).toBeFalse();
-			expect(viewport.slice(3, 6).every(line => !line.includes("<W"))).toBeTrue();
-		} finally {
-			tui.stop();
-		}
-	});
-
-	it("does not use rows between disjoint target roots for right-panel placement", async () => {
-		const term = new VirtualTerminal(80, 12);
-		const tui = new TUI(term, false, { renderScheduler: immediateScheduler() });
-		const chat = new Lines(["chat"]);
-		const pending = new Lines(["", "", "", ""]);
-		const todo = new Lines(["todo"]);
-		tui.addChild(chat);
-		tui.addChild(pending);
-		tui.addChild(todo);
-
-		const layouts: PanelLayoutResult[] = [];
-		tui.setRightPanel(
-			() => [["<W0>", "<W1>", "<W2>"]],
-			[chat, todo],
-			result => layouts.push(result),
-		);
-		tui.start();
-		await settle(term);
-		try {
-			const viewport = term.getViewport();
-			expect(viewport.some(line => line.includes("<W"))).toBeFalse();
-			expect(layouts.at(-1)?.placedBlockIndices).toEqual([]);
-			expect(layouts.at(-1)?.hiddenBlockIndices).toEqual([0]);
-		} finally {
-			tui.stop();
-		}
-	});
-
-	it("does not paint when the panel is registered before start()", async () => {
-		const term = new VirtualTerminal(80, 12, 1000);
-		const tui = new TUI(term, false, { renderScheduler: immediateScheduler() });
-		const chat = new Lines(Array.from({ length: 6 }, (_, i) => `msg-${i}`));
-		tui.addChild(chat);
-		// Registering during setup must NOT commit a frame: a pre-start paint
-		// would write the widget into raw scrollback before the screen is cleared.
-		tui.setRightPanel(() => [["<W0>", "<W1>", "<W2>"]], [chat]);
-		await settle(term);
-		expect(term.getScrollBuffer().join("\n")).not.toContain("<W");
-		expect(term.getViewport().join("\n")).not.toContain("<W");
-		// After start(), the stored provider is picked up by the initial paint.
-		tui.start();
-		await settle(term);
-		try {
-			expect(term.getViewport().some(line => line.includes("<W"))).toBeTrue();
-		} finally {
-			tui.stop();
-		}
-	});
-
-	it("keeps right panel out of OSC 66 heading reservation rows", async () => {
-		const term = new VirtualTerminal(80, 12);
-		const tui = new TUI(term, false, { renderScheduler: immediateScheduler() });
-		const heading = "\x1b]66;s=2;Hello\x1b\\";
-		const chat = new Lines([heading, "", ...Array.from({ length: 10 }, () => "")]);
-		tui.addChild(chat);
-		tui.setRightPanel(() => [panel(8)], [chat]);
-		tui.start();
-		await settle(term);
-		try {
-			const widgetRows = term.getViewport().flatMap((line, i) => (line.includes("┌") ? [i] : []));
-			expect(widgetRows[0]).toBe(2);
-		} finally {
-			tui.stop();
-		}
-	});
-
-	it("keeps right panel off a scale-2 OSC 66 reservation row whose heading scrolled just above the window", async () => {
-		const term = new VirtualTerminal(80, 12, 1000);
-		const tui = new TUI(term, false, { renderScheduler: immediateScheduler() });
-		const heading = "\x1b]66;s=2;Hello\x1b\\";
-		// 13 chat rows → windowTop = 13 - 12 = 1: the heading (frame row 0) scrolls one
-		// row above the visible window, so its reservation row (frame row 1) becomes
-		// window[0]. The forward-only occupancy scan can't see the off-screen heading;
-		// the boundary check must still mark window[0] occupied so the panel skips it.
-		const chat = new Lines([heading, "", ...Array.from({ length: 11 }, () => "")]);
-		tui.addChild(chat);
-		tui.setRightPanel(() => [panel(8)], [chat]);
-		tui.start();
-		await settle(term);
-		try {
-			const widgetRows = term.getViewport().flatMap((line, i) => (line.includes("┌") ? [i] : []));
-			expect(widgetRows.length).toBe(1); // panel placed
-			expect(widgetRows[0]).toBeGreaterThanOrEqual(1); // never on the reserved row 0
-		} finally {
-			tui.stop();
-		}
-	});
-
-	it("keeps right panel off a scale-3 OSC 66 reservation row whose heading scrolled just above the window", async () => {
-		const term = new VirtualTerminal(80, 12, 1000);
-		const tui = new TUI(term, false, { renderScheduler: immediateScheduler() });
-		const heading = "\x1b]66;s=3;Hello\x1b\\";
-		// 14 chat rows → windowTop = 14 - 12 = 2: frame rows 1 and 2 are reserved below
-		// the heading, so row 0 in the viewport is the second reserved row. A 1-row
-		// lookback misses this and would incorrectly allow the panel to occupy row 0.
-		const chat = new Lines([heading, "", "", ...Array.from({ length: 11 }, () => "")]);
-		tui.addChild(chat);
-		tui.setRightPanel(() => [panel(8)], [chat]);
-		tui.start();
-		await settle(term);
-		try {
-			const widgetRows = term.getViewport().flatMap((line, i) => (line.includes("┌") ? [i] : []));
-			expect(widgetRows.length).toBe(1); // panel placed
-			expect(widgetRows[0]).toBeGreaterThanOrEqual(1); // never on the reserved row 0
-		} finally {
-			tui.stop();
-		}
-	});
-
-	it("keeps scrolled-off rows free of panel text when content exceeds the viewport", async () => {
-		const term = new VirtualTerminal(80, 12, 1000);
-		const tui = new TUI(term, false, { renderScheduler: immediateScheduler() });
-		const chat = new Lines(Array.from({ length: 11 }, (_, i) => `msg-${i + 19}`));
-		const chrome = new Lines(["[editor]"]);
-		let historyPending = true;
-		const provider: TerminalFrameProvider = {
-			renderFrame: () => ({
-				history: historyPending ? { id: 1, rows: Array.from({ length: 19 }, (_, i) => `msg-${i}`) } : undefined,
-				viewport: [...chat.render(), ...chrome.render()],
-				segments: [
-					{ component: chat, start: 0, rowCount: 11 },
-					{ component: chrome, start: 11, rowCount: 1 },
-				],
-			}),
-			acknowledgeHistory: () => {
-				historyPending = false;
-			},
-		};
-		tui.setFrameProvider(provider);
-		tui.setRightPanel(() => [["<W0>", "<W1>", "<W2>"]], [chat]);
-		tui.start();
-		await settle(term);
-		try {
-			const tape = term.getScrollBuffer();
-			// Every transcript row is present exactly once: compositing happens on
-			// the window copy, never on the composed frame the engine commits.
-			for (let i = 0; i < 30; i++) {
-				const exact = new RegExp(`^msg-${i}(\\s|$)`);
-				expect(tape.filter(line => exact.test(line)).length, `msg-${i}`).toBe(1);
-			}
-			// Panel text exists only in the on-screen window, never in the
-			// scrolled-off (committed) region.
-			const scrolledOff = tape.slice(0, Math.max(0, tape.length - 12));
-			expect(scrolledOff.some(line => line.includes("<W"))).toBeFalse();
-			// The live viewport shows the chat tail, the widget on chat rows, and
-			// an untouched chrome row.
-			const viewport = term.getViewport();
-			expect(viewport.some(line => line.includes("msg-29"))).toBeTrue();
-			expect(viewport.some(line => line.includes("<W0>"))).toBeTrue();
-			expect(viewport.find(line => line.startsWith("[editor]"))).not.toContain("<W");
-		} finally {
-			tui.stop();
-		}
-	});
-
-	it("keeps the panel placed when the provider frame overflows the viewport", async () => {
-		// No history batch is offered, so the plan's logical frame stays taller
-		// than the terminal and only its bottom `rows` are emitted. Segment
-		// coordinates are logical: the transcript's segment starts at logical row
-		// 20 but at on-screen row 0. Left unshifted, every target row landed past
-		// the viewport, no row was eligible, and the panel hid itself entirely —
-		// the widget vanishing once a session grew past one screen.
-		const term = new VirtualTerminal(80, 12, 1000);
-		const tui = new TUI(term, false, { renderScheduler: immediateScheduler() });
-		const scrolled = new Lines(Array.from({ length: 20 }, (_, i) => `old-${i}`));
-		const chat = new Lines(Array.from({ length: 12 }, (_, i) => `msg-${i}`));
-		const layouts: PanelLayoutResult[] = [];
-		const provider: TerminalFrameProvider = {
-			renderFrame: () => ({
-				viewport: [...scrolled.render(), ...chat.render()],
-				segments: [
-					{ component: scrolled, start: 0, rowCount: 20 },
-					{ component: chat, start: 20, rowCount: 12 },
-				],
-			}),
-			acknowledgeHistory: () => {},
-		};
-		tui.setFrameProvider(provider);
-		tui.setRightPanel(
-			() => [["<W0>", "<W1>", "<W2>"]],
-			[chat],
-			result => layouts.push(result),
-		);
-		tui.start();
-		await settle(term);
-		try {
-			const viewport = term.getViewport();
-			expect(viewport.some(line => line.includes("msg-11"))).toBeTrue();
-			expect(layouts.at(-1)?.hiddenBlockIndices).toEqual([]);
-			expect(layouts.at(-1)?.placedBlockIndices).toEqual([0]);
-			expect(viewport.some(line => line.includes("<W0>"))).toBeTrue();
-		} finally {
-			tui.stop();
-		}
-	});
-
-	it("keeps widget rows aligned when temporary UI uncovers retained history", async () => {
-		const term = new VirtualTerminal(100, 12);
-		const tui = new TUI(term, false, { renderScheduler: immediateScheduler() });
-		const chat = new Lines(["status-one", "status-two", "status-three", "status-four", "status-five", "status-six"]);
-		const editor = new Lines(["EDITOR"]);
-		let extra = 0;
-		let pending = true;
-		const provider: TerminalFrameProvider = {
-			renderFrame: () => ({
-				history: pending ? { id: 1, rows: ["history-one", "history-two", "history-three"] } : undefined,
-				viewport: [...chat.render(), ...Array.from({ length: extra }, () => "suggestion"), ...editor.render()],
-				viewportExpansionRows: extra,
-				borrowableRows: 0,
-				segments: [
-					{ component: chat, start: 0, rowCount: 6 },
-					{ component: editor, start: 6 + extra, rowCount: 1 },
-				],
-			}),
-			acknowledgeHistory: () => {
-				pending = false;
-			},
-		};
-		tui.setRightPanel(() => [["<W0>", "<W1>"]], [chat]);
-		tui.start();
-		tui.setFrameProvider(provider);
-		await settle(term);
-		try {
-			extra = 3;
-			tui.renderNow();
-			await settle(term);
-			extra = 0;
-			tui.renderNow();
-			await settle(term);
-			const viewport = term.getViewport();
-			expect(viewport.find(row => row.startsWith("status-one"))).toContain("<W0>");
-			expect(viewport.find(row => row.startsWith("status-two"))).toContain("<W1>");
-			expect(viewport.at(-1)?.trimEnd(), JSON.stringify(viewport)).toBe("EDITOR");
-			const tape = term.getScrollBuffer();
-			for (const history of ["history-one", "history-two", "history-three"]) {
-				expect(tape.filter(row => row.trimEnd() === history)).toHaveLength(1);
-			}
-		} finally {
-			tui.stop();
-		}
-	});
-
-	it("reports right-panel blocks hidden while overlay rows cover their placement", async () => {
-		const term = new VirtualTerminal(80, 12);
-		const tui = new TUI(term, false, { renderScheduler: immediateScheduler() });
-		const chat = new Lines(Array.from({ length: 6 }, (_, i) => `msg-${i}`));
-		tui.addChild(chat);
-
-		const layouts: PanelLayoutResult[] = [];
-		tui.setRightPanel(
-			() => [["<W0>", "<W1>", "<W2>"]],
-			[chat],
-			result => layouts.push(result),
-		);
-		tui.start();
-		await settle(term);
-		try {
-			expect(term.getViewport().some(line => line.includes("<W0>"))).toBeTrue();
-			expect(layouts.at(-1)?.placedBlockIndices).toEqual([0]);
-			expect(layouts.at(-1)?.hiddenBlockIndices).toEqual([]);
-
-			const overlay = tui.showOverlay(new Lines(["overlay-0", "overlay-1", "overlay-2"]), {
-				anchor: "top-left",
-				width: 80,
-				maxHeight: 3,
-			});
-			await settle(term);
-			expect(term.getViewport().some(line => line.includes("<W0>"))).toBeFalse();
-			expect(layouts.at(-1)?.placedBlockIndices).toEqual([]);
-			expect(layouts.at(-1)?.hiddenBlockIndices).toEqual([0]);
-
-			overlay.hide();
-		} finally {
-			tui.stop();
-		}
 	});
 });

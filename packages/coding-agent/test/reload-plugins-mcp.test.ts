@@ -69,7 +69,7 @@ function createFakeCtx(cwd: string, settingsValues: Record<string, unknown> = {}
 		refreshSlashCommandState: vi.fn(async () => {}),
 		reloadHooksAndCustomTools: vi.fn(async () => {}),
 		showStatus: vi.fn(() => {}),
-		editor: { setText: vi.fn(() => {}) },
+		composer: { setText: vi.fn(() => {}) },
 	} as never as InteractiveModeContext;
 	return { ctx, mcpManager, session, connectedTools, reconnectedTools };
 }

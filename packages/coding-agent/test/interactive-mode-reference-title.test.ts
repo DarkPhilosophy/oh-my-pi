@@ -1,8 +1,7 @@
 /**
- * The `#N` card asks its editor for a title on every frame. This drives the editor that a real `InteractiveMode`
- * builds, so it fails when the host wiring (not just the helpers) stops delivering a title for a number that was
- * never cached: the repository is unknown at start, the cache is empty, and only the two GitHub CLI calls are
- * replaced.
+ * Drive the actual InteractiveMode composer with an empty reference cache.
+ * The typed token opens before its delayed title arrives; only the GitHub
+ * requests are replaced, so the real lookup and repaint are exercised.
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
@@ -10,6 +9,10 @@ import { Agent } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import {
+	cfgDisplayCommandSuggestionsPopup,
+	cfgDisplayContextualTokenPopup,
+} from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -21,8 +24,9 @@ import {
 	resetReferenceTitleFetches,
 } from "@oh-my-pi/pi-coding-agent/tools/github-reference-title";
 import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "../src/ui/theme/service";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
 
 const ENV_KEYS = ["OMP_GITHUB_CACHE_DB", "GH_TOKEN", "GH_CONFIG_DIR"];
 
@@ -31,6 +35,7 @@ describe("InteractiveMode #N card title wiring", () => {
 	let authStorage: AuthStorage;
 	let session: AgentSession;
 	let mode: InteractiveMode;
+	let terminal: ModeTerminal;
 	let savedEnv: Record<string, string | undefined>;
 
 	beforeAll(() => {
@@ -59,13 +64,18 @@ describe("InteractiveMode #N card title wiring", () => {
 			settings: Settings.isolated(),
 			modelRegistry,
 		});
-		mode = new InteractiveMode(session, "test");
+		cfgDisplayContextualTokenPopup.set(session.settings, true);
+		cfgDisplayCommandSuggestionsPopup.set(session.settings, true);
+		terminal = createModeTerminal({ columns: 100, rows: 22, settings: session.settings });
+		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, terminal.frame);
 	});
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
 		resetReferenceTitleFetches();
 		mode?.stop();
+		await mode?.shell.stop();
+		terminal?.dispose();
 		await session?.dispose();
 		authStorage?.close();
 		DEFAULT_REPO_RESOLVED.clear();
@@ -79,30 +89,25 @@ describe("InteractiveMode #N card title wiring", () => {
 		resetSettingsForTest();
 	});
 
-	it("delivers the title of a number that was never cached, and repaints when it arrives", async () => {
+	it("repaints the mounted #N card when its uncached title arrives, without another keystroke", async () => {
+		const release = Promise.withResolvers<void>();
 		vi.spyOn(github, "text").mockResolvedValue("https://github.com/owner/example");
-		vi.spyOn(ghView, "fetchPrViewFresh").mockImplementation(
-			async () =>
-				({
-					rendered: "pr",
-					sourceUrl: undefined,
-					payload: { number: 11207, title: "Scoped advisor controls" },
-				}) as never,
-		);
-		const repaint = vi.spyOn(mode.ui, "requestRender").mockImplementation(() => {});
-		const resolve = mode.editor.referenceTitle;
-		expect(resolve).toBeDefined();
-
-		// First frame: nothing cached, repository unknown.
-		expect(resolve!("pr", "11207")).toBeUndefined();
-		const deadline = Date.now() + 5000;
-		let title: string | undefined;
-		while (title === undefined && Date.now() < deadline) {
-			await Bun.sleep(50);
-			title = resolve!("pr", "11207");
+		vi.spyOn(ghView, "fetchIssueViewFresh").mockRejectedValue(new Error("No matching issue"));
+		const pull = vi.spyOn(ghView, "fetchPrViewFresh").mockImplementation(async (_cwd, _repo, number) => {
+			await release.promise;
+			return { rendered: "pr", sourceUrl: undefined, payload: { number, title: "Scoped advisor controls" } };
+		});
+		try {
+			await mode.init({ suppressWelcomeIntro: true });
+			terminal.type("review #11207");
+			await terminal.waitFor(rows => rows.some(row => row.includes("PR #11207")), 1500);
+			expect(terminal.text()).not.toContain("Scoped advisor controls");
+			release.resolve();
+			await terminal.waitFor(rows => rows.some(row => row.includes("Scoped advisor controls")), 1800);
+			expect(pull.mock.calls.map(args => args[2])).toEqual([11207]);
+			expect(mode.composer.text()).toBe("review #11207");
+		} finally {
+			release.resolve();
 		}
-
-		expect(title).toBe("Scoped advisor controls");
-		expect(repaint).toHaveBeenCalled();
 	});
 });

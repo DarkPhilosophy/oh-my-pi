@@ -1,5 +1,5 @@
-import { type DaemonConnectionSnapshot, formatDaemonServerStatus } from "@oh-my-pi/pi-tui/chrome/daemon-status";
-import { sanitizeStatusText } from "@oh-my-pi/pi-tui/chrome/shared";
+import { sanitizeStatusText } from "../../modes/view-model/chrome/shared";
+import { type DaemonConnectionSnapshot, formatDaemonServerStatus } from "../../session-daemon/status";
 
 export type ServerCommand = "status" | "sessions" | "reconnect" | "stop" | "kill" | "refresh";
 

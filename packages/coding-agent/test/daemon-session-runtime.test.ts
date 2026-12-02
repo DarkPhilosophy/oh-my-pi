@@ -8,7 +8,7 @@ import { Settings } from "../src/config/settings";
 import { createAgentSessionRuntime } from "../src/session-daemon/session-runtime";
 import type { HostedTerminalDescriptor } from "../src/session-daemon/terminal-bridge";
 import * as interactiveModeModule from "../src/modes/interactive-mode";
-import * as themeModule from "@oh-my-pi/pi-tui/theme";
+import * as themeModule from "../src/ui/theme/service";
 import { AgentRegistry, type AgentRegistryApi } from "../src/registry/agent-registry";
 import type { CreateAgentSessionResult } from "../src/sdk";
 import {
@@ -141,6 +141,7 @@ describe("daemon session runtime", () => {
 					init: async () => {},
 					renderInitialMessages: () => {},
 					setDaemonSnapshot: () => {},
+					releaseHostedStartupInput: () => {},
 					getUserInput: () => input.promise,
 				}) as unknown as interactiveModeModule.InteractiveMode,
 		);
@@ -552,6 +553,7 @@ describe("daemon session runtime", () => {
 			init: () => Promise<void>;
 			renderInitialMessages: () => void;
 			setDaemonSnapshot: () => void;
+			releaseHostedStartupInput: () => void;
 			getUserInput: () => Promise<unknown>;
 		};
 		const makeFakeMode = (): FakeMode => {
@@ -565,11 +567,12 @@ describe("daemon session runtime", () => {
 				init: async () => {},
 				renderInitialMessages: () => renderReplay.promise,
 				setDaemonSnapshot: () => {},
+				releaseHostedStartupInput: () => {},
 				getUserInput: () => input.promise,
 			};
 			return mode;
 		};
-		vi.spyOn(themeModule, "initTheme").mockResolvedValue(undefined);
+		vi.spyOn(themeModule, "initTheme").mockImplementation(() => {});
 		type ModeFactory = { InteractiveMode: () => interactiveModeModule.InteractiveMode };
 		let hostedCwdChange: ((cwd: string) => void) | undefined;
 		const modeCtor = vi
@@ -639,6 +642,7 @@ describe("daemon session runtime", () => {
 			init: () => Promise<void>;
 			renderInitialMessages: () => void;
 			setDaemonSnapshot: () => void;
+			releaseHostedStartupInput: () => void;
 			getUserInput: () => Promise<unknown>;
 		};
 		const modes: FakeMode[] = [];
@@ -656,12 +660,13 @@ describe("daemon session runtime", () => {
 				init: async () => {},
 				renderInitialMessages: () => {},
 				setDaemonSnapshot: () => {},
+				releaseHostedStartupInput: () => {},
 				getUserInput: () => input.promise,
 			};
 			modes.push(mode);
 			return mode;
 		};
-		vi.spyOn(themeModule, "initTheme").mockResolvedValue(undefined);
+		vi.spyOn(themeModule, "initTheme").mockImplementation(() => {});
 		type ModeFactory = { InteractiveMode: () => interactiveModeModule.InteractiveMode };
 		const modeCtor = vi
 			.spyOn(interactiveModeModule as unknown as ModeFactory, "InteractiveMode")

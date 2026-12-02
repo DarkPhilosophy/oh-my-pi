@@ -1,6 +1,6 @@
 import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
 import type { OAuthAccountIdentity } from "../../session/auth-storage";
-import { type AccountLabel, usageIdentityKey } from "@oh-my-pi/pi-tui/overlays/usage-mask";
+import { type AccountLabel, usageIdentityKey } from "../../modes/view-model/overlays/usage-mask";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 
 /** Codex's orgName is the login-time plan, not a workspace name. */

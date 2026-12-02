@@ -2,7 +2,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { LiveCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/live-command-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -10,8 +10,10 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { STTController } from "@oh-my-pi/pi-coding-agent/stt";
 import { cfgSttEnabled } from "@oh-my-pi/pi-coding-agent/stt/settings";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { nativeShell } from "./helpers/native-shell";
+import { initTheme } from "../src/ui/theme/service";
+import { createModeTerminal } from "./helpers/mode-terminal";
 
 describe("InteractiveMode live mode vs. composer dictation", () => {
 	let tempDir: TempDir;
@@ -27,7 +29,8 @@ describe("InteractiveMode live mode vs. composer dictation", () => {
 		resetSettingsForTest();
 		tempDir = TempDir.createSync("@pi-live-dictation-gate-");
 		await Settings.init({ inMemory: true, cwd: tempDir.path() });
-		cfgSttEnabled.override(settings, true);
+		const sessionSettings = Settings.isolated();
+		cfgSttEnabled.override(sessionSettings, true);
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		const modelRegistry = new ModelRegistry(authStorage);
 		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
@@ -35,11 +38,11 @@ describe("InteractiveMode live mode vs. composer dictation", () => {
 		session = new AgentSession({
 			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
-			settings: Settings.isolated(),
+			settings: sessionSettings,
 			modelRegistry,
 		});
-		mode = new InteractiveMode(session, "test");
-		mode.ui.requestRender = vi.fn();
+		const { frame } = createModeTerminal();
+		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, frame);
 	});
 
 	afterEach(async () => {
@@ -61,7 +64,8 @@ describe("InteractiveMode live mode vs. composer dictation", () => {
 		await mode.handleLiveCommand();
 		expect(liveCommand).toHaveBeenCalledTimes(1);
 
-		mode.editor.onToggleDictation?.();
+		await using ui = await nativeShell(mode.shell);
+		ui.click("row", "dictation");
 		await mode.handleLiveCommand();
 
 		expect(liveCommand).toHaveBeenCalledTimes(1);

@@ -1,0 +1,94 @@
+/**
+ * The Codex reset celebration in the terminal: twinkling stars and fireworks
+ * rising and bursting over the title and message inside a framed toast.
+ */
+import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { termOf } from "./common";
+
+interface FireworksTerm {
+	readonly title: string;
+	readonly line: string;
+	readonly startedAt: number;
+	/** Terminal rows, to bound the height of the toast. */
+	readonly rows: number;
+}
+
+/** Frame length of the animation. */
+const FRAME_MS = 80;
+/** Rows the title and message take. */
+const BANNER_ROWS = 2;
+
+/** A small deterministic hash: the same cell and frame always draw the same. */
+function hash(a: number, b: number, c = 0): number {
+	let h = (a * 374761393 + b * 668265263 + c * 2147483647) | 0;
+	h = Math.imul(h ^ (h >>> 13), 1274126177);
+	return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+
+/** The sky at `frame`: stars, rising rockets and bursts. */
+function sky(theme: Theme, width: number, height: number, frame: number): string[] {
+	const cells: { ch: string; color: string }[][] = Array.from({ length: height }, () =>
+		Array.from({ length: width }, () => ({ ch: " ", color: "" })),
+	);
+	const put = (row: number, col: number, ch: string, color: string) => {
+		if (row >= 0 && row < height && col >= 0 && col < width) cells[row]![col] = { ch, color };
+	};
+	for (let row = 0; row < height; row++) {
+		for (let col = 0; col < width; col++) {
+			const seed = hash(row, col);
+			if (seed < 0.025) put(row, col, hash(row, col, Math.floor(frame / 6)) < 0.25 ? "+" : ".", "dim");
+		}
+	}
+	// A rocket every few frames: it rises for a while, then bursts.
+	const period = 12;
+	const colors = ["accent", "warning", "mdLink", "success", "thinkingXhigh"];
+	for (let launch = Math.floor(frame / period) - 3; launch <= Math.floor(frame / period); launch++) {
+		if (launch < 0) continue;
+		const age = frame - launch * period;
+		const col = Math.floor(hash(launch, 7) * Math.max(1, width - 8)) + 4;
+		const peak = Math.floor(hash(launch, 11) * Math.max(1, height - 4)) + 1;
+		const color = colors[launch % colors.length]!;
+		const rise = Math.max(1, height - peak);
+		if (age < rise) {
+			const row = height - 1 - age;
+			put(row, col, "^", "text");
+			put(row + 1, col, "|", "accent");
+			continue;
+		}
+		const radius = age - rise;
+		if (radius > 6) continue;
+		const glyph = radius < 2 ? "*" : radius < 4 ? "o" : ".";
+		for (let k = 0; k < 12; k++) {
+			const angle = (k / 12) * Math.PI * 2;
+			put(
+				peak + Math.round(Math.sin(angle) * radius * 0.5),
+				col + Math.round(Math.cos(angle) * radius),
+				glyph,
+				color,
+			);
+		}
+	}
+	return cells.map(row => {
+		let out = "";
+		for (const cell of row) out += cell.color ? theme.fg(cell.color, cell.ch) : cell.ch;
+		return out.trimEnd();
+	});
+}
+
+defineRolePainter("col", "omp.fireworks", (node, cx): Block => {
+	const theme = cx.theme;
+	const { rows: screen = 36, startedAt, title = "", line = "" } = termOf<FireworksTerm>(node);
+	const height = Math.max(0, Math.min(12, Math.floor(screen * 0.7)) - 2);
+	const frame =
+		cx.reduceMotion || startedAt === undefined ? 0 : Math.max(0, Math.floor((cx.now() - startedAt) / FRAME_MS));
+	const rows = sky(theme, cx.width, Math.max(0, height - BANNER_ROWS), frame);
+	const center = (text: string, color: string) => {
+		const shown = truncate(text, cx.width);
+		return `${" ".repeat(Math.floor((cx.width - visibleWidth(shown)) / 2))}${theme.fg(color, shown)}`;
+	};
+	if (height >= 2) rows.push(center(title.toUpperCase(), "warning"));
+	if (height >= 1) rows.push(center(`${line} · ⎋ to dismiss`, "mdLink"));
+	return { rows };
+});

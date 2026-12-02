@@ -9,16 +9,16 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
-import { Text } from "@oh-my-pi/pi-tui";
-import { Composer } from "@oh-my-pi/pi-tui/prompt/composer";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { jsx } from "@oh-my-pi/pi-tui";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { VirtualTerminal } from "../../tui/test/virtual-terminal";
+import { initTheme } from "../src/ui/theme/service";
+import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
 
 const ROWS = 32;
 
-function screen(term: VirtualTerminal): string[] {
-	return term.getViewport().map(row => Bun.stripANSI(row).trimEnd());
+/** The viewport row showing `text` (blocks are indented), or -1. */
+function rowOf(screen: string[], text: string): number {
+	return screen.findIndex(row => row.trim() === text);
 }
 
 describe("text-mode command reports on a real terminal core", () => {
@@ -26,9 +26,9 @@ describe("text-mode command reports on a real terminal core", () => {
 	let authStorage: AuthStorage;
 	let session: AgentSession;
 	let mode: InteractiveMode;
-	let term: VirtualTerminal;
+	let term: ModeTerminal;
 
-	let writes: string[];
+	let firstWrite: number;
 	beforeAll(() => {
 		initTheme();
 	});
@@ -47,13 +47,14 @@ describe("text-mode command reports on a real terminal core", () => {
 			settings: Settings.isolated(),
 			modelRegistry,
 		});
-		term = new VirtualTerminal(120, ROWS);
-		const composer = new Composer({ terminal: term });
-		mode = new InteractiveMode(session, "test", () => {}, undefined, undefined, undefined, composer);
+		term = createModeTerminal({ columns: 120, rows: ROWS });
+		mode = new InteractiveMode(session, "test", () => {}, undefined, undefined, undefined, term.frame);
 	});
 
 	afterEach(async () => {
 		mode?.stop();
+		await mode?.shell.stop();
+		term?.dispose();
 		vi.restoreAllMocks();
 		await session?.dispose();
 		authStorage?.close();
@@ -64,73 +65,73 @@ describe("text-mode command reports on a real terminal core", () => {
 	async function mountTranscript(rows: number): Promise<string> {
 		await mode.init({ suppressWelcomeIntro: true });
 		void mode.getUserInput();
-		await term.waitForRender();
-		writes = [];
-		const write = term.write.bind(term);
-		vi.spyOn(term, "write").mockImplementation(data => {
-			writes.push(data);
-			write(data);
-		});
-		for (let i = 0; i < rows; i++) mode.chatContainer.addChild(new Text(`TRANSCRIPT ${i}`, 0, 0));
-		mode.ui.requestRender();
+		await term.settle();
+		for (let i = 0; i < rows; i++) mode.present(() => jsx("text", { text: `TRANSCRIPT ${i}` }));
 		const last = `TRANSCRIPT ${rows - 1}`;
-		await term.waitForRender(() => screen(term).includes(last));
+		await term.waitFor(screen => rowOf(screen, last) !== -1);
+		await term.settle();
+		firstWrite = term.memory.output.length;
 		return last;
 	}
 
-	async function runCommand(command: string, shown: string): Promise<string[]> {
-		term.sendInput(command);
-		await term.waitForRender(() => screen(term).some(row => row.includes(command)));
-		const beforeOpen = screen(term);
-		term.sendInput("\r");
-		await term.waitForRender(() => screen(term).some(row => row.includes(shown)));
-		return beforeOpen;
+	async function runCommand(command: string, shown: string): Promise<void> {
+		term.type(command);
+		await term.waitFor(screen => screen.some(row => row.includes(command)));
+		term.press("enter");
+		await term.waitFor(screen => screen.some(row => row.includes(shown)));
+	}
+
+	async function closeReport(title: string): Promise<void> {
+		term.press("escape");
+		await term.waitFor(screen => !screen.some(row => row.includes(title)));
+		await term.settle();
 	}
 
 	function expectTranscript(rows: number): void {
-		const buffer = term.getScrollBuffer().map(row => Bun.stripANSI(row).trimEnd());
+		const buffer = [...term.scrollback(), ...term.screen()].map(row => row.trim());
 		expect(buffer.filter(row => /^TRANSCRIPT \d+$/.test(row))).toEqual(
 			Array.from({ length: rows }, (_, index) => `TRANSCRIPT ${index}`),
 		);
-		expect(writes.join("")).not.toContain("\x1b[3J");
+		expect(term.memory.output.slice(firstWrite).join("")).not.toContain("\x1b[3J");
 	}
 
 	it.each([5, 40])(
 		"opens `/changelog full` as a scrollable full-screen page and Esc preserves the conversation (%i transcript rows)",
 		async rows => {
 			const last = await mountTranscript(rows);
-			const beforeOpen = await runCommand("/changelog full", "Full Changelog");
-			expect(screen(term).some(row => row.includes("PgUp/PgDn scroll"))).toBe(true);
-			expect(screen(term).some(row => row.includes(last))).toBe(false);
-			const page = screen(term).join("\n");
-			term.sendInput("\x1b[6~");
-			await term.waitForRender(() => screen(term).join("\n") !== page);
-			expect(screen(term).some(row => row.includes("Full Changelog"))).toBe(true);
+			const before = rowOf(term.screen(), last);
+			await runCommand("/changelog full", "Full Changelog");
+			expect(term.engine.isMainScreen).toBe(false);
+			expect(term.screen().some(row => row.includes("PgUp/PgDn scroll"))).toBe(true);
+			expect(rowOf(term.screen(), last)).toBe(-1);
+			const page = term.screen().join("\n");
+			term.press("pagedown");
+			await term.waitFor(screen => screen.join("\n") !== page);
+			expect(term.screen().some(row => row.includes("Full Changelog"))).toBe(true);
 
-			term.sendInput("\x1b");
-			await term.waitForRender(() => !screen(term).some(row => row.includes("Full Changelog")));
+			await closeReport("Full Changelog");
+			expect(term.engine.isMainScreen).toBe(true);
+			expect(rowOf(term.screen(), last)).toBe(before);
 			expectTranscript(rows);
-			// Typing can open an inline completion row; compare against the
-			// screen immediately before the fullscreen page, not before typing.
-			expect(screen(term).indexOf(last)).toBe(beforeOpen.indexOf(last));
 			// Nothing of the page reached the main screen, and no transcript row was duplicated.
-			const buffer = term.getScrollBuffer().map(row => Bun.stripANSI(row).trimEnd());
-			expect(buffer.filter(row => row === last)).toHaveLength(1);
+			const buffer = [...term.scrollback(), ...term.screen()];
+			expect(buffer.filter(row => row.trim() === last)).toHaveLength(1);
 			expect(buffer.some(row => row.includes("Full Changelog"))).toBe(false);
 		},
 	);
 
 	it("shows a fitting report as an overlay and Esc restores the conversation", async () => {
 		const last = await mountTranscript(40);
+		const before = rowOf(term.screen(), last);
 		await runCommand("/tools", "Available Tools");
-		expect(screen(term).some(row => row.includes("to close"))).toBe(true);
-		// The overlay does not move stable transcript rows into history.
-		expect(screen(term).some(row => row.startsWith("TRANSCRIPT"))).toBe(true);
+		expect(term.screen().some(row => row.includes("to close"))).toBe(true);
+		expect(term.engine.isMainScreen).toBe(true);
+		expect(term.scrollback().some(row => row.includes("Available Tools"))).toBe(false);
 
-		term.sendInput("\x1b");
-		await term.waitForRender(() => !screen(term).some(row => row.includes("Available Tools")));
+		await closeReport("Available Tools");
+		expect(mode.shell.overlays.open()).toBe(false);
+		expect(rowOf(term.screen(), last)).toBe(before);
 		expectTranscript(40);
-		expect(screen(term).includes(last)).toBe(true);
 	});
 
 	it.each([
@@ -140,8 +141,9 @@ describe("text-mode command reports on a real terminal core", () => {
 	])("keeps streaming and HUD geometry intact while %s is open", async (command, title) => {
 		await mountTranscript(40);
 		vi.spyOn(session, "getAsyncJobTree").mockReturnValue({ running: [], recent: [], agents: [] });
-		mode.todoContainer.addChild(new Text("TODO_HUD", 0, 0));
-		mode.statusContainer.addChild(new Text("JOB_HUD", 0, 0));
+		const { dock } = mode.shell;
+		dock.slot("todo").set(() => jsx("text", { text: "TODO_HUD" }));
+		dock.slot("status").set(() => jsx("text", { text: "JOB_HUD" }));
 		const message: AssistantMessage = {
 			role: "assistant",
 			content: [{ type: "text", text: "STREAM_RUNNING" }],
@@ -165,34 +167,44 @@ describe("text-mode command reports on a real terminal core", () => {
 			message,
 			assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "STREAM_RUNNING", partial: message },
 		});
-		mode.ui.requestRender();
-		await term.waitForRender(() => screen(term).some(row => row.includes("STREAM_RUNNING")));
-		const before = screen(term);
-		const mutableTop = mode.ui.getMutableViewport().top;
+		await term.waitFor(screen => rowOf(screen, "STREAM_RUNNING") >= 0);
+		const before = term.screen();
+		const history = term.scrollback();
 		await executeBuiltinSlashCommand(command, { ctx: mode });
-		await term.waitForRender(() => screen(term).some(row => row.includes(title)));
-		expect(mode.ui.hasOverlay()).toBeTrue();
-		expect(mode.reportContainer.children).toHaveLength(0);
-		expect(mode.ui.getMutableViewport().top).toBe(mutableTop);
+		await term.waitFor(screen => screen.some(row => row.includes(title)));
+		expect(mode.shell.overlays.open()).toBe(true);
+		expect(dock.slot("report").occupied()).toBe(false);
 		const partial: AssistantMessage = { ...message, content: [{ type: "text", text: "STREAM_RUNNING_UPDATED" }] };
 		await mode.eventController.handleEvent({
 			type: "message_update",
 			message: partial,
 			assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "_UPDATED", partial },
 		});
-		term.sendInput("\x1b");
-		await term.waitForRender(
-			() => !mode.ui.hasOverlay() && screen(term).some(row => row.includes("STREAM_RUNNING_UPDATED")),
-		);
+		await closeReport(title);
+		await term.waitFor(screen => rowOf(screen, "STREAM_RUNNING_UPDATED") >= 0);
 		for (const marker of ["TODO_HUD", "JOB_HUD"]) {
-			expect(before.findIndex(row => row.includes(marker))).toBeGreaterThanOrEqual(0);
-			expect(screen(term).findIndex(row => row.includes(marker))).toBe(
-				before.findIndex(row => row.includes(marker)),
-			);
+			expect(rowOf(before, marker)).toBeGreaterThanOrEqual(0);
+			expect(rowOf(term.screen(), marker)).toBe(rowOf(before, marker));
 		}
+		expect(rowOf(term.screen(), "STREAM_RUNNING_UPDATED")).toBe(rowOf(before, "STREAM_RUNNING"));
+		expect(term.scrollback()).toEqual(history);
+		expect(term.scrollback().join("\n")).not.toContain(title);
 		expectTranscript(40);
-		expect(term.getScrollBuffer().join("\n")).not.toContain(title);
 		await mode.eventController.handleEvent({ type: "message_end", message: partial });
+	});
+
+	it.each([3, 40])("restores every visible row after opening SSH help over %i transcript rows", async rows => {
+		await mountTranscript(rows);
+		const before = term.screen();
+		const history = term.scrollback();
+		await executeBuiltinSlashCommand("/ssh help", { ctx: mode });
+		await term.waitFor(screen => screen.some(row => row.includes("SSH Host Management")));
+		expect(mode.shell.overlays.open()).toBe(true);
+		expect(mode.shell.dock.slot("report").occupied()).toBe(false);
+		await closeReport("SSH Host Management");
+		expect(term.screen()).toEqual(before);
+		expect(term.scrollback()).toEqual(history);
+		expectTranscript(rows);
 	});
 
 	it.each([
@@ -201,15 +213,16 @@ describe("text-mode command reports on a real terminal core", () => {
 		["/ssh help", "SSH Host Management"],
 		["/ssh list", "SSH Hosts"],
 	])("`%s` reports outside the transcript and Esc takes it away", async (command, title) => {
-		await mountTranscript(40);
-		const blocks = mode.chatContainer.children.length;
+		const last = await mountTranscript(40);
+		const lastRow = rowOf(term.screen(), last);
+		const blocks = mode.shell.transcript.blocks().length;
 		await runCommand(command, title);
-		expect(mode.chatContainer.children).toHaveLength(blocks);
+		expect(mode.shell.transcript.blocks()).toHaveLength(blocks);
 
-		term.sendInput("\x1b");
-		await term.waitForRender(() => !screen(term).some(row => row.includes(title)));
+		await closeReport(title);
+		expect(rowOf(term.screen(), last)).toBe(lastRow);
 		expectTranscript(40);
-		const buffer = term.getScrollBuffer().map(row => Bun.stripANSI(row));
+		const buffer = [...term.scrollback(), ...term.screen()];
 		expect(buffer.some(row => row.includes(title))).toBe(false);
 	});
 });

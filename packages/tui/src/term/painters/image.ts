@@ -1,0 +1,126 @@
+/**
+ * `image`: a registered blob drawn inline through the terminal's image
+ * protocol (kitty, iTerm2, SIXEL) at its natural size in cells, shrunk
+ * (never grown) to the width it got, its `max` box and the rows its parent
+ * fixes.
+ *
+ * Without a drawable picture (no image protocol, no blob, no pixel size, a
+ * format the protocol cannot draw, past the image budget) it shows its `alt`
+ * text in `muted`, cut to the width, in the rows the picture would take.
+ */
+import type { TspExtent, TspImageProps } from "@oh-my-pi/pi-wire";
+import { ImagePlaceholder } from "../../components/image-placeholder";
+import type { ImageRequest, ImageRows } from "../../driver/images/store";
+import type { UiNode } from "../../node";
+import { type BlobEntry, getBlob } from "../../native/blobs";
+import { truncate } from "../../text/width";
+import { type Block, definePainter, type PaintContext } from "../paint";
+
+const kBase64 = Symbol("pi-tui.image.base64");
+
+interface EncodedBlob extends BlobEntry {
+	[kBase64]?: string;
+}
+
+/** The base64 text of a blob's bytes (encoded once per blob). */
+function base64Of(entry: EncodedBlob): string {
+	let data = entry[kBase64];
+	if (data === undefined) {
+		data = Buffer.from(entry.bytes.buffer, entry.bytes.byteOffset, entry.bytes.byteLength).toString("base64");
+		entry[kBase64] = data;
+	}
+	return data;
+}
+
+/** Cells an extent stands for on an axis `full` cells long (`"20ch"`, `"4lines"`, or a share). */
+function extentCells(extent: TspExtent | undefined, full: number | undefined): number | undefined {
+	if (extent === undefined) return undefined;
+	if (typeof extent === "number") return full === undefined ? undefined : Math.max(1, Math.floor(extent * full));
+	const cells = Number.parseInt(extent, 10);
+	return Number.isFinite(cells) && cells > 0 ? cells : undefined;
+}
+
+/** The fallback label of an image node, styled. */
+export function imageLabel(node: UiNode, cx: PaintContext): string {
+	const props = node.props() as TspImageProps;
+	return cx.theme.fg("muted", props.alt ?? "[Image]");
+}
+
+/** A picture to draw: a registered blob, its pixel size and an optional cell cap. */
+export interface Picture {
+	readonly blob?: string;
+	readonly w?: number;
+	readonly h?: number;
+	readonly max?: TspImageProps["max"];
+}
+
+/**
+ * The rows of `picture` at the context's size, with `label` (styled) as the
+ * text shown when it cannot be drawn.
+ */
+export function paintPicture(picture: Picture, cx: PaintContext, label: string): Block {
+	return { rows: pictureRows(picture, cx, label)?.rows ?? [truncate(label, cx.width)] };
+}
+
+/** Request the driver's rows, including whether the picture can actually draw. */
+export function pictureRows(
+	picture: Picture,
+	cx: PaintContext,
+	label: string,
+	underlay?: ImageRequest["underlay"],
+): ImageRows | undefined {
+	const entry = picture.blob ? getBlob(picture.blob) : undefined;
+	if (!cx.images || !entry || !picture.blob || !picture.w || !picture.h) return undefined;
+	const fallback = truncate(label, cx.width);
+	const cell = cx.images.cell();
+	const maxColumns = Math.max(1, Math.min(cx.width, extentCells(picture.max?.w, cx.width) ?? cx.width));
+	const height = cx.height ?? (underlay ? cx.viewportRows : undefined);
+	const maxRows = Math.max(
+		1,
+		Math.min(height ?? Number.POSITIVE_INFINITY, extentCells(picture.max?.h, height) ?? Number.POSITIVE_INFINITY),
+	);
+	// Natural size when it fits; else the caps (the store scales to fit both, either way).
+	const fits = Math.ceil(picture.w / cell.w) <= maxColumns && Math.ceil(picture.h / cell.h) <= maxRows;
+	return cx.images.rows(
+		{ key: picture.blob, data: base64Of(entry), mime: entry.mime, widthPx: picture.w, heightPx: picture.h },
+		{
+			fallback,
+			order: cx.imageOrder,
+			...(underlay ? { underlay } : {}),
+			...(!fits ? { maxColumns, ...(Number.isFinite(maxRows) ? { maxRows } : {}) } : {}),
+		},
+	);
+}
+
+/** The rows of image `node` at the context's size (`label`: its fallback text, styled). */
+export function paintImage(node: UiNode, cx: PaintContext, label = imageLabel(node, cx)): Block {
+	return paintPicture(node.props() as TspImageProps, cx, label);
+}
+
+/** An openable transcript image. Its local link lives in text cells under the raster. */
+export interface ImageOpening {
+	/** Encoded terminal target; absent if hyperlinks are disabled or no target can be resolved. */
+	readonly uri?: string;
+	/** Stable occurrence identity if a stream reconstructs this node. */
+	readonly key?: string;
+}
+
+const placeholders = new WeakMap<UiNode, { key?: string; renderer: ImagePlaceholder }>();
+
+export function paintOpenableImage(node: UiNode, cx: PaintContext, label: string, opening: ImageOpening): Block {
+	if (!cx.images) return paintImage(node, cx, label);
+	let cached = placeholders.get(node);
+	if (!cached || cached.key !== opening.key) {
+		cached = { key: opening.key, renderer: new ImagePlaceholder(opening.key) };
+		placeholders.set(node, cached);
+	}
+	const { renderer } = cached;
+	const rows = pictureRows(node.props() as TspImageProps, cx, label, (columns, height) =>
+		renderer.render(columns, height, cx.hyperlinks ? opening.uri : undefined, {
+			fallbackColor: text => `\x1b[2m${cx.theme.fg("dim", text)}\x1b[22m`,
+		}),
+	);
+	return { rows: rows?.rows ?? [truncate(label, cx.width)] };
+}
+
+definePainter("image", (node, cx) => paintImage(node, cx));

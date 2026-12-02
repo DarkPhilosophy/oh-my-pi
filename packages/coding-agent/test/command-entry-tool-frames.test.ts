@@ -1,216 +1,170 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
-import * as path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import * as advisorFiles from "../src/advisor";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { Text } from "@oh-my-pi/pi-tui";
-import { ToolExecutionComponent } from "@oh-my-pi/pi-tui/chat/tool-execution";
-import { createUsageRowBlock } from "@oh-my-pi/pi-tui/overlays/usage-row";
-import { Composer } from "@oh-my-pi/pi-tui/prompt/composer";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import type { EvalToolDetails } from "@oh-my-pi/pi-tui/tools/eval";
+import { jsx } from "@oh-my-pi/pi-tui/jsx-runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { VirtualTerminal } from "../../tui/test/virtual-terminal";
+import * as advisorFiles from "../src/advisor";
+import { CombinedAutocompleteProvider } from "../src/autocomplete/autocomplete";
+import { ModelRegistry } from "../src/config/model-registry";
+import { resetSettingsForTest, Settings } from "../src/config/settings";
+import { usageRowBlock } from "../src/modes/controllers/event-blocks";
+import { InteractiveMode } from "../src/modes/interactive-mode";
+import { AgentSession } from "../src/session/agent-session";
+import { SessionManager } from "../src/session/session-manager";
+import type { EvalToolDetails } from "../src/tools/details/eval";
+import { ToolBlock, ToolCall } from "../src/ui/transcript/tool-block";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
 
-const COLS = 120;
-const ROWS = 32;
-const plain = (rows: readonly string[]): string[] => rows.map(row => Bun.stripANSI(row).trimEnd());
+const prior = Array.from({ length: 40 }, (_, index) => `PRIOR_CARD_ROW_${index}`);
+const bashTail = Array.from({ length: 10 }, (_, index) => `BASH_OUT_${index + 41}`);
+
+let temp: TempDir;
+let session: AgentSession;
+let mode: InteractiveMode;
+let terminal: ModeTerminal;
+
+beforeEach(async () => {
+	resetSettingsForTest();
+	temp = await TempDir.create("command-entry-frames-");
+	await Settings.init({ inMemory: true, cwd: temp.path(), agentDir: temp.path() });
+	const settings = Settings.isolated({ "display.commandSuggestionsPopup": true, "startup.quiet": true });
+	const modelRegistry = new ModelRegistry(createInMemoryAuthStorage());
+	const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
+	if (!model) throw new Error("Expected the bundled test model");
+	session = new AgentSession({
+		agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
+		sessionManager: SessionManager.inMemory(temp.path()),
+		settings,
+		modelRegistry,
+	});
+	vi.spyOn(session, "prompt").mockImplementation(async () => {
+		throw new Error("Command-entry tests must not invoke a model");
+	});
+	vi.spyOn(advisorFiles, "resolveAdvisorConfigEditPath").mockImplementation(async scope =>
+		temp.join(scope, "WATCHDOG.yml"),
+	);
+	vi.spyOn(advisorFiles, "loadWatchdogConfigFile").mockResolvedValue({ advisors: [{ name: "Preview reviewer" }] });
+	vi.spyOn(advisorFiles, "saveWatchdogConfigFile").mockImplementation(async () => {
+		throw new Error("Opening and closing the advisor editor must not save configuration");
+	});
+	terminal = createModeTerminal({ columns: 120, rows: 32, settings });
+	mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, terminal.frame);
+	await mode.init({ suppressWelcomeIntro: true });
+	void mode.getUserInput();
+});
+
+afterEach(async () => {
+	mode?.stop();
+	await mode?.shell.stop();
+	terminal?.dispose();
+	if (session) Reflect.deleteProperty(session, "isStreaming");
+	await session?.dispose();
+	await temp?.remove();
+	vi.restoreAllMocks();
+	resetSettingsForTest();
+});
+
+function mountSettled(call: ToolCall): void {
+	const { transcript } = mode.shell;
+	transcript.settle(transcript.append(() => ToolBlock({ call })));
+}
+
+async function mountCompletedFrames(): Promise<void> {
+	const { transcript } = mode.shell;
+	transcript.settle(transcript.append(() => jsx("rows", { lines: prior })));
+	const code = Array.from({ length: 26 }, (_, index) => `const EVAL_CODE_${index} = ${index};`).join("\n");
+	const evaluation = new ToolCall({ name: "eval", id: "command-eval", args: { language: "js", code } });
+	const details: EvalToolDetails = {
+		language: "js",
+		languages: ["js"],
+		cells: [{ index: 0, code, language: "js", output: "EVAL_RESULT_COMPLETE", status: "complete", statusEvents: [] }],
+	};
+	evaluation.updateResult({ content: [{ type: "text", text: "EVAL_RESULT_COMPLETE" }], details }, false);
+	mountSettled(evaluation);
+	const bash = new ToolCall({ name: "bash", id: "command-bash", args: { command: "echo BASH_COMMAND_ANCHOR" } });
+	const text = Array.from({ length: 51 }, (_, index) => `BASH_OUT_${index}`).join("\n");
+	bash.updateResult({ content: [{ type: "text", text }], details: { exitCode: 0 } }, false);
+	mountSettled(bash);
+	transcript.settle(
+		transcript.append(() => usageRowBlock({ usage: { input: 11, output: 7, cacheRead: 0, cacheWrite: 0 }, durationMs: 1000 })),
+	);
+	await terminal.waitFor(rows => rows.some(row => row.includes("7.0/s")));
+	expect(terminal.scrollback()).toContain(prior[0]!);
+	Object.defineProperty(session, "isStreaming", { configurable: true, get: () => true });
+}
+
+function expectCompletedFrames(): void {
+	const tape = terminal.text();
+	const rows = tape.split("\n");
+	expect(Array.from(tape.matchAll(/\bPRIOR_CARD_ROW_\d+\b/g), match => match[0])).toEqual(prior);
+	expect(Array.from(tape.matchAll(/\bBASH_OUT_\d+\b/g), match => match[0])).toEqual(bashTail);
+	const lastOutput = rows.findIndex(row => row.includes("BASH_OUT_50"));
+	const usage = rows.findIndex(row => row.includes("7.0/s"));
+	expect(usage).toBeGreaterThan(lastOutput);
+	expect(rows.slice(lastOutput + 1, usage).some(row => /^[╰└]/u.test(row))).toBe(true);
+	const evalResult = rows.findIndex(row => row.includes("EVAL_RESULT_COMPLETE"));
+	const bashCommand = rows.findIndex(row => row.includes("BASH_COMMAND_ANCHOR"));
+	expect(evalResult).toBeGreaterThanOrEqual(0);
+	expect(bashCommand).toBeGreaterThan(evalResult);
+	expect(rows.slice(evalResult + 1, bashCommand).some(row => /^[╰└]/u.test(row))).toBe(true);
+	expect(rows.filter(row => row.includes("EVAL_RESULT_COMPLETE"))).toHaveLength(1);
+}
 
 describe("command entry preserves completed tool frames", () => {
-	let temp: TempDir;
-	let auth: AuthStorage;
-	let session: AgentSession;
-	let mode: InteractiveMode;
-	let terminal: VirtualTerminal;
-	let cards: ToolExecutionComponent[];
-	let usageLine: string;
-	let terminalWrites: string[];
-
-	beforeAll(() => initTheme());
-	beforeEach(async () => {
-		resetSettingsForTest();
-		temp = TempDir.createSync("command-entry-frames-");
-		await Settings.init({ inMemory: true, cwd: temp.path() });
-		auth = await AuthStorage.create(path.join(temp.path(), "testauth.db"));
-		const modelRegistry = new ModelRegistry(auth);
-		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected the bundled test model");
-		session = new AgentSession({
-			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
-			sessionManager: SessionManager.create(temp.path(), temp.path()),
-			settings: Settings.isolated(),
-			modelRegistry,
-		});
-		vi.spyOn(session, "prompt").mockImplementation(async () => {
-			throw new Error("Command-entry tests must not invoke a model");
-		});
-		vi.spyOn(advisorFiles, "resolveAdvisorConfigEditPath").mockImplementation(async scope =>
-			path.join(temp.path(), scope, "WATCHDOG.yml"),
-		);
-		vi.spyOn(advisorFiles, "loadWatchdogConfigFile").mockImplementation(async () => ({
-			advisors: [{ name: "Preview reviewer" }],
-		}));
-		vi.spyOn(advisorFiles, "saveWatchdogConfigFile").mockImplementation(async () => {
-			throw new Error("Opening and closing the advisor editor must not save configuration");
-		});
-		terminal = new VirtualTerminal(COLS, ROWS);
-		const composer = new Composer({ terminal });
-		mode = new InteractiveMode(session, "test", () => {}, undefined, undefined, undefined, composer);
-		cards = [];
-		await mode.init({ suppressWelcomeIntro: true });
-		void mode.getUserInput();
-		await terminal.waitForRender();
-		terminalWrites = [];
-		const write = terminal.write.bind(terminal);
-		vi.spyOn(terminal, "write").mockImplementation(data => {
-			terminalWrites.push(data);
-			write(data);
-		});
-		mode.editor.commandSuggestionsPopup = true;
-	});
-
-	afterEach(async () => {
-		for (const card of cards ?? []) card.stopAnimation();
-		vi.restoreAllMocks();
-		if (session) Reflect.deleteProperty(session, "isStreaming");
-		mode?.stop();
-		await session?.dispose();
-		auth?.close();
-		temp?.removeSync();
-		resetSettingsForTest();
-	});
-
-	function makeCard(name: string, args: Record<string, unknown>): ToolExecutionComponent {
-		const card = new ToolExecutionComponent(name, args, { liveRegion: mode.chatContainer }, undefined, mode.ui);
-		cards.push(card);
-		card.setArgsComplete();
-		card.setExecutionStarted();
-		return card;
-	}
-
-	async function mountCompletedFrames(): Promise<void> {
-		for (let index = 0; index < 40; index++) mode.chatContainer.addChild(new Text(`PRIOR_ROW_${index}`, 0, 0));
-		const code = Array.from({ length: 26 }, (_, index) => `const EVAL_CODE_${index} = ${index};`).join("\n");
-		const evalCard = makeCard("eval", { language: "js", code });
-		const details: EvalToolDetails = {
-			language: "js",
-			languages: ["js"],
-			cells: [
-				{ index: 0, code, language: "js", output: "EVAL_RESULT_COMPLETE", status: "complete", statusEvents: [] },
-			],
-		};
-		evalCard.updateResult({ content: [{ type: "text", text: "EVAL_RESULT_COMPLETE" }], details }, false);
-		mode.chatContainer.addChild(evalCard);
-		const bashCard = makeCard("bash", { command: "printf '%s\\n' BASH_COMMAND_ANCHOR" });
-		bashCard.updateResult(
-			{
-				content: [{ type: "text", text: Array.from({ length: 51 }, (_, index) => `BASH_OUT_${index}`).join("\n") }],
-				details: { exitCode: 0 },
-			},
-			false,
-		);
-		mode.chatContainer.addChild(bashCard);
-		const usage = createUsageRowBlock(
-			{
-				input: 11,
-				output: 7,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 18,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			1600,
-			100,
-		);
-		usageLine = plain(usage.render(COLS)).find(row => row.length > 0)!;
-		mode.chatContainer.addChild(usage);
-		mode.ui.requestRender();
-		await terminal.waitForRender(() => plain(terminal.getViewport()).includes(usageLine));
-		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => true });
-	}
-
-	function expectCompletedFrames(): void {
-		const rows = plain(terminal.getScrollBuffer());
-		const bashMarkers = Array.from(rows.join("\n").match(/\bBASH_OUT_\d+\b/g) ?? []);
-		expect(bashMarkers).toEqual(Array.from({ length: 10 }, (_, index) => `BASH_OUT_${index + 41}`));
-		const lastOutput = rows.findIndex(row => /\bBASH_OUT_50\b/.test(row));
-		const usage = rows.indexOf(usageLine);
-		expect(usage).toBeGreaterThan(lastOutput);
-		expect(rows.slice(lastOutput + 1, usage).some(row => /^[╰└]/u.test(row))).toBe(true);
-		const evalResult = rows.findIndex(row => row.includes("EVAL_RESULT_COMPLETE"));
-		const bashCommand = rows.findIndex(row => row.includes("BASH_COMMAND_ANCHOR"));
-		expect(evalResult).toBeGreaterThanOrEqual(0);
-		expect(bashCommand).toBeGreaterThan(evalResult);
-		expect(rows.slice(evalResult + 1, bashCommand).some(row => /^[╰└]/u.test(row))).toBe(true);
-		expect(rows.filter(row => row.includes("EVAL_RESULT_COMPLETE"))).toHaveLength(1);
-		expect(terminalWrites.join("")).not.toContain("\x1b[3J");
-	}
-
-	it.each(["/advisor configure", "/adisor configure"])(
-		"keeps Bash/Eval bodies and borders intact while typing and clearing %s",
-		async command => {
-			await mountCompletedFrames();
-			expectCompletedFrames();
-			terminal.sendInput("/");
-			await terminal.waitForRender();
-			terminal.sendInput(command.slice(1));
-			await terminal.waitForRender(() => mode.editor.getText() === command);
-			terminal.sendInput("\x15");
-			await terminal.waitForRender(() => mode.editor.getText() === "");
-			expectCompletedFrames();
-			expect(session.prompt).not.toHaveBeenCalled();
-		},
-	);
-
-	it("opens and closes the advisor overlay while streaming without cropping completed tool frames", async () => {
+	it.each(["/advisor configure", "/adisor configure"])("keeps both completed frames after clearing %s", async command => {
 		await mountCompletedFrames();
-		terminal.sendInput("/advisor configure");
-		await terminal.waitForRender(() => mode.editor.getText() === "/advisor configure");
-		terminal.sendInput("\r");
-		await terminal.waitForRender(
-			() => mode.ui.hasOverlay() && plain(terminal.getViewport()).some(row => row.includes("Global")),
-		);
-		expect(mode.ui.hasOverlay()).toBe(true);
-		terminal.sendInput("\x1b");
-		await terminal.waitForRender(() => !mode.ui.hasOverlay());
+		mode.composer.setAutocomplete(new CombinedAutocompleteProvider([{ name: "advisor" }, { name: "other" }]));
 		expectCompletedFrames();
+		const mark = terminal.memory.output.length;
+		terminal.type("/");
+		await terminal.waitFor(rows => rows.some(row => /│\s+❯ advisor\s+│/u.test(row)), 2000);
+		terminal.type(command.slice(1));
+		await terminal.waitFor(rows => rows.some(row => row.includes(command)), 2000);
+		terminal.press("ctrl+u");
+		await terminal.waitFor(rows => rows.every(row => !row.includes(command)), 2000);
+		expectCompletedFrames();
+		expect(terminal.memory.output.slice(mark).join("")).not.toContain("\x1b[3J");
+		expect(session.prompt).not.toHaveBeenCalled();
+	});
+
+	it("closes the live advisor overlay without cropping completed frames", async () => {
+		await mountCompletedFrames();
+		const mark = terminal.memory.output.length;
+		terminal.type("/advisor configure");
+		await terminal.waitFor(rows => rows.some(row => row.includes("/advisor configure")));
+		terminal.press("enter");
+		await terminal.waitFor(rows => rows.some(row => row.includes("Global")));
+		terminal.press("esc");
+		await terminal.waitFor(rows => rows.every(row => !row.includes("Global")));
+		expectCompletedFrames();
+		expect(terminal.memory.output.slice(mark).join("")).not.toContain("\x1b[3J");
 		expect(advisorFiles.saveWatchdogConfigFile).not.toHaveBeenCalled();
 		expect(session.prompt).not.toHaveBeenCalled();
 	});
 
 	it("replaces a tall edit preview with both short error lines and a closed frame", async () => {
-		for (let index = 0; index < 40; index++) mode.chatContainer.addChild(new Text(`EDIT_PRIOR_${index}`, 0, 0));
-		const card = makeCard("edit", { path: "fixture.ts", edits: [{ loc: "1", content: "changed" }] });
-		card.updateStreamPreview({
-			files: [
-				{
-					path: "fixture.ts",
-					diff: Array.from({ length: 40 }, (_, index) => `+${index + 1}|preview_${index}`).join("\n"),
-				},
-			],
-			streaming: false,
-		});
-		mode.chatContainer.addChild(card);
-		mode.ui.requestRender();
-		await terminal.waitForRender();
-		card.updateResult(
-			{ content: [{ type: "text", text: "EDIT_ERROR_FIRST\nEDIT_ERROR_SECOND" }], isError: true },
-			false,
-		);
-		mode.ui.requestRender();
-		await terminal.waitForRender(() => plain(terminal.getViewport()).some(row => row.includes("EDIT_ERROR_SECOND")));
-		const rows = plain(terminal.getViewport());
+		const { transcript } = mode.shell;
+		transcript.settle(transcript.append(() => jsx("rows", { lines: prior })));
+		const path = "fixture.ts";
+		const call = new ToolCall({ name: "edit", id: "failed-edit", args: { path } });
+		call.setRenderContext({ editMode: "hashline" });
+		const block = transcript.append(() => ToolBlock({ call }));
+		call.setArgsComplete();
+		call.setExecutionStarted();
+		const diff = Array.from({ length: 40 }, (_, index) => `+${index + 1}|preview_${index}`).join("\n");
+		call.updateStreamPreview({ generation: 1, streaming: false, files: [{ path, diff }] });
+		await terminal.waitFor(rows => rows.some(row => row.includes("preview_39")));
+		const mark = terminal.memory.output.length;
+		call.updateResult({ content: [{ type: "text", text: "EDIT_ERROR_FIRST\nEDIT_ERROR_SECOND" }], isError: true }, false);
+		transcript.settle(block);
+		await terminal.waitFor(rows => rows.some(row => row.includes("EDIT_ERROR_SECOND")));
+		const rows = terminal.screen();
 		const first = rows.findIndex(row => row.includes("EDIT_ERROR_FIRST"));
 		const second = rows.findIndex(row => row.includes("EDIT_ERROR_SECOND"));
 		expect(first).toBeGreaterThanOrEqual(0);
 		expect(second).toBe(first + 1);
 		expect(rows[second + 1]).toMatch(/^[╰└]/u);
-		expect(rows.some(row => /preview_\d+/.test(row))).toBe(false);
-		expect(terminalWrites.join("")).not.toContain("\x1b[3J");
+		expect(terminal.text()).not.toMatch(/preview_\d+/);
+		expect(terminal.memory.output.slice(mark).join("")).not.toContain("\x1b[3J");
 	});
 });

@@ -1,0 +1,367 @@
+/**
+ * The interactive app's UI shell: one pi-tui surface holding the transcript
+ * (main), the dock (composer and live chrome) and the overlay stack (layer),
+ * running natively in Tern or in the terminal renderer elsewhere.
+ *
+ * Controllers never build regions themselves: they append transcript blocks,
+ * fill dock slots and open overlays; the shell orders them for the renderer
+ * in use.
+ *
+ * @example
+ * ```ignore
+ * const shell = new Shell();
+ * shell.dock.slot("composer").set(() => <Composer model={composer} />);
+ * await shell.start({ theme: currentTheme, title: "omp" });
+ * const block = shell.transcript.append(() => <UserMessage message={message} />);
+ * shell.transcript.settle(block);
+ * ```
+ */
+import {
+	type Accessor,
+	batch,
+	createRoot,
+	createSurface,
+	effect,
+	type Host,
+	type KeyEvent,
+	resolveChildren,
+	type Reactive,
+	type Signal,
+	type Surface,
+	signal,
+	startHost,
+	type UiNode,
+	untrack,
+} from "@oh-my-pi/pi-tui";
+import type { InputEvent, TerminalCapabilities, TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
+import { DEFAULT_CELL } from "@oh-my-pi/pi-tui/driver/images/fit";
+import type { MouseTracking } from "@oh-my-pi/pi-tui/driver/io";
+import type { RightPanelOverlay } from "@oh-my-pi/pi-tui/right-panel";
+import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
+
+let terminalStylesLoaded = false;
+/**
+ * Register every terminal look on first terminal-renderer start. Native Tern
+ * surfaces render in the terminal itself and never consult terminal painters,
+ * keeping the ~330 style modules off native startup.
+ */
+function ensureTerminalStylesLoaded(): void {
+	if (terminalStylesLoaded) return;
+	terminalStylesLoaded = true;
+	require("../styles");
+}
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { Dock, type DockSlot, NATIVE_DOCK, NATIVE_TAIL, TERMINAL_DOCK } from "./dock";
+import { Overlays, within } from "./overlays";
+import { Transcript } from "./transcript";
+
+/** Configuration of {@link Shell.start}. */
+export interface ShellStartOptions {
+	readonly theme: Accessor<Theme>;
+	readonly title?: string;
+	/** The native surface's role (Tern treats `omp.session` as omp's chat session). */
+	readonly role?: string;
+	readonly version?: string;
+	/** Keys nothing on the focus path consumed: the app's global bindings. Return true when handled. */
+	readonly onKey?: (key: KeyEvent) => boolean;
+	/** Render natively when the terminal speaks TSP. Default true. */
+	readonly native?: boolean;
+	readonly driver?: TerminalDriverOptions;
+	/** Shortest gap between terminal frames, ms (may change at runtime: `tui.maxFps`). */
+	readonly frameInterval?: Reactive<number>;
+	/** Shared spinner period (ms), with 0 for static. */
+	readonly spinnerInterval?: Accessor<number>;
+	/** Force OSC 8 hyperlinks on or off in the terminal renderer (`tui.hyperlinks`); undefined follows the terminal. */
+	readonly hyperlinks?: Accessor<boolean | undefined>;
+	/** Draw headings at their size where the terminal supports text sizing (`tui.textSizing`, OSC 66). */
+	readonly textSizing?: Accessor<boolean>;
+	/** The terminal clock painters read (scripted replays); default the wall clock. */
+	readonly clock?: Accessor<number>;
+}
+
+/**
+ * An input interceptor: true consumes the event; an array replaces it (the replacements continue
+ * through the older interceptors, then reach the focus path); false passes it on.
+ */
+export type InputInterceptor = (event: InputEvent) => boolean | readonly InputEvent[];
+
+/** The terminal's size in cells. */
+export interface TerminalSize {
+	readonly columns: number;
+	readonly rows: number;
+}
+
+/** See the module docs. */
+export class Shell {
+	readonly transcript = new Transcript();
+	readonly dock = new Dock();
+	readonly overlays: Overlays;
+	readonly surface: Surface;
+	readonly #terminalSurface: Surface;
+	readonly #terminalRows = signal(true);
+	readonly #native: Signal<boolean> = signal(false);
+	readonly #hour12: Signal<boolean | undefined> = signal<boolean | undefined>(undefined);
+	readonly #imageCell = signal<NonNullable<TerminalCapabilities["cell"]> | undefined>(undefined, {
+		equals: (a, b) => a?.w === b?.w && a?.h === b?.h,
+	});
+	readonly #rightPanel = signal<RightPanelOverlay | undefined>(undefined);
+	readonly #size: Signal<TerminalSize> = signal<TerminalSize>({
+		columns: process.stdout.columns || 80,
+		rows: process.stdout.rows || 24,
+	});
+	#unwatchResize: (() => void) | undefined;
+	#unwatchHost: (() => void) | undefined;
+	#unwatchCapabilities: (() => void) | undefined;
+	#unwatchMouse: (() => void) | undefined;
+	readonly #inlineMouse = signal<MouseTracking>("off");
+	readonly #captureKey: InputInterceptor = event => {
+		if (event.type !== "key" || event.key.kind === "release") return false;
+		const owner = this.surface.focused();
+		if (!owner || owner.disposed) return false;
+		return batch(() => owner.handlers.onCaptureKey?.(event.key) ?? false);
+	};
+	// Startup and in-flight paste gates run first, then the focused node's reserved keys, then ordinary listeners.
+	readonly #interceptors: InputInterceptor[] = [this.#captureKey];
+	readonly #terminalFocusListeners = new Set<(focused: boolean) => void>();
+	#terminalFocused = true;
+	readonly #globalKeys: ((key: KeyEvent) => boolean)[] = [];
+	#home: UiNode | null = null;
+	#host: Host | undefined;
+	#stopping: Promise<void> | undefined;
+	#theme: Accessor<Theme> | undefined;
+
+	constructor() {
+		this.overlays = new Overlays({
+			focused: () => this.surface.focused(),
+			focus: node => this.surface.focus(node),
+			fallback: () => this.#home,
+		});
+		let terminalDock!: Accessor<readonly UiNode[]>;
+		this.surface = createSurface(() => {
+			terminalDock = resolveChildren(this.dock.terminalViews());
+			const nativeDock = this.dock.views(NATIVE_DOCK);
+			const nativeTail = this.dock.views(NATIVE_TAIL);
+			return {
+				main: () => (this.#native() ? [this.transcript.nativeNodes, nativeTail] : this.transcript.nodes),
+				dock: () => (this.#native() ? nativeDock : terminalDock),
+				layer: this.overlays.nodes,
+			};
+		});
+		this.#terminalSurface = { ...this.surface, main: this.transcript.nodes, dock: terminalDock };
+	}
+
+	/** Whether Tern renders the UI natively (reactive; false until started). */
+	readonly native: Accessor<boolean> = () => this.#native();
+
+	/** The terminal's clock (`hour12` from Tern's hello; undefined in a plain terminal or before start). */
+	readonly hour12: Accessor<boolean | undefined> = () => this.#hour12();
+
+	/** The terminal's size in cells (reactive; follows resizes once started). */
+	readonly size: Accessor<TerminalSize> = () => this.#size();
+
+	/** Cell geometry for terminal graphics; undefined for text-only and native surfaces. */
+	readonly terminalImageCell = (): NonNullable<TerminalCapabilities["cell"]> | undefined =>
+		this.#terminalRows() ? this.#imageCell() : undefined;
+
+	/** The running host (driver access, scrollback queries); undefined until started. */
+	get host(): Host | undefined {
+		return this.#host;
+	}
+
+	/** Replace the terminal's transient viewport panel without touching transcript history. */
+	setRightPanel(panel: RightPanelOverlay | undefined): void {
+		this.#rightPanel.set(panel);
+	}
+
+	/** Set inline mouse reporting; a modal screen's override lasts until it closes. */
+	setInlineMouse(tracking: MouseTracking): void {
+		this.#inlineMouse.set(tracking);
+	}
+
+	/** Start rendering on the process terminal. */
+	async start(options: ShellStartOptions): Promise<void> {
+		if (this.#stopping) await this.#stopping;
+		const host = await startHost({
+			surface: this.surface,
+			terminalSurface: this.#terminalSurface,
+			theme: options.theme,
+			separator: this.transcript.separator,
+			...(options.title ? { title: options.title } : {}),
+			// Tern names every omp surface "omp"; the terminal title is the session's own business.
+			surfaceTitle: "omp",
+			...(options.role ? { role: options.role } : {}),
+			...(options.version ? { version: options.version } : {}),
+			onKey: key => (options.onKey?.(key) ?? false) || this.#globalKeys.toReversed().some(handler => handler(key)),
+			intercept: event => this.#intercept(event, this.#interceptors.length - 1),
+			...(options.native === undefined ? {} : { native: options.native }),
+			...(options.driver ? { driver: options.driver } : {}),
+			...(options.frameInterval !== undefined ? { frameInterval: options.frameInterval } : {}),
+			...(options.spinnerInterval ? { spinnerInterval: options.spinnerInterval } : {}),
+			...(options.hyperlinks ? { hyperlinks: options.hyperlinks } : {}),
+			...(options.textSizing ? { textSizing: options.textSizing } : {}),
+			...(options.clock ? { clock: options.clock } : {}),
+			rightPanel: this.#rightPanel,
+			beforeTerminalRenderer: ensureTerminalStylesLoaded,
+		});
+		this.#host = host;
+		this.#unwatchMouse = createRoot(dispose => {
+			effect(() => host.setMouse(this.overlays.mouse() ?? this.#inlineMouse()));
+			return dispose;
+		});
+		this.#theme = options.theme;
+		const updateRenderer = (): void =>
+			batch(() => {
+				this.#native.set(host.native);
+				this.#terminalRows.set(host.terminalRows);
+				this.#hour12.set(host.hour12);
+			});
+		updateRenderer();
+		const updateImageCell = (caps: TerminalCapabilities): void => {
+			this.#imageCell.set(caps.images ? (caps.cell ?? DEFAULT_CELL) : undefined);
+		};
+		updateImageCell(host.driver.capabilities);
+		this.#unwatchCapabilities = host.driver.onCapabilities(updateImageCell);
+		// Optimistic Tern may fall back to rows; a Herdr relay starts with rows and adds its surface.
+		this.#unwatchHost = host.onChange(updateRenderer);
+		this.#size.set({ columns: host.driver.columns, rows: host.driver.rows });
+		this.#unwatchResize = host.driver.onResize((columns, rows) => this.#size.set({ columns, rows }));
+		this.transcript.attach(host);
+	}
+
+	/**
+	 * Rows the terminal dock draws below `slot` at the current width (the composer and the chrome
+	 * under it); undefined natively or before start.
+	 */
+	rowsBelow(slot: DockSlot): number | undefined {
+		const theme = this.#theme;
+		if (!theme || !this.#terminalRows.peek()) return undefined;
+		ensureTerminalStylesLoaded();
+		const env = staticEnvironment(untrack(theme));
+		const { columns } = this.#size.peek();
+		let rows = 0;
+		const measure = (view: unknown): void => {
+			if (typeof view === "function") measure(untrack(view as () => unknown));
+			else if (Array.isArray(view)) for (const item of view) measure(item);
+			else if (typeof view === "object" && view !== null && "kind" in view)
+				rows += renderBlock(view as UiNode, columns, { env }).rows.length;
+		};
+		for (const name of TERMINAL_DOCK.slice(TERMINAL_DOCK.indexOf(slot) + 1)) measure(this.dock.slot(name).view);
+		return rows;
+	}
+
+	/** Stop rendering and restore the terminal; the surface stays mounted. */
+	async stop(): Promise<void> {
+		const host = this.#host;
+		if (!host) return this.#stopping;
+		this.#host = undefined;
+		this.#unwatchResize?.();
+		this.#unwatchResize = undefined;
+		this.#unwatchHost?.();
+		this.#unwatchHost = undefined;
+		this.#unwatchCapabilities?.();
+		this.#unwatchCapabilities = undefined;
+		this.#unwatchMouse?.();
+		this.#unwatchMouse = undefined;
+		this.transcript.attach(undefined);
+		const stopping = host.stop();
+		this.#stopping = stopping;
+		try {
+			await stopping;
+		} finally {
+			if (this.#stopping === stopping) {
+				this.#stopping = undefined;
+				// The host's last frame still draws the transcript before releasing the driver.
+				this.#imageCell.set(undefined);
+			}
+		}
+	}
+
+	/** Intercept input before ordinary focus routing, newest first; gates also run before reserved keys. */
+	interceptInput(handler: InputInterceptor, options?: { readonly gate?: boolean }): () => void {
+		const index = options?.gate ? this.#interceptors.length : this.#interceptors.indexOf(this.#captureKey);
+		return register(this.#interceptors, handler, index);
+	}
+
+	/** Immediately report the last known terminal focus, then its distinct transitions. */
+	onTerminalFocusChange(listener: (focused: boolean) => void): () => void {
+		listener(this.#terminalFocused);
+		this.#terminalFocusListeners.add(listener);
+		return () => this.#terminalFocusListeners.delete(listener);
+	}
+
+	/**
+	 * Route `event` as if the terminal sent it: every interceptor, then the focus path (no-op
+	 * before start). `after` starts at the interceptors older than that one (all of them once it
+	 * is gone): an interceptor replaying events it held does not see them again.
+	 */
+	input(event: InputEvent, options?: { readonly after?: InputInterceptor }): void {
+		const at = options?.after ? this.#interceptors.indexOf(options.after) : -1;
+		const from = at === -1 ? this.#interceptors.length - 1 : at - 1;
+		if (!this.#intercept(event, from)) this.#host?.dispatch(event);
+	}
+
+	/**
+	 * Offer `event` to the interceptors from index `from` down (newest first); true when one
+	 * consumed it. A replacement continues through the older interceptors, then the focus path.
+	 */
+	#intercept(event: InputEvent, from: number): boolean {
+		if (event.type === "focus" && event.focused !== this.#terminalFocused) {
+			this.#terminalFocused = event.focused;
+			for (const listener of this.#terminalFocusListeners) {
+				try {
+					listener(event.focused);
+				} catch {
+					// Observers must not prevent other extensions or the focused node from receiving input.
+				}
+			}
+		}
+		const list = [...this.#interceptors];
+		for (let i = Math.min(from, list.length - 1); i >= 0; i--) {
+			const result = list[i]!(event);
+			if (result === true) return true;
+			if (result === false) continue;
+			for (const next of result) if (!this.#intercept(next, i - 1)) this.#host?.dispatch(next);
+			return true;
+		}
+		return false;
+	}
+
+	/** Handle keys nothing on the focus path consumed; newest first. Returns its removal. */
+	addGlobalKeyHandler(handler: (key: KeyEvent) => boolean): () => void {
+		return register(this.#globalKeys, handler);
+	}
+
+	/** Deliver `text` to the focused node as a bracketed paste; false while not started. */
+	paste(text: string): boolean {
+		const host = this.#host;
+		if (!host) return false;
+		host.dispatch({ type: "paste", paste: { text } });
+		return true;
+	}
+
+	/** The node holding keyboard focus (reactive). */
+	readonly focused: Accessor<UiNode | null> = () => this.surface.focused();
+
+	/** Move keyboard focus; `null` returns it to the home node. */
+	focus(node: UiNode | null): void {
+		const target = node ?? this.#home;
+		const owner = this.overlays.keyboardOwner();
+		if (!owner || (target && (target === owner || within(target, owner)))) this.surface.focus(target);
+	}
+
+	/** Where focus rests when nothing else holds it (the composer's editor). */
+	setHome(node: UiNode | null): void {
+		const wasHome = this.surface.focused() === this.#home;
+		this.#home = node;
+		if (wasHome || this.surface.focused() === null) this.focus(node);
+	}
+}
+
+function register<T>(list: T[], item: T, index = list.length): () => void {
+	list.splice(index, 0, item);
+	return () => {
+		const at = list.indexOf(item);
+		if (at !== -1) list.splice(at, 1);
+	};
+}

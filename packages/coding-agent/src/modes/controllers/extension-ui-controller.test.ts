@@ -1,69 +1,47 @@
 import { describe, expect, it, vi } from "bun:test";
-import { compositeRightPanelsInRange, Container, type PanelLayoutResult, type RightPanelBlock } from "@oh-my-pi/pi-tui";
+import { compositeRightPanelsInRange, type PanelLayoutResult } from "@oh-my-pi/pi-tui/right-panel";
+import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { ExtensionUIContext, WidgetLayoutEvent } from "../../extensibility/extensions";
-import { CustomEditor } from "@oh-my-pi/pi-tui/prompt/custom-editor";
-import { getEditorTheme } from "@oh-my-pi/pi-tui/theme";
-import type { InteractiveModeContext } from "../types";
+import { createInteractiveModeContext } from "../../../test/helpers/interactive-mode-context";
+import type { InteractiveModeContext, RightInfoProvider } from "../types";
 import { ExtensionUiController } from "./extension-ui-controller";
 
 function makeHarness() {
-	const editor = new CustomEditor(getEditorTheme());
-	const requestRender = vi.fn();
 	const addAutocompleteProvider = vi.fn();
 	let uiContext: ExtensionUIContext | undefined;
-	const ctx = {
-		editor,
-		ui: {
-			requestRender,
-		},
-		session: {
-			extensionRunner: undefined,
-			setUsageFallbackConfirmer: vi.fn(),
-		},
-		setToolUIContext(context: ExtensionUIContext, hasUI: boolean): void {
-			expect(hasUI).toBe(true);
+	const ctx = createInteractiveModeContext({
+		addAutocompleteProvider,
+		setToolUIContext(context) {
 			uiContext = context;
 		},
-		hookWidgetContainerAbove: new Container(),
-		hookWidgetContainerBelow: new Container(),
-		setRightInfo: vi.fn(),
-		addAutocompleteProvider,
-		syncComposerShape: vi.fn(),
-	} as unknown as InteractiveModeContext;
-
+	});
 	return {
-		editor,
-		requestRender,
+		composer: ctx.composer,
 		addAutocompleteProvider,
 		async init(): Promise<ExtensionUIContext> {
 			await new ExtensionUiController(ctx).initHooksAndCustomTools();
-			requestRender.mockClear();
-			expect(uiContext).toBeDefined();
-			return uiContext!;
+			if (!uiContext) throw new Error("Extension UI was not mounted");
+			return uiContext;
 		},
 	};
 }
 
 describe("ExtensionUiController editor UI", () => {
-	it("requests a render after extension pasteToEditor mutates the prompt", async () => {
+	it("inserts extension paste into the current draft", async () => {
 		const harness = makeHarness();
 		const ui = await harness.init();
-
-		ui.pasteToEditor("hello");
-		ui.pasteToEditor(" world");
-
-		expect(harness.editor.getText()).toBe("hello world");
-		expect(harness.requestRender).toHaveBeenCalledTimes(2);
+		ui.setEditorText("prefix ");
+		ui.pasteToEditor("payload");
+		expect(harness.composer.text()).toBe("prefix payload");
 	});
 
-	it("requests a render after extension setEditorText replaces the prompt", async () => {
+	it("replaces rather than inserts when the extension sets editor text", async () => {
 		const harness = makeHarness();
 		const ui = await harness.init();
-
-		ui.setEditorText("hello");
-
-		expect(harness.editor.getText()).toBe("hello");
-		expect(harness.requestRender).toHaveBeenCalledTimes(1);
+		ui.setEditorText("first");
+		ui.setEditorText("replacement");
+		expect(harness.composer.text()).toBe("replacement");
 	});
 
 	it("bridges addAutocompleteProvider factories to the interactive mode context (#4919)", async () => {
@@ -90,15 +68,13 @@ describe("ExtensionUiController widget visibility", () => {
 				received.push(event);
 			},
 		});
-		let provider: ((width: number) => RightPanelBlock[]) | undefined;
+		let provider: RightInfoProvider | undefined;
 		let onLayout: ((result: PanelLayoutResult) => void) | undefined;
 		const session = { extensionRunner: runner(events) };
 		const ctx = {
 			session,
-			ui: { requestRender() {} },
-			hookWidgetContainerAbove: new Container(),
-			hookWidgetContainerBelow: new Container(),
-			setRightInfo(next: typeof provider, callback: typeof onLayout) {
+			hud: createInteractiveModeContext().hud,
+			setRightInfo(next: RightInfoProvider | undefined, callback: typeof onLayout) {
 				provider = next;
 				onLayout = callback;
 			},
@@ -113,7 +89,9 @@ describe("ExtensionUiController widget visibility", () => {
 			if (provider === undefined || onLayout === undefined) throw new Error("Right panel not mounted");
 			return compositeRightPanelsInRange(
 				Array.from({ length: 8 }, () => ""),
-				provider(width),
+				provider(width, () => {
+					throw new Error("Expected fixed widget rows");
+				}),
 				width,
 				0,
 				8,
@@ -167,5 +145,48 @@ describe("ExtensionUiController widget visibility", () => {
 		await Promise.resolve();
 		expect(replacementEvents).toHaveLength(1);
 		expect(ctx.showError).not.toHaveBeenCalled();
+	});
+
+	it("repaints factory rows and keeps the previous widget if replacement fails", () => {
+		let provider: RightInfoProvider | undefined;
+		const ctx = createInteractiveModeContext({
+			setRightInfo(next) {
+				provider = typeof next === "function" ? next : undefined;
+			},
+			showWarning: vi.fn(),
+		});
+		const controller = new ExtensionUiController(ctx);
+		const env = staticEnvironment(currentTheme());
+		const paint = (): readonly string[] | undefined =>
+			provider?.(80, (node, width) => paintNode(env, node, width).rows).flatMap(block =>
+				"lines" in block ? block.lines : block,
+			);
+		let label = "initial";
+		let repaint: (() => void) | undefined;
+		const dispose = vi.fn();
+		controller.setHookWidget(
+			"test",
+			host => {
+				repaint = host.requestRender;
+				return { render: () => [label], dispose };
+			},
+			{ placement: "rightEditor" },
+		);
+		expect(paint()).toEqual(["initial"]);
+		label = "changed";
+		repaint?.();
+		expect(paint()).toEqual(["changed"]);
+		controller.setHookWidget(
+			"test",
+			() => {
+				throw new Error("Bad replacement");
+			},
+			{ placement: "aboveEditor" },
+		);
+		expect(paint()).toEqual(["changed"]);
+		expect(dispose).not.toHaveBeenCalled();
+		controller.clearHookWidgets();
+		expect(paint()).toBeUndefined();
+		expect(dispose).toHaveBeenCalledTimes(1);
 	});
 });

@@ -1,7 +1,5 @@
 import { QrCode, renderQrHalfBlocks } from "../chrome/qrcode";
-import { fileUriForTerminal, uriHyperlink } from "../render/hyperlink";
-import { TERMINAL } from "../terminal-capabilities";
-import type { ImageTheme } from "./image";
+import { hyperlink } from "../text/osc";
 
 interface QrTile {
 	columns: number;
@@ -36,8 +34,12 @@ export class ImagePlaceholder {
 		return tile;
 	}
 
-	render(columns: number, rows: number, filePath: string | undefined, theme: ImageTheme): string[] {
-		const target = filePath ? fileUriForTerminal(filePath, undefined, TERMINAL.id) : undefined;
+	render(
+		columns: number,
+		rows: number,
+		target: string | undefined,
+		theme: { fallbackColor(text: string): string },
+	): string[] {
 		const framed = columns >= 3 && rows >= 3;
 		const innerWidth = framed ? columns - 2 : columns;
 		const innerHeight = framed ? rows - 2 : rows;
@@ -48,7 +50,7 @@ export class ImagePlaceholder {
 		const boxWidth = boxed ? labelWidth + 4 : labelWidth;
 		const boxLeft = Math.floor((innerWidth - boxWidth) / 2);
 		const boxTop = center - 2;
-		const linked = target ? uriHyperlink(target, label) : label;
+		const linked = target ? hyperlink(label, target) : label;
 		// Coordinate-based grain stays still across redraws, resizes and history replay.
 		// Only uncovered cells are filled, so QR quiet zones remain untouched.
 		const noise = (start: number, end: number, y: number): string => {

@@ -4673,6 +4673,17 @@
 				"type"
 			]
 		},
+		"AdvisorReviewStartedEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "advisor_review_started"
+				}
+			},
+			"required": [
+				"type"
+			]
+		},
 		"AdvisorYieldedEvent": {
 			"type": "object",
 			"properties": {
@@ -4932,6 +4943,9 @@
 				},
 				{
 					"$ref": "#/$defs/AdvisorCostChangedEvent"
+				},
+				{
+					"$ref": "#/$defs/AdvisorReviewStartedEvent"
 				},
 				{
 					"$ref": "#/$defs/AdvisorYieldedEvent"

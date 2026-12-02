@@ -6,7 +6,7 @@ import {
 	createCompactionSummaryMessage,
 	defaultConvertToLlm,
 } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessage, Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import type {
 	ResponseFileSearchToolCall,
 	ResponseFunctionWebSearch,
@@ -15,9 +15,7 @@ import type {
 } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";
 import { buildResponsesInput } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import type { TUI } from "@oh-my-pi/pi-tui";
 import {
 	AdviseTool,
 	type AdvisorAgent,
@@ -38,21 +36,11 @@ import {
 	quarantineAdvisorUnsafeOutput,
 	resolveAdvisorDeliveryChannel,
 } from "../../src/advisor";
-import { loadTheme } from "@oh-my-pi/pi-tui/theme/loader";
-import {
-	type AdvisorConfigDeps,
-	AdvisorConfigOverlayComponent,
-	type WatchdogConfigDoc,
-} from "@oh-my-pi/pi-tui/overlays/advisor-config";
-import { createAdvisorMessageCard } from "@oh-my-pi/pi-tui/chat/advisor-message";
-import { getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme";
-import { setChatTranscriptDisplayPreferences } from "@oh-my-pi/pi-tui/chat/display-preferences";
 import { obfuscateMessages } from "../../src/secrets/message-transform";
 import { SecretObfuscator } from "../../src/secrets/obfuscator";
 import { getOpenAiRemoteCompactionPayload } from "../../src/session/session-context";
 import { formatSessionHistoryMarkdown } from "../../src/session/session-history-format";
 import { YieldQueue } from "../../src/session/yield-queue";
-
 /** Poll until the drain loop reaches the asserted state — waitForCatchup
  *  releases IMMEDIATELY on advisor failure (the primary must never park on a
  *  failing advisor), so failure-path tests cannot use it as a settle barrier. */
@@ -599,13 +587,13 @@ describe("advisor", () => {
 					entries.length === 0
 						? null
 						: ({
-								role: "custom",
-								customType: "advisor",
-								display: true,
-								attribution: "agent",
-								timestamp: Date.now(),
-								content: formatAdvisorBatchContent(entries),
-							} as AgentMessage),
+							role: "custom",
+							customType: "advisor",
+							display: true,
+							attribution: "agent",
+							timestamp: Date.now(),
+							content: formatAdvisorBatchContent(entries),
+						} as AgentMessage),
 			});
 
 			yq.enqueue("advisor", { note: "first note" });
@@ -3162,48 +3150,48 @@ describe("advisor", () => {
 				const searchItemsFor = (
 					secret: string,
 				): Array<Omit<ResponseFileSearchToolCall, "id"> | Omit<ResponseFunctionWebSearch, "id">> => [
-					{
-						type: "file_search_call",
-						status: "completed",
-						queries: [`file query ${secret}`, "public query"],
-						results: [
-							{
-								file_id: staleToken,
-								filename: `${secret}.txt`,
-								text: `retrieved ${secret}`,
-								attributes: { label: secret, count: 3, enabled: true },
-								score: 0.75,
-							},
-							{
-								file_id: "file-public",
-								filename: "public.txt",
-								text: "public result",
-								attributes: null,
-								score: 0,
-							},
-						],
-					},
-					{
-						type: "web_search_call",
-						status: "completed",
-						action: {
-							type: "search",
-							queries: [`web query ${secret}`, "public query"],
-							query: `legacy ${secret}`,
-							sources: [{ type: "url", url: `https://example.test/${secret}` }],
+						{
+							type: "file_search_call",
+							status: "completed",
+							queries: [`file query ${secret}`, "public query"],
+							results: [
+								{
+									file_id: staleToken,
+									filename: `${secret}.txt`,
+									text: `retrieved ${secret}`,
+									attributes: { label: secret, count: 3, enabled: true },
+									score: 0.75,
+								},
+								{
+									file_id: "file-public",
+									filename: "public.txt",
+									text: "public result",
+									attributes: null,
+									score: 0,
+								},
+							],
 						},
-					},
-					{
-						type: "web_search_call",
-						status: "completed",
-						action: { type: "open_page", url: `https://example.test/${secret}` },
-					},
-					{
-						type: "web_search_call",
-						status: "completed",
-						action: { type: "find_in_page", url: `https://example.test/${secret}`, pattern: `find ${secret}` },
-					},
-				];
+						{
+							type: "web_search_call",
+							status: "completed",
+							action: {
+								type: "search",
+								queries: [`web query ${secret}`, "public query"],
+								query: `legacy ${secret}`,
+								sources: [{ type: "url", url: `https://example.test/${secret}` }],
+							},
+						},
+						{
+							type: "web_search_call",
+							status: "completed",
+							action: { type: "open_page", url: `https://example.test/${secret}` },
+						},
+						{
+							type: "web_search_call",
+							status: "completed",
+							action: { type: "find_in_page", url: `https://example.test/${secret}`, pattern: `find ${secret}` },
+						},
+					];
 				const searchItems = searchItemsFor(staleToken).map((item, index) => ({
 					...item,
 					id: `native-search-${index}`,
@@ -3294,29 +3282,29 @@ describe("advisor", () => {
 				const searchItemFor = (text: string) =>
 					kind === "file_search_call"
 						? ({ type: "file_search_call", status: "completed", queries: [text] } satisfies Omit<
-								ResponseFileSearchToolCall,
-								"id"
-							>)
+							ResponseFileSearchToolCall,
+							"id"
+						>)
 						: ({
-								type: "tool_search_output",
-								execution: "server",
-								status: "completed",
-								tools: [
-									{
-										type: "namespace",
-										name: "workspace",
-										description: "Workspace tools",
-										tools: [
-											{
-												type: "custom",
-												name: "lookup",
-												description: `Use ${text}`,
-												format: { type: "text" },
-											},
-										],
-									},
-								],
-							} satisfies ResponseToolSearchOutputItemParam);
+							type: "tool_search_output",
+							execution: "server",
+							status: "completed",
+							tools: [
+								{
+									type: "namespace",
+									name: "workspace",
+									description: "Workspace tools",
+									tools: [
+										{
+											type: "custom",
+											name: "lookup",
+											description: `Use ${text}`,
+											format: { type: "text" },
+										},
+									],
+								},
+							],
+						} satisfies ResponseToolSearchOutputItemParam);
 				const searchItem = { ...searchItemFor("tok_abc123"), id: "search-only-collision" };
 				const replacementHistory = buildOpenAiNativeHistory(
 					[{ role: "user", content: stalePrompt, timestamp: 1 }],
@@ -4151,17 +4139,17 @@ describe("advisor", () => {
 						typeof input === "string"
 							? input
 							: input
-									.map(message => {
-										if (!("content" in message)) return "";
-										if (typeof message.content === "string") return message.content;
-										const textParts: string[] = [];
-										for (const block of message.content) {
-											if (block.type === "text") textParts.push(block.text);
-										}
-										return textParts.join("");
-									})
-									.filter(Boolean)
-									.join("\n\n");
+								.map(message => {
+									if (!("content" in message)) return "";
+									if (typeof message.content === "string") return message.content;
+									const textParts: string[] = [];
+									for (const block of message.content) {
+										if (block.type === "text") textParts.push(block.text);
+									}
+									return textParts.join("");
+								})
+								.filter(Boolean)
+								.join("\n\n");
 					state.messages.push({ role: "user", content, timestamp: Date.now() } as AgentMessage);
 					if (promptCalls === 2) {
 						firstOverflowPromptStarted.resolve();
@@ -6433,11 +6421,11 @@ describe("advisor", () => {
 					...(hookKind === "success"
 						? { onTurnSuccess: blockHook }
 						: {
-								onTurnError: async () => {
-									await blockHook();
-									return false;
-								},
-							}),
+							onTurnError: async () => {
+								await blockHook();
+								return false;
+							},
+						}),
 				});
 
 				runtime.onTurnEnd([{ role: "user", content: "old session", timestamp: 1 } as AgentMessage]);
@@ -6989,95 +6977,6 @@ describe("advisor", () => {
 		});
 	});
 
-	describe("createAdvisorMessageCard", () => {
-		const strip = (lines: readonly string[]): string => lines.join("\n").replace(/\x1b\[[0-9;]*m/g, "");
-
-		it("renders the advisor header, severity badge, and note text", async () => {
-			const uiTheme = await getThemeByName("dark");
-			if (!uiTheme) throw new Error("theme unavailable");
-			const card = createAdvisorMessageCard(
-				{ notes: [{ note: "deleting the wrong file", severity: "blocker" }, { note: "watch the empty case" }] },
-				() => true,
-				uiTheme,
-			);
-			const text = strip(card.render(80));
-			expect(text).toContain("Advisor");
-			expect(text).toContain("2 notes");
-			expect(text).toContain("blocker");
-			expect(text).toContain("deleting the wrong file");
-			expect(text).toContain("watch the empty case");
-		});
-
-		it("prefixes the note with a named-advisor label, but not for the default advisor", async () => {
-			const uiTheme = await getThemeByName("dark");
-			if (!uiTheme) throw new Error("theme unavailable");
-			const card = createAdvisorMessageCard(
-				{
-					notes: [
-						{ note: "module boundary leak", severity: "concern", advisor: "Architecture" },
-						{ note: "default-advisor note", advisor: "default" },
-					],
-				},
-				() => true,
-				uiTheme,
-			);
-			const text = strip(card.render(80));
-			expect(text).toContain("[Architecture]");
-			expect(text).toContain("module boundary leak");
-			// The implicit "default" advisor stays unlabeled.
-			expect(text).not.toContain("[default]");
-		});
-
-		it("collapses to the first notes with an overflow hint", async () => {
-			const uiTheme = await getThemeByName("dark");
-			if (!uiTheme) throw new Error("theme unavailable");
-			const notes = Array.from({ length: 5 }, (_, i) => ({ note: `note ${i}` }));
-			const card = createAdvisorMessageCard({ notes }, () => false, uiTheme);
-			const text = strip(card.render(80));
-			expect(text).toContain("note 0");
-			expect(text).toContain("+2 more");
-			expect(text).not.toContain("note 4");
-		});
-
-		it("wraps long notes across multiple lines based on render width instead of truncating them", async () => {
-			const uiTheme = await getThemeByName("dark");
-			if (!uiTheme) throw new Error("theme unavailable");
-			const note =
-				"This is a very long advisor note that will definitely exceed the restricted width constraint of thirty characters and should therefore wrap across multiple lines rather than getting truncated.";
-			const card = createAdvisorMessageCard({ notes: [{ note, severity: "concern" }] }, () => true, uiTheme);
-			const text = strip(card.render(30));
-			expect(text).toContain("truncated.");
-		});
-
-		it("wraps long notes even when the message card is collapsed", async () => {
-			const uiTheme = await getThemeByName("dark");
-			if (!uiTheme) throw new Error("theme unavailable");
-			const note =
-				"This is a very long advisor note that will definitely exceed the restricted width constraint of thirty characters and should therefore wrap across multiple lines rather than getting truncated.";
-			const card = createAdvisorMessageCard({ notes: [{ note, severity: "concern" }] }, () => false, uiTheme);
-			const text = strip(card.render(30));
-			expect(text).toContain("truncated.");
-		});
-
-		it("caps collapsed note rows at advisorCollapsedLines and shows every row when expanded", async () => {
-			const uiTheme = await getThemeByName("dark");
-			if (!uiTheme) throw new Error("theme unavailable");
-			const note =
-				"This is a very long advisor note that will definitely exceed the restricted width constraint of thirty characters and should therefore wrap across multiple lines rather than getting truncated.";
-			const details = { notes: [{ note, severity: "concern" as const }] };
-			try {
-				setChatTranscriptDisplayPreferences({ advisorCollapsedLines: 1 });
-				const rows = createAdvisorMessageCard(details, () => false, uiTheme).render(30);
-				expect(rows.length).toBe(2);
-				expect(strip(rows)).not.toContain("truncated.");
-				const expanded = createAdvisorMessageCard(details, () => true, uiTheme);
-				expect(strip(expanded.render(30))).toContain("truncated.");
-			} finally {
-				setChatTranscriptDisplayPreferences({ advisorCollapsedLines: 0 });
-			}
-		});
-	});
-
 	// Regression: the advisor must not withhold interrupting advice from a turn
 	// that is actively streaming again after a user interrupt. The latch only
 	// guards auto-resume of a stopped/idle run; parking a note mid-stream stranded
@@ -7297,375 +7196,6 @@ describe("advisor", () => {
 			expect(isAdvisorTranscriptName("__advisor-2.jsonl")).toBe(false);
 			expect(isAdvisorTranscriptName("Foo.jsonl")).toBe(false);
 			expect(isAdvisorTranscriptName("__advisor.arch.bak")).toBe(false);
-		});
-	});
-
-	describe("AdvisorConfigOverlayComponent", () => {
-		const deps: AdvisorConfigDeps = {
-			getAvailableModels: () => [],
-			browserSource: {
-				revision: 0,
-				defaultThinkingLevel: "high",
-				modelProviderOrder: [],
-				knownRoleIds: [],
-				defaultRoleChain: () => [],
-				mruOrder: [],
-				modelPerf: new Map(),
-				getModelRole: () => undefined,
-				getRoleInfo: role => ({ name: role, section: "chat" as const, accepts: () => true }),
-				resolveRoleValue: () => ({ model: undefined, explicitThinkingLevel: false }),
-			},
-			defaultToolNames: new Set(["read", "grep", "glob"]),
-			scopedModels: [],
-			availableToolNames: ["read", "grep", "glob", "lsp", "web_search"],
-		};
-		const callbacks = {
-			loadDoc: async () => ({ advisors: [] }),
-			save: async () => {},
-			close: () => {},
-			requestRender: () => {},
-			notify: () => {},
-		};
-		const strip = (lines: readonly string[]): string => lines.join("\n").replace(/\x1b\[[0-9;]*m/g, "");
-		const make = (doc: WatchdogConfigDoc, extra?: Partial<AdvisorConfigDeps>): AdvisorConfigOverlayComponent =>
-			new AdvisorConfigOverlayComponent({} as unknown as TUI, { ...deps, ...extra }, "project", doc, callbacks);
-		const fullHeight = Math.max(14, process.stdout.rows || 40);
-
-		it("paints a full-screen split frame: roster sidebar + selected-advisor preview", async () => {
-			const uiTheme = await getThemeByName("dark");
-			if (!uiTheme) throw new Error("theme unavailable");
-			setThemeInstance(uiTheme);
-			const overlay = make({
-				instructions: "shared baseline",
-				advisors: [
-					{ name: "Architecture", model: "x-ai/grok-code-fast:high" },
-					{ name: "Security", tools: ["read", "web_search"] },
-				],
-			});
-			const frame = overlay.render(200);
-			// Fills the screen top-to-bottom (the fix for the bottom-anchored frame
-			// whose offset broke mouse hit-testing and wasted the upper space).
-			expect(frame.length).toBe(fullHeight);
-			const text = strip(frame);
-			expect(text).toContain("project");
-			expect(text).toContain("Architecture");
-			expect(text).toContain("Security");
-			expect(text).toContain("+ Add advisor");
-			expect(text).toContain("Save & apply");
-			// Right preview reflects the highlighted (first) advisor.
-			expect(text).toContain("x-ai/grok-code-fast:high");
-			expect(text).toContain("read, grep, glob (default)");
-		});
-
-		it("renders an explicit no-tools advisor distinctly from the omitted default", async () => {
-			const uiTheme = await getThemeByName("dark");
-			if (!uiTheme) throw new Error("theme unavailable");
-			setThemeInstance(uiTheme);
-			const overlay = make({
-				advisors: [{ name: "Blank", tools: [] }],
-			});
-
-			const text = strip(overlay.render(200));
-			expect(text.toLowerCase()).toContain("no tools");
-			expect(text).not.toContain("read, grep, glob (default)");
-		});
-
-		it("moves the preview with keyboard selection and preserves an explicit tool set", async () => {
-			const uiTheme = await getThemeByName("dark");
-			if (!uiTheme) throw new Error("theme unavailable");
-			setThemeInstance(uiTheme);
-			const overlay = make({
-				advisors: [{ name: "Architecture" }, { name: "Security", tools: ["read", "web_search"] }],
-			});
-			overlay.render(200);
-			overlay.handleInput("\x1b[B"); // arrow down → highlight Security
-			expect(strip(overlay.render(200))).toContain("read, web_search");
-		});
-
-		it("keeps roster focus when pointer motion or the wheel is routed over the editor", async () => {
-			const uiTheme = await getThemeByName("dark");
-			if (!uiTheme) throw new Error("theme unavailable");
-			setThemeInstance(uiTheme);
-			for (const mouseInput of ["\x1b[<32;80;3M", "\x1b[<65;80;3M"]) {
-				const overlay = make({ advisors: [{ name: "Architecture" }, { name: "Security", tools: ["web_search"] }] });
-				overlay.render(120);
-				overlay.handleInput(mouseInput);
-				overlay.handleInput("\x1b[B");
-				expect(strip(overlay.render(120))).toContain("web_search");
-			}
-		});
-
-		it("preserves an unsaved name draft when pointer motion hovers over the roster", async () => {
-			const uiTheme = await getThemeByName("dark");
-			if (!uiTheme) throw new Error("theme unavailable");
-			setThemeInstance(uiTheme);
-			const overlay = make({
-				advisors: [{ name: "Architecture" }, { name: "Security" }],
-			});
-			const frame = overlay.render(120);
-			const architectureRow = frame.findIndex(line => strip([line]).includes("Architecture"));
-			expect(architectureRow).toBeGreaterThanOrEqual(0);
-
-			overlay.handleInput("\x1b[C");
-			overlay.handleInput("\x1b[B");
-			overlay.handleInput("\r");
-			overlay.handleInput(" draft");
-			expect(strip(overlay.render(120))).toContain("Architecture draft");
-
-			overlay.handleInput(`\x1b[<32;4;${architectureRow + 1}M`);
-
-			expect(strip(overlay.render(120))).toContain("Architecture draft");
-		});
-		it("rebinds the editor after changing advisors before a right-pane click", async () => {
-			const uiTheme = await getThemeByName("dark");
-			if (!uiTheme) throw new Error("theme unavailable");
-			setThemeInstance(uiTheme);
-			const overlay = make({
-				advisors: [{ name: "Architecture" }, { name: "Security", tools: ["read"] }],
-			});
-			overlay.render(120);
-			overlay.handleInput("\x1b[C"); // open Architecture fields
-			overlay.handleInput("\x1b[B"); // name
-			overlay.handleInput("\x1b[B"); // model
-			overlay.handleInput("\x1b[B"); // tools
-			overlay.handleInput("\r"); // open tools editor
-			overlay.handleInput("\x1b[D"); // return to roster
-			overlay.handleInput("\x1b[B"); // select Security
-			overlay.handleInput("\x1b[<0;80;10M"); // click the right pane
-			expect(strip(overlay.render(120))).toContain("Security  · Project");
-		});
-
-		it("selects the exact current model when its literal id contains a colon", async () => {
-			const uiTheme = await getThemeByName("dark");
-			if (!uiTheme) throw new Error("theme unavailable");
-			setThemeInstance(uiTheme);
-			const makeModel = (id: string): Model =>
-				buildModel({
-					id,
-					name: id,
-					api: "ollama-chat",
-					provider: "openrouter",
-					baseUrl: "https://example.com",
-					reasoning: false,
-					input: ["text"],
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-					contextWindow: 128_000,
-					maxTokens: 1024,
-				});
-			const models = [makeModel("a-first"), makeModel("z-route:free")];
-			const doc: WatchdogConfigDoc = {
-				advisors: [{ name: "Architecture", model: "openrouter/z-route:free" }],
-			};
-			const overlay = make(doc, {
-				scopedModels: models.map(model => ({ model })),
-			});
-			overlay.render(120);
-			overlay.handleInput("\x1b[C");
-			overlay.handleInput("\x1b[B");
-			overlay.handleInput("\x1b[B");
-			overlay.handleInput("\r");
-			overlay.handleInput("\r");
-
-			expect(doc.advisors[0]?.model).toBe("openrouter/z-route:free");
-		});
-
-		it("preserves routed model identity and explicit effort through Enter on both pickers", async () => {
-			const uiTheme = await getThemeByName("dark");
-			if (!uiTheme) throw new Error("theme unavailable");
-			setThemeInstance(uiTheme);
-			const model = buildModel({
-				id: "z-route:free",
-				name: "z-route:free",
-				api: "openai-completions",
-				provider: "openrouter",
-				baseUrl: "https://example.com",
-				reasoning: true,
-				input: ["text"],
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-				contextWindow: 128_000,
-				maxTokens: 1024,
-			});
-			const doc: WatchdogConfigDoc = {
-				advisors: [{ name: "Architecture", model: "openrouter/z-route:free:high" }],
-			};
-			const overlay = make(doc, {
-				scopedModels: [{ model }],
-			});
-			overlay.render(120);
-			overlay.handleInput("\x1b[C");
-			overlay.handleInput("\x1b[B");
-			overlay.handleInput("\x1b[B");
-			overlay.handleInput("\r");
-			overlay.handleInput("\r");
-			overlay.handleInput("\r");
-
-			expect(doc.advisors[0]?.model).toBe("openrouter/z-route:free:high");
-		});
-
-		it("saves an enabled toggle only for the clicked advisor and scope", async () => {
-			const uiTheme = await getThemeByName("dark");
-			if (!uiTheme) throw new Error("theme unavailable");
-			setThemeInstance(uiTheme);
-			const saved = Promise.withResolvers<{ scope: string; doc: WatchdogConfigDoc }>();
-			const overlay = new AdvisorConfigOverlayComponent(
-				{ terminal: { rows: 40 } } as unknown as TUI,
-				deps,
-				"project",
-				{ advisors: [{ name: "Architecture" }, { name: "Security" }] },
-				{
-					...callbacks,
-					save: async (scope, doc) => {
-						saved.resolve({ scope, doc });
-					},
-				},
-			);
-			overlay.render(120);
-			overlay.handleInput("\x1b[<0;4;3M");
-			overlay.handleInput("\r");
-			overlay.handleInput("\x1b[D");
-			overlay.handleInput("\x1b[B");
-			overlay.handleInput("\x1b[B");
-			overlay.handleInput("\x1b[B");
-			overlay.handleInput("\r");
-			const result = await saved.promise;
-			expect(result.scope).toBe("project");
-			expect(result.doc.advisors).toEqual([{ name: "Architecture" }, { name: "Security", enabled: false }]);
-		});
-
-		it("shows disabled advisors with a dim circle marker and toggles them in the detail editor", async () => {
-			const uiTheme = await getThemeByName("dark");
-			if (!uiTheme) throw new Error("theme unavailable");
-			setThemeInstance(uiTheme);
-			const overlay = make({
-				advisors: [
-					{ name: "Active", model: "x-ai/grok-code-fast:high" },
-					{ name: "Disabled", model: "openai/gpt-4", enabled: false },
-				],
-			});
-			const text = strip(overlay.render(200));
-			// The list and preview use the active theme's enabled/disabled markers.
-			expect(text).toContain(`${uiTheme.symbol("status.enabled")} Active`);
-			expect(text).toContain(`${uiTheme.symbol("status.disabled")} Disabled`);
-			// The preview of the highlighted (first) advisor shows its enabled status.
-			expect(text).toContain(`${uiTheme.symbol("status.enabled")} on`);
-		});
-
-		it("sanitizes project names and blocks global editing while loading", async () => {
-			const uiTheme = await getThemeByName("dark");
-			if (!uiTheme) throw new Error("theme unavailable");
-			setThemeInstance(uiTheme);
-			const { promise: loading, resolve: resolveLoad } = Promise.withResolvers<WatchdogConfigDoc>();
-			let saves = 0;
-			const overlay = new AdvisorConfigOverlayComponent(
-				{ terminal: { rows: 20 } } as unknown as TUI,
-				{ ...deps, projectName: "bad\tname\ninjected\x1b[31m" },
-				"project",
-				{ advisors: [{ name: "Project" }] },
-				{ ...callbacks, loadDoc: () => loading, save: async () => void saves++ },
-			);
-			const renderedName = strip(overlay.render(120));
-			expect(renderedName).toContain("bad name injected");
-			expect(renderedName).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f]/);
-			for (let index = 0; index < 6; index++) overlay.handleInput("\x1b[B");
-			overlay.handleInput("\x1b[C");
-			overlay.handleInput("discarded draft");
-			expect(strip(overlay.render(120))).not.toContain("discarded draft");
-			overlay.handleInput("\r");
-			expect(saves).toBe(0);
-			resolveLoad({ instructions: "Loaded instructions", advisors: [{ name: "Loaded global" }] });
-			await loading;
-			expect(strip(overlay.render(120))).toContain("Loaded global");
-		});
-		it("uses ASCII preset markers for roster and dirty state", async () => {
-			const asciiTheme = await loadTheme("dark", { symbolPresetOverride: "ascii" });
-			setThemeInstance(asciiTheme);
-			const overlay = make({ advisors: [{ name: "Active" }, { name: "Disabled", enabled: false }] });
-			const text = strip(overlay.render(120));
-			expect(text).toContain("[x] Active");
-			expect(text).toContain("[ ] Disabled");
-			expect(text).not.toMatch(/[●○]/);
-			setThemeInstance((await getThemeByName("dark"))!);
-		});
-
-		it("preserves top-level maxNotesPerUpdate while stripping the synthetic default advisor on save", async () => {
-			let savedDoc: WatchdogConfigDoc | undefined;
-			const overlay = new AdvisorConfigOverlayComponent(
-				{} as unknown as TUI,
-				{ ...deps },
-				"project",
-				{ maxNotesPerUpdate: 3, advisors: [] },
-				{
-					...callbacks,
-					save: async (_scope, doc) => {
-						savedDoc = doc;
-					},
-				},
-			);
-			overlay.render(200);
-			// Arrow down 4 times to "Save & apply" (advisor:0, add, shared, scope, save)
-			overlay.handleInput("\x1b[B");
-			overlay.handleInput("\x1b[B");
-			overlay.handleInput("\x1b[B");
-			overlay.handleInput("\r");
-			await Promise.resolve();
-			await Promise.resolve();
-			expect(savedDoc).toBeDefined();
-			expect(savedDoc?.maxNotesPerUpdate).toBe(3);
-			expect(savedDoc?.advisors).toEqual([]);
-		});
-
-		it("preserves customized default advisor and top-level maxNotesPerUpdate on save", async () => {
-			let savedDoc: WatchdogConfigDoc | undefined;
-			const overlay = new AdvisorConfigOverlayComponent(
-				{} as unknown as TUI,
-				{ ...deps },
-				"project",
-				{ maxNotesPerUpdate: 3, advisors: [{ name: "default", instructions: "custom" }] },
-				{
-					...callbacks,
-					save: async (_scope, doc) => {
-						savedDoc = doc;
-					},
-				},
-			);
-			overlay.render(200);
-			// Arrow down 4 times to "Save & apply" (advisor:0, add, shared, scope, save)
-			overlay.handleInput("\x1b[B");
-			overlay.handleInput("\x1b[B");
-			overlay.handleInput("\x1b[B");
-			overlay.handleInput("\r");
-			await Promise.resolve();
-			await Promise.resolve();
-			expect(savedDoc).toBeDefined();
-			expect(savedDoc?.maxNotesPerUpdate).toBe(3);
-			expect(savedDoc?.advisors).toEqual([{ name: "default", instructions: "custom" }]);
-		});
-
-		it("preserves top-level instructions while stripping the synthetic default advisor on save", async () => {
-			let savedDoc: WatchdogConfigDoc | undefined;
-			const overlay = new AdvisorConfigOverlayComponent(
-				{} as unknown as TUI,
-				{ ...deps },
-				"project",
-				{ instructions: "baseline rules", advisors: [] },
-				{
-					...callbacks,
-					save: async (_scope, doc) => {
-						savedDoc = doc;
-					},
-				},
-			);
-			overlay.render(200);
-			// Arrow down 4 times to "Save & apply" (advisor:0, add, shared, scope, save)
-			overlay.handleInput("\x1b[B");
-			overlay.handleInput("\x1b[B");
-			overlay.handleInput("\x1b[B");
-			overlay.handleInput("\r");
-			await Promise.resolve();
-			await Promise.resolve();
-			expect(savedDoc).toBeDefined();
-			expect(savedDoc?.instructions).toBe("baseline rules");
-			expect(savedDoc?.advisors).toEqual([]);
 		});
 	});
 });

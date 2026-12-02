@@ -1,20 +1,18 @@
 import { describe, expect, it } from "bun:test";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { formatDaemonSessions } from "@oh-my-pi/pi-coding-agent/session-daemon/session-display";
 import {
 	type DaemonConnectionSnapshot,
 	formatDaemonServerStatus,
 	formatDaemonWelcomeStatus,
-} from "@oh-my-pi/pi-tui/chrome/daemon-status";
-import { WelcomeComponent } from "@oh-my-pi/pi-tui/prompt/welcome";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+} from "@oh-my-pi/pi-coding-agent/session-daemon/status";
+import { printRows } from "@oh-my-pi/pi-coding-agent/ui/print-rows";
+import "../src/ui/styles/welcome";
+import { Welcome, WelcomeModel } from "../src/ui/welcome/welcome";
 
 describe("daemon status presentation", () => {
-	it("feeds the same snapshot into welcome rendering", async () => {
-		await Settings.init({ inMemory: true });
-		await initTheme(false);
-		const welcome = new WelcomeComponent("1.0.0", "model", "provider");
-		welcome.setServerStatus({
+	it("feeds the same snapshot into welcome rendering", () => {
+		const welcome = new WelcomeModel("1.0.0");
+		welcome.daemon.set({
 			state: "connected",
 			shard: { profile: null },
 			daemonId: "2947c11e-ea0e-4b5f-86aa-2d9852e94448",
@@ -23,10 +21,20 @@ describe("daemon status presentation", () => {
 			protocolVersion: 1,
 			sessionCount: 3,
 		});
-		const rendered = welcome
-			.render(160)
-			.map(line => Bun.stripANSI(line))
-			.join("\n");
+		const rendered = Bun.stripANSI(
+			printRows(
+				() =>
+					Welcome({
+						version: welcome.version,
+						update: welcome.update,
+						introStart: welcome.introStart,
+						tip: () => undefined,
+						keys: () => ({ preset: "unicode", platform: "linux" }),
+						metadata: () => ({ daemon: welcome.daemon() }),
+					}),
+				160,
+			).join("\n"),
+		);
 		expect(rendered).toContain("daemon 2947c11e");
 		expect(rendered).toContain(" 019f6362 · none");
 	});

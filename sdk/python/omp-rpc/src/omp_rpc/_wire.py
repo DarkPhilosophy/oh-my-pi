@@ -1298,6 +1298,11 @@ class AdvisorCostChangedEvent:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class AdvisorReviewStartedEvent:
+    type: Literal["advisor_review_started"] = "advisor_review_started"
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class AdvisorYieldedEvent:
     type: Literal["advisor_yielded"] = "advisor_yielded"
 
@@ -1863,7 +1868,7 @@ UsageLimitState: TypeAlias = UsageLimitLowPriority | UsageLimitWrapUp
 """Provider-neutral state of an account past its usage limit, discriminated by `stage`."""
 
 
-RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
+RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorReviewStartedEvent | AdvisorYieldedEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
 """A session event, discriminated by `type`; `set_event_filter` selects which are sent."""
 
 
@@ -2883,6 +2888,13 @@ def parse_advisor_cost_changed_event(value: object, path: str = "AdvisorCostChan
     )
 
 
+def parse_advisor_review_started_event(value: object, path: str = "AdvisorReviewStartedEvent") -> AdvisorReviewStartedEvent:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["advisor_review_started"]]', literal(frozenset({"advisor_review_started"}))), path)
+    return AdvisorReviewStartedEvent(
+    )
+
+
 def parse_advisor_yielded_event(value: object, path: str = "AdvisorYieldedEvent") -> AdvisorYieldedEvent:
     payload = expect_object(value, path)
     required(payload, "type", cast('Decoder[Literal["advisor_yielded"]]', literal(frozenset({"advisor_yielded"}))), path)
@@ -3549,6 +3561,7 @@ _RPC_AGENT_EVENT_CASES: Final[dict[str, Decoder[RpcAgentEvent]]] = {
         "model_changed": parse_model_changed_event,
         "config_warnings_changed": parse_config_warnings_changed_event,
         "advisor_cost_changed": parse_advisor_cost_changed_event,
+        "advisor_review_started": parse_advisor_review_started_event,
         "advisor_yielded": parse_advisor_yielded_event,
         "ttsr_triggered": parse_ttsr_triggered_event,
         "todo_reminder": parse_todo_reminder_event,
@@ -3608,6 +3621,7 @@ _RPC_NOTIFICATION_CASES: Final[dict[str, Decoder[RpcNotification]]] = {
         "model_changed": parse_rpc_agent_event,
         "config_warnings_changed": parse_rpc_agent_event,
         "advisor_cost_changed": parse_rpc_agent_event,
+        "advisor_review_started": parse_rpc_agent_event,
         "advisor_yielded": parse_rpc_agent_event,
         "ttsr_triggered": parse_rpc_agent_event,
         "todo_reminder": parse_rpc_agent_event,
@@ -4320,6 +4334,10 @@ class WireClient:
         """Subscribe to `advisor_cost_changed` frames."""
         return self._listen("advisor_cost_changed", listener)
 
+    def on_advisor_review_started(self, listener: Callable[[AdvisorReviewStartedEvent], None]) -> Callable[[], None]:
+        """Subscribe to `advisor_review_started` frames."""
+        return self._listen("advisor_review_started", listener)
+
     def on_advisor_yielded(self, listener: Callable[[AdvisorYieldedEvent], None]) -> Callable[[], None]:
         """Subscribe to `advisor_yielded` frames."""
         return self._listen("advisor_yielded", listener)
@@ -4361,6 +4379,7 @@ __all__ = [
     "AbortAndDeliverQueueResult",
     "AbortAndRestoreQueueResult",
     "AdvisorCostChangedEvent",
+    "AdvisorReviewStartedEvent",
     "AdvisorYieldedEvent",
     "AgentEndEvent",
     "AgentMessage",
@@ -4576,6 +4595,7 @@ __all__ = [
     "parse_abort_and_deliver_queue_result",
     "parse_abort_and_restore_queue_result",
     "parse_advisor_cost_changed_event",
+    "parse_advisor_review_started_event",
     "parse_advisor_yielded_event",
     "parse_agent_end_event",
     "parse_agent_message",

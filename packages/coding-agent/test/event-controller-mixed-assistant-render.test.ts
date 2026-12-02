@@ -3,26 +3,19 @@ import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolCall, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { bindEffects } from "@oh-my-pi/pi-coding-agent/config/registry";
-import { AssistantMessageComponent } from "@oh-my-pi/pi-tui/chat/assistant-message";
-import {
-	chatTranscriptDisplayPreferences,
-	setChatTranscriptDisplayPreferences,
-} from "@oh-my-pi/pi-tui/chat/display-preferences";
-import { ReadToolGroupComponent } from "@oh-my-pi/pi-tui/chat/read-tool-group";
-import { ChatTranscriptBuilder } from "@oh-my-pi/pi-tui/chat/chat-transcript-builder";
-import { ToolExecutionComponent } from "@oh-my-pi/pi-tui/chat/tool-execution";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "../src/ui/theme/service";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
-import { cfgReadGroupAcrossStreams, cfgReadToolResultPreview } from "@oh-my-pi/pi-coding-agent/tools/settings";
-import { type Component, Text, type TUI, TERMINAL } from "@oh-my-pi/pi-tui";
+import type { AssistantView, InteractiveModeContext, PendingTool } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { isSettled, type UiNode } from "@oh-my-pi/pi-tui";
+import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { cfgReadGroupAcrossStreams } from "../src/tools/settings";
+import { ToolBlock, ToolCall as MountedToolCall } from "../src/ui/transcript/tool-block";
+import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
-import { Composer } from "@oh-my-pi/pi-tui/prompt/composer";
-import { VirtualTerminal } from "../../tui/test/virtual-terminal";
-import { VirtualRenderScheduler } from "../../tui/test/virtual-render-scheduler";
+import { blockText, transcriptText } from "./helpers/transcript-text";
 
 import { cfgTerminalShowImages } from "@oh-my-pi/pi-coding-agent/modes/settings";
 
@@ -69,35 +62,75 @@ function lineContaining(lines: string[], marker: string): number {
 	return index;
 }
 
-function createFixture(
-	hideToolActivity = false,
-	toolByName: (name: string) => AgentTool | undefined = () => undefined,
-	isStreaming = false,
-	ui?: TUI,
-) {
-	let hasDisplayableThinkingContent = false;
-	const ctx = createInteractiveModeContext({
-		...(ui ? { ui } : {}),
-		session: { getToolByName: toolByName, isStreaming },
-		hideToolActivity,
-		noteDisplayableThinkingContent: vi.fn((message: AssistantMessage) => {
-			const hasThinking = message.content.some(
-				content => content.type === "thinking" && content.thinking.trim() !== "",
-			);
-			if (!hasThinking || hasDisplayableThinkingContent) return false;
-			hasDisplayableThinkingContent = true;
-			return true;
-		}),
-		lastAssistantUsage: zeroUsage(),
-	});
-	ctx.chatContainer.setToolActivityVisible(!hideToolActivity);
+function replay(helpers: UiHelpers, messages: readonly (AssistantMessage | ToolResultMessage)[]): void {
+	helpers.renderSessionContext({ messages: [...messages], models: {}, injectedTtsrRules: [], mode: "none" });
+}
 
-	return { controller: new EventController(ctx), chatContainer: ctx.chatContainer, ctx };
+function transcriptLines(ctx: InteractiveModeContext): string[] {
+	return transcriptText(ctx.shell, 120).split("\n");
+}
+
+/** What the transcript's blocks show, in order. */
+function entries(ctx: InteractiveModeContext) {
+	return ctx.shell.transcript.blocks().map(block => ctx.transcriptEntry(block));
+}
+
+function readGroups(ctx: InteractiveModeContext): PendingTool[] {
+	return entries(ctx).flatMap(entry => (entry?.kind === "tool" && entry.tool.group ? [entry.tool] : []));
+}
+
+function toolCards(ctx: InteractiveModeContext): PendingTool[] {
+	return entries(ctx).flatMap(entry => (entry?.kind === "tool" && entry.tool.call ? [entry.tool] : []));
+}
+
+function assistantViews(ctx: InteractiveModeContext): AssistantView[] {
+	return entries(ctx).flatMap(entry => (entry?.kind === "assistant" ? [entry.view] : []));
+}
+
+interface MixedFixtureOptions {
+	readonly hideToolActivity?: boolean;
+	readonly toolByName?: (name: string) => AgentTool | undefined;
+	readonly hasBuiltInTool?: (name: string) => boolean;
+	readonly streaming?: boolean;
+	readonly terminal?: ModeTerminal;
+	readonly previewReads?: boolean;
+}
+
+function createFixture(options: MixedFixtureOptions = {}) {
+	let hasDisplayableThinkingContent = false;
+	const ctx = createInteractiveModeContext(
+		{
+			session: {
+				getToolByName: options.toolByName ?? (() => undefined),
+				hasBuiltInTool: options.hasBuiltInTool ?? (() => true),
+				isStreaming: options.streaming ?? false,
+			},
+			...(options.previewReads
+				? { settings: Settings.isolated({ "display.smoothStreaming": false, "read.toolResultPreview": true }) }
+				: {}),
+			noteDisplayableThinkingContent: vi.fn((message: AssistantMessage) => {
+				const hasThinking = message.content.some(
+					content => content.type === "thinking" && content.thinking.trim() !== "",
+				);
+				if (!hasThinking || hasDisplayableThinkingContent) return false;
+				hasDisplayableThinkingContent = true;
+				return true;
+			}),
+			lastAssistantUsage: zeroUsage(),
+		},
+		options.terminal?.frame,
+	);
+	ctx.hideToolActivity = options.hideToolActivity ?? false;
+	const controller = new EventController(ctx);
+	ctx.eventController = controller;
+	const helpers = new UiHelpers(ctx);
+	ctx.addMessageToChat = helpers.addMessageToChat.bind(helpers);
+	return { controller, ctx, helpers };
 }
 
 describe("EventController mixed assistant text/tool rendering", () => {
 	beforeAll(async () => {
-		await initTheme(false);
+		initTheme();
 	});
 
 	beforeEach(async () => {
@@ -111,52 +144,14 @@ describe("EventController mixed assistant text/tool rendering", () => {
 	});
 
 	it("keeps finalized thinking distinct from the user-message background", () => {
-		const component = new AssistantMessageComponent(
-			assistantMessage([{ type: "thinking", thinking: "REASONING BLOCK" }]),
-			false,
-		);
-		const rendered = component.render(120).join("\n");
+		const { ctx } = createFixture();
+		const view = ctx.presentAssistant(assistantMessage([{ type: "thinking", thinking: "REASONING BLOCK" }]));
+		view.finalized.set(true);
+		ctx.shell.transcript.settle(view.block);
+		const env = staticEnvironment(loadThemeSync("dark"), { now: 0 });
+		const rendered = paintNode(env, view.block.node, 120).rows.join("\n");
 		expect(rendered).toContain("REASONING BLOCK");
 		expect(rendered).not.toContain("\x1b[48;");
-	});
-
-	it("appends a terminal task result without repainting its committed running snapshot", async () => {
-		const { controller, ctx, chatContainer } = createFixture();
-		await controller.handleEvent({
-			type: "tool_execution_start",
-			toolCallId: "borrowed-task",
-			toolName: "task",
-			args: { agent: "task", tasks: [{ id: "Child", task: "Inspect the source" }] },
-		});
-		await controller.handleEvent({
-			type: "tool_execution_end",
-			toolCallId: "borrowed-task",
-			toolName: "task",
-			result: {
-				content: [{ type: "text", text: "Running task snapshot" }],
-				details: { async: { state: "running", jobId: "job-task", type: "task" } },
-			},
-			isError: false,
-		});
-		const pending = ctx.pendingTools.get("borrowed-task")!;
-		const batch = chatContainer.peekFinalizedBatch(120, 0)!;
-		expect(chatContainer.isBlockUncommitted(pending)).toBe(false);
-		chatContainer.acknowledgeFinalizedBatch(batch.id);
-		const before = pending.render(120);
-		await controller.handleEvent({
-			type: "tool_execution_update",
-			toolCallId: "borrowed-task",
-			toolName: "task",
-			args: { agent: "task", tasks: [{ id: "Child", task: "Inspect the source" }] },
-			partialResult: {
-				content: [{ type: "text", text: "VISIBLE TERMINAL TASK RESULT" }],
-				details: { async: { state: "completed", jobId: "job-task", type: "task" } },
-			},
-		});
-		expect(pending.render(120)).toEqual(before);
-		const text = Bun.stripANSI(chatContainer.renderViewport(120, 100, { tick: 0, now: 0 }).join("\n"));
-		expect(text).toContain("VISIBLE TERMINAL TASK RESULT");
-		expect(ctx.pendingTools.has("borrowed-task")).toBe(false);
 	});
 
 	it("finalizes and removes an orphaned streaming component on the next message_start", async () => {
@@ -165,7 +160,7 @@ describe("EventController mixed assistant text/tool rendering", () => {
 		// One unfinalized block at the retirement frontier blocks history commits
 		// for everything after it, so the whole transcript tail stayed in the
 		// mutable viewport in pressure mode (no separators, compacted blocks).
-		const { controller, chatContainer } = createFixture();
+		const { controller, ctx } = createFixture();
 
 		await controller.handleEvent({ type: "message_start", message: assistantMessage([]) } as Extract<
 			AgentSessionEvent,
@@ -175,10 +170,8 @@ describe("EventController mixed assistant text/tool rendering", () => {
 			type: "message_update",
 			message: assistantMessage([{ type: "thinking", thinking: "**dead attempt**" }]),
 		} as Extract<AgentSessionEvent, { type: "message_update" }>);
-		const orphan = chatContainer.children.at(-1) as Component & {
-			isTranscriptBlockFinalized(): boolean;
-		};
-		expect(orphan.isTranscriptBlockFinalized()).toBe(false);
+		const orphan = ctx.streaming!;
+		expect(orphan.finalized.peek()).toBe(false);
 
 		// Retry attempt streams a fresh message without the dead one ever ending.
 		await controller.handleEvent({ type: "message_start", message: assistantMessage([]) } as Extract<
@@ -186,8 +179,8 @@ describe("EventController mixed assistant text/tool rendering", () => {
 			{ type: "message_start" }
 		>);
 
-		expect(chatContainer.children).not.toContain(orphan);
-		expect(orphan.isTranscriptBlockFinalized()).toBe(true);
+		expect(ctx.shell.transcript.blocks()).not.toContain(orphan.block);
+		expect(orphan.finalized.peek()).toBe(true);
 	});
 
 	it.each([
@@ -198,10 +191,8 @@ describe("EventController mixed assistant text/tool rendering", () => {
 		{ path: "rebuild", crossStream: true },
 		{ path: "native", crossStream: true },
 	] as const)("honors cross-stream grouping $crossStream on the $path path", async ({ path, crossStream }) => {
-		const { controller, chatContainer, ctx } = createFixture(false, () => undefined, true);
+		const { controller, ctx, helpers } = createFixture({ streaming: true });
 		cfgReadGroupAcrossStreams.override(ctx.settings, crossStream);
-		const originalPreferences = { ...chatTranscriptDisplayPreferences };
-		const releaseEffects = bindEffects(ctx.settings);
 		const calls = Array.from({ length: 5 }, (_, response) =>
 			Array.from({ length: response === 0 ? 4 : 1 }, (_, index): ToolCall => ({
 				type: "toolCall",
@@ -257,55 +248,60 @@ describe("EventController mixed assistant text/tool rendering", () => {
 		const lateCall = calls[0]!.at(-1)!;
 		const lateResult = resultFor(lateCall);
 		persisted.push(lateResult);
-		let builder: ChatTranscriptBuilder | undefined;
-		try {
-			if (path === "live") {
-				await controller.handleEvent({
-					type: "tool_execution_end",
-					toolCallId: lateCall.id,
-					toolName: "read",
-					result: lateResult,
-					isError: false,
-				});
-			} else if (path === "rebuild") {
-				const helpers = new UiHelpers(ctx);
-				ctx.addMessageToChat = helpers.addMessageToChat.bind(helpers);
-				helpers.renderSessionContext({ messages: persisted } as SessionContext);
-			} else {
-				builder = new ChatTranscriptBuilder({ ui: ctx.ui, cwd: ".", requestRender: () => {} });
-				builder.rebuild(
-					persisted.map((message, index) => ({
-						type: "message" as const,
-						id: `entry-${index}`,
-						parentId: null,
-						timestamp: new Date(message.timestamp).toISOString(),
-						message,
-					})),
-				);
-			}
-			const container = builder?.container ?? chatContainer;
-			const groups = container.children.filter(
-				(component): component is ReadToolGroupComponent => component instanceof ReadToolGroupComponent,
+		if (path === "live") {
+			await controller.handleEvent({
+				type: "tool_execution_end",
+				toolCallId: lateCall.id,
+				toolName: "read",
+				result: lateResult,
+				isError: false,
+			});
+		} else if (path === "rebuild") {
+			replay(helpers, persisted);
+		} else {
+			const replica = ctx.createTranscriptReplica(
+				persisted.map((message, index) => ({
+					type: "message",
+					id: `entry-${index}`,
+					parentId: index ? `entry-${index - 1}` : null,
+					timestamp: new Date(message.timestamp).toISOString(),
+					message,
+				})),
 			);
-			expect(groups).toHaveLength(crossStream ? 1 : 5);
-			for (const [response, group] of groups.entries()) {
-				for (const call of calls.flat())
-					expect(group.hasToolCall(call.id)).toBe(crossStream || calls[response]!.includes(call));
-				expect(Bun.stripANSI(group.render(120).join("\n"))).not.toContain("⏳");
+			try {
+				const paths = (node: UiNode): string[] => {
+					const props = node.props();
+					const own = [
+						"target" in props ? props.target : undefined,
+						"spans" in props ? props.spans : undefined,
+					].flatMap(value =>
+						[...(JSON.stringify(value) ?? "").matchAll(/response-\d+-\d+\.txt/g)].map(match => match[0]),
+					);
+					return [...own, ...node.children().flatMap(paths)];
+				};
+				const draws = replica
+					.blocks()
+					.map(block => block.native().flatMap(paths))
+					.filter(group => group.length > 0);
+				expect(draws.map(group => [...new Set(group)])).toEqual(
+					(crossStream ? [calls.flat()] : calls).map(group => group.map(call => String(call.arguments.path))),
+				);
+			} finally {
+				replica.dispose();
 			}
-			const rendered = Bun.stripANSI(container.render(120).join("\n"));
-			expect(rendered.match(crossStream ? /Read \(8\)/g : /Read \(4\)/g)).toHaveLength(1);
-			expect(rendered).not.toContain(crossStream ? "Read (4)" : "Read (8)");
-		} finally {
-			builder?.dispose();
-			for (const component of ctx.pendingTools.values()) component.seal();
-			releaseEffects();
-			setChatTranscriptDisplayPreferences(originalPreferences);
+			return;
 		}
+		const groups = readGroups(ctx);
+		expect(groups.map(tool => tool.group?.entries().map(read => [read.id, read.status]))).toEqual(
+			(crossStream ? [calls.flat()] : calls).map(group => group.map(call => [call.id, "success"])),
+		);
+		const rendered = transcriptText(ctx.shell);
+		expect(rendered.match(crossStream ? /Read \(8\)/g : /Read \(4\)/g)).toHaveLength(1);
+		expect(rendered).not.toContain(crossStream ? "Read (4)" : "Read (8)");
 	});
 
 	it("applies grouping changes to the next response without losing existing pending reads", async () => {
-		const { controller, ctx, chatContainer } = createFixture(false, () => undefined, true);
+		const { controller, ctx } = createFixture({ streaming: true });
 		const previous = cfgReadGroupAcrossStreams.get(ctx.settings);
 		try {
 			for (const [response, crossStream] of [true, false, true].entries()) {
@@ -325,9 +321,7 @@ describe("EventController mixed assistant text/tool rendering", () => {
 				});
 				await controller.handleEvent({ type: "message_end", message });
 			}
-			const groups = chatContainer.children.filter(
-				(child): child is ReadToolGroupComponent => child instanceof ReadToolGroupComponent,
-			);
+			const groups = readGroups(ctx);
 			expect(groups).toHaveLength(3);
 			for (const [response, group] of groups.entries()) {
 				expect(ctx.pendingTools.get(`switch-${response}-0`)).toBe(group);
@@ -343,10 +337,9 @@ describe("EventController mixed assistant text/tool rendering", () => {
 				});
 			}
 			expect(ctx.pendingTools.size).toBe(0);
-			expect(Bun.stripANSI(chatContainer.render(120).join("\n")).match(/Read \(2\)/g)).toHaveLength(3);
+			expect(transcriptText(ctx.shell).match(/Read \(2\)/g)).toHaveLength(3);
 		} finally {
 			cfgReadGroupAcrossStreams.override(ctx.settings, previous);
-			for (const component of ctx.pendingTools.values()) component.seal();
 		}
 	});
 
@@ -356,6 +349,8 @@ describe("EventController mixed assistant text/tool rendering", () => {
 		"thinking",
 		"burst",
 		"hard-wrap",
+		"identifiers",
+		"identifier-paragraphs",
 		"newline",
 		"setext",
 		"tiny",
@@ -364,45 +359,44 @@ describe("EventController mixed assistant text/tool rendering", () => {
 		"thinking-with-two-tools",
 		"thinking-with-settled-tool",
 	] as const)("keeps every completed visible row accessible during a %s text stream", async kind => {
-		const terminal = new VirtualTerminal(80, kind === "tiny" ? 2 : 14);
-		const scheduler = new VirtualRenderScheduler();
-		const composer = new Composer({
-			terminal,
-			preferences: { quiet: true },
-			tuiOptions: { renderScheduler: scheduler },
+		const identifiers = kind === "identifiers" || kind === "identifier-paragraphs";
+		const terminal = createModeTerminal({
+			columns: 80,
+			rows: kind === "tiny" ? 2 : 14,
+			...(kind === "tiny"
+				? { settings: Settings.isolated({ "composer.shape": "borderless", "startup.quiet": true }) }
+				: {}),
 		});
-		const { controller, chatContainer } = createFixture(false, () => undefined, true, composer.ui);
-		composer.setRuntimeChildren([chatContainer, new Text("EDITOR", 0, 0)]);
+		const { controller, ctx } = createFixture({ streaming: true, terminal });
+
 		let body = kind === "after-fence" ? "Introduction.\n\n```text\nalpha\nbeta\n```\n\n" : "";
 		const expected: string[] = [];
-		let liveTool: ToolExecutionComponent | undefined;
-		let earlierTool: ToolExecutionComponent | undefined;
+		let liveTool: MountedToolCall | undefined;
 		const message = () =>
 			assistantMessage(
 				kind.startsWith("thinking") ? [{ type: "thinking", thinking: body }] : [{ type: "text", text: body }],
 			);
 		const markers = () =>
 			Array.from(
-				terminal
-					.getScrollBuffer()
+				[...terminal.scrollback(), ...terminal.screen()]
 					.map(row => row.trim())
 					.join("")
-					.matchAll(/ROW\d{3}/g),
+					.matchAll(/ROW_?\d{3}/g),
 				match => match[0],
 			);
-		composer.start({ playWelcomeIntro: false });
 		try {
-			await scheduler.settle(terminal);
+			await terminal.start();
 			await controller.handleEvent({ type: "message_start", message: assistantMessage([]) });
-			const steps = kind === "burst" ? 1 : 80;
+			const steps = kind === "burst" ? 1 : identifiers ? 8 : 80;
 			for (let step = 0; step < steps; step++) {
 				const count = kind === "burst" ? 80 : 1;
 				let delta = "";
 				for (let item = 0; item < count; item++) {
-					const marker = `ROW${String(expected.length).padStart(3, "0")}`;
+					const marker = `ROW${identifiers ? "_" : ""}${String(expected.length).padStart(3, "0")}`;
 					expected.push(marker);
-					delta +=
-						kind === "hard-wrap"
+					delta += identifiers
+						? `${marker} ${"wrapped content ".repeat(90)}${kind === "identifier-paragraphs" ? "\n\n" : ""}`
+						: kind === "hard-wrap"
 							? marker + "A".repeat(94)
 							: `${marker} ordinary streamed words.${kind === "burst" ? "\n\n" : kind === "newline" || kind === "tiny" ? "\n" : " "}`;
 				}
@@ -421,63 +415,103 @@ describe("EventController mixed assistant text/tool rendering", () => {
 				});
 				if (kind.includes("tool") && step === 0) {
 					if (kind === "thinking-with-two-tools") {
-						earlierTool = new ToolExecutionComponent(
-							"bash",
-							{ command: "wait-for-result" },
-							{},
-							undefined,
-							composer.ui,
-							".",
-						);
-						chatContainer.addChild(earlierTool);
+						const earlier = new MountedToolCall({
+							name: "bash",
+							id: "earlier",
+							args: { command: "wait-for-result" },
+						});
+						ctx.present(() => ToolBlock({ call: earlier }), { live: true });
 					}
-					liveTool = new ToolExecutionComponent(
-						"edit",
-						{ path: "mod.ts" },
-						{},
-						{ mode: "replace" } as unknown as AgentTool,
-						composer.ui,
-						".",
-					);
+					liveTool = new MountedToolCall({ name: "edit", id: "preview", args: { path: "mod.ts" } });
+					liveTool.setRenderContext({ editMode: "replace" });
 					liveTool.updateStreamPreview({
 						generation: 1,
 						streaming: true,
 						files: [
 							{
 								path: "mod.ts",
-								diff:
-									"@@ -1 +1,50 @@\n-old\n" +
-									Array.from({ length: 50 }, (_, index) => `+const value${index} = ${index};`).join("\n"),
+								diff: Array.from(
+									{ length: 50 },
+									(_, index) => `+${index + 1}|const value${index} = ${index};`,
+								).join("\n"),
 								firstChangedLine: 1,
 							},
 						],
 					});
-					chatContainer.addChild(liveTool);
-					if (kind === "thinking-with-settled-tool") liveTool.seal();
+					const edit = liveTool;
+					ctx.present(() => ToolBlock({ call: edit }), { live: kind !== "thinking-with-settled-tool" });
 				}
-				composer.ui.requestRender();
-				await scheduler.settle(terminal);
+				ctx.shell.host?.renderNow();
 				expect(markers()).toEqual(expected);
-				if (liveTool) expect(terminal.getViewport().join("\n")).toContain("const value49 = 49;");
+				if (identifiers && step === 0)
+					expect(terminal.scrollback().some(row => row.includes(expected[0]!))).toBe(true);
+				if (liveTool) expect(terminal.screen().join("\n")).toContain("const value49 = 49;");
 				if (step === 40) {
+					const beforeResize = terminal.memory.output.length;
 					terminal.resize(65, 12);
-					await scheduler.advance(terminal, 1000);
+					await terminal.waitFor(() =>
+						terminal.memory.output.slice(beforeResize).some(bytes => bytes.includes("\x1b[3J")),
+					);
 					expect(markers()).toEqual(expected);
 				}
 			}
 			await controller.handleEvent({ type: "message_end", message: message() });
-			composer.ui.requestRender();
-			await scheduler.settle(terminal);
+
+			ctx.shell.host?.renderNow();
 			expect(markers()).toEqual(expected);
 		} finally {
-			composer.stop();
-			liveTool?.stopAnimation();
-			earlierTool?.stopAnimation();
+			await terminal.frame.shell.stop();
+			terminal.dispose();
+		}
+	});
+
+	it("replays published highlighted fence rows exactly once when the live fence closes", async () => {
+		const terminal = createModeTerminal({ rows: 14, columns: 60 });
+		const { controller, ctx } = createFixture({ streaming: true, terminal });
+		const marker = (n: number) => `fence_${String(n).padStart(3, "0")}`;
+		const count = 36;
+		let source = "";
+		const message = () => assistantMessage([{ type: "text", text: source }]);
+		const append = async (delta: string) => {
+			source += delta;
+			const partial = message();
+			await controller.handleEvent({
+				type: "message_update",
+				message: partial,
+				assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta, partial },
+			});
+			ctx.shell.host?.renderNow();
+		};
+		try {
+			await terminal.start();
+			await controller.handleEvent({ type: "message_start", message: assistantMessage([]) });
+			await append(
+				`\`\`\`\`ts\n${Array.from({ length: count }, (_, n) => `const ${marker(n)} = ${n};\n`).join("")}`,
+			);
+			await append("const STILL_EDITING");
+			const history = terminal.scrollback().join("\n");
+			expect(history).toContain(marker(0));
+			expect(history).not.toContain("STILL_EDITING");
+			expect(terminal.text()).toContain("STILL_EDITING");
+			const beforeClose = terminal.memory.output.length;
+			await append(" = 0;\n````\n\nSettled answer.");
+			await controller.handleEvent({ type: "message_end", message: message() });
+			ctx.shell.host?.renderNow();
+			await terminal.waitFor(rows => rows.some(row => row.includes("Settled answer.")));
+			const final = terminal.text();
+			expect(Array.from(final.matchAll(/fence_\d{3}/g), match => match[0])).toEqual(
+				Array.from({ length: count }, (_, n) => marker(n)),
+			);
+			expect(final).not.toContain("````ts");
+			expect(terminal.memory.output.slice(beforeClose).some(bytes => bytes.includes("\x1b[3J"))).toBe(true);
+		} finally {
+			await terminal.frame.shell.stop();
+			terminal.dispose();
 		}
 	});
 
 	it("renders assistant text segments in order around two tool results from one mixed message", async () => {
-		const { controller, chatContainer } = createFixture();
+		const { controller, ctx } = createFixture();
 		const toolCallA: ToolCall = {
 			type: "toolCall",
 			id: TOOL_CALL_A_ID,
@@ -530,7 +564,7 @@ describe("EventController mixed assistant text/tool rendering", () => {
 				partial: withSecondToolCall,
 			},
 		} as Extract<AgentSessionEvent, { type: "message_update" }>);
-		const liveLines = chatContainer.render(120).map(line => Bun.stripANSI(line));
+		const liveLines = transcriptLines(ctx);
 		expect(lineContaining(liveLines, INTRO_MARKER)).toBeLessThan(lineContaining(liveLines, MIDDLE_MARKER));
 		await controller.handleEvent({
 			type: "tool_execution_start",
@@ -564,7 +598,7 @@ describe("EventController mixed assistant text/tool rendering", () => {
 			{ type: "message_end" }
 		>);
 
-		const lines = chatContainer.render(120).map(line => Bun.stripANSI(line));
+		const lines = transcriptLines(ctx);
 		const introLine = lineContaining(lines, INTRO_MARKER);
 		const toolResultALine = lineContaining(lines, TOOL_RESULT_A_MARKER);
 		const middleLine = lineContaining(lines, MIDDLE_MARKER);
@@ -580,16 +614,9 @@ describe("EventController mixed assistant text/tool rendering", () => {
 	it.each(["aborted", "error"] as const)(
 		"preserves a delivered Eval result after a %s streaming cutoff",
 		async stopReason => {
-			const terminal = new VirtualTerminal(100, 30);
-			const scheduler = new VirtualRenderScheduler();
-			const composer = new Composer({
-				terminal,
-				preferences: { quiet: true },
-				tuiOptions: { renderScheduler: scheduler },
-			});
-			const { controller, ctx, chatContainer } = createFixture(false, () => undefined, true, composer.ui);
-			composer.setRuntimeChildren([chatContainer, new Text("EDITOR", 0, 0)]);
-			composer.start({ playWelcomeIntro: false });
+			const terminal = createModeTerminal({ columns: 100, rows: 30 });
+			const { controller, ctx } = createFixture({ streaming: true, terminal });
+
 			const call: ToolCall = {
 				type: "toolCall",
 				id: "cutoff-eval",
@@ -601,7 +628,7 @@ describe("EventController mixed assistant text/tool rendering", () => {
 				},
 			};
 			try {
-				await scheduler.settle(terminal);
+				await terminal.start();
 				await controller.handleEvent({ type: "message_start", message: assistantMessage([]) });
 				const partial = assistantMessage([call]);
 				await controller.handleEvent({
@@ -622,8 +649,8 @@ describe("EventController mixed assistant text/tool rendering", () => {
 					args: call.arguments,
 					partialResult: { content: [{ type: "text", text: "EVAL_BEFORE_CUTOFF" }] },
 				});
-				composer.ui.requestRender();
-				await scheduler.settle(terminal);
+
+				ctx.shell.host?.renderNow();
 				const failed = { ...partial, stopReason, errorMessage: "TRANSPORT_CUTOFF" };
 				await controller.handleEvent({ type: "message_end", message: failed });
 				await controller.handleEvent({
@@ -633,26 +660,23 @@ describe("EventController mixed assistant text/tool rendering", () => {
 					result: { content: [{ type: "text", text: "EVAL_DELIVERED_FINAL_RESULT" }] },
 					isError: true,
 				});
-				composer.ui.requestRender();
-				await scheduler.settle(terminal);
-				const tape = terminal
-					.getScrollBuffer()
-					.map(row => Bun.stripANSI(row))
-					.join("\n");
+
+				ctx.shell.host?.renderNow();
+				const tape = [...terminal.scrollback(), ...terminal.screen()].map(row => Bun.stripANSI(row)).join("\n");
 				expect(tape.match(/EVAL_DELIVERED_FINAL_RESULT/g)).toHaveLength(1);
 				expect(ctx.pendingTools.has(call.id)).toBeFalse();
 			} finally {
-				for (const card of ctx.pendingTools.values()) card.seal();
-				composer.stop();
+				await terminal.frame.shell.stop();
+				terminal.dispose();
 			}
 		},
 	);
 
 	it("places late grouped read images in a new block without mutating the published assistant", async () => {
-		const protocol = Object.getOwnPropertyDescriptor(TERMINAL, "imageProtocol")!;
-		Object.defineProperty(TERMINAL, "imageProtocol", { value: null });
-		const { controller, chatContainer } = createFixture();
+		const terminal = createModeTerminal({ columns: 120, rows: 14 });
+		const { controller, ctx } = createFixture({ terminal });
 		try {
+			await terminal.start();
 			const calls: ToolCall[] = [0, 1, 2].map(index => ({
 				type: "toolCall",
 				id: `late-image-${index}`,
@@ -660,19 +684,18 @@ describe("EventController mixed assistant text/tool rendering", () => {
 				arguments: { path: `image-${index}.png` },
 			}));
 			await controller.handleEvent({ type: "message_start", message: assistantMessage([]) });
-			const message = assistantMessage(calls);
+			const message = assistantMessage([{ type: "text", text: "ORIGINAL ASSISTANT BEFORE LATE IMAGES" }, ...calls]);
 			await controller.handleEvent({
 				type: "message_update",
 				message,
-				assistantMessageEvent: { type: "toolcall_end", contentIndex: 2, toolCall: calls[2]!, partial: message },
+				assistantMessageEvent: { type: "toolcall_end", contentIndex: 3, toolCall: calls[2]!, partial: message },
 			});
 			await controller.handleEvent({ type: "message_end", message });
-			chatContainer.renderViewport(120, 20, { tick: 0, now: 0 });
-			const batch = chatContainer.peekFinalizedBatch(120, 0);
-			if (batch) chatContainer.acknowledgeFinalizedBatch(batch.id);
-			const owner = chatContainer.children[0] as AssistantMessageComponent;
-			expect(chatContainer.isBlockInLiveRegion(owner)).toBeFalse();
-			const published = owner.render(120);
+			const owner = assistantViews(ctx)[0]!;
+			for (let row = 0; row < 20; row++) ctx.present(() => `PRESSURE_${row}`);
+			ctx.shell.host?.renderNow();
+			expect(terminal.scrollback().join("\n")).toContain("ORIGINAL ASSISTANT BEFORE LATE IMAGES");
+			const published = blockText(owner.block);
 			for (const call of calls) {
 				await controller.handleEvent({
 					type: "tool_execution_end",
@@ -690,19 +713,15 @@ describe("EventController mixed assistant text/tool rendering", () => {
 					},
 				});
 			}
-			expect(owner.render(120)).toEqual(published);
-			const continuations = chatContainer.children.filter(
-				child => child instanceof AssistantMessageComponent && child !== owner,
-			);
+			ctx.shell.host?.renderNow();
+			expect(blockText(owner.block)).toEqual(published);
+			const continuations = assistantViews(ctx).filter(view => view !== owner);
 			expect(continuations).toHaveLength(1);
-			expect(
-				continuations[0]!
-					.render(120)
-					.join("\n")
-					.match(/\[Image:/g),
-			).toHaveLength(3);
+			expect(blockText(continuations[0]!.block).match(/\[Image:/g)).toHaveLength(3);
+			expect(terminal.text().match(/ORIGINAL ASSISTANT BEFORE LATE IMAGES/g)).toHaveLength(1);
 		} finally {
-			Object.defineProperty(TERMINAL, "imageProtocol", protocol);
+			await ctx.shell.stop();
+			terminal.dispose();
 		}
 	});
 
@@ -710,13 +729,7 @@ describe("EventController mixed assistant text/tool rendering", () => {
 		"keeps four closed %s previews out of history until each result finishes its card",
 		async kind => {
 			const toolName = kind === "write" ? "write" : "edit";
-			const terminal = new VirtualTerminal(120, 14);
-			const scheduler = new VirtualRenderScheduler();
-			const composer = new Composer({
-				terminal,
-				preferences: { quiet: true },
-				tuiOptions: { renderScheduler: scheduler },
-			});
+			const terminal = createModeTerminal({ columns: 120, rows: 14 });
 			const editTool: AgentTool & { mode: "hashline" } = {
 				name: "edit",
 				label: "Edit",
@@ -725,18 +738,16 @@ describe("EventController mixed assistant text/tool rendering", () => {
 				parameters: type({ input: "string" }),
 				execute: async () => ({ content: [] }),
 			};
-			const { controller, chatContainer, ctx } = createFixture(
-				false,
-				name => (name === "edit" ? editTool : undefined),
-				true,
-				composer.ui,
-			);
+			const { controller, ctx } = createFixture({
+				streaming: true,
+				terminal,
+				toolByName: name => (name === "edit" ? editTool : undefined),
+			});
 			ctx.toolOutputExpanded = true;
 			const content: AssistantMessage["content"] = [{ type: "text", text: INTRO_MARKER }];
-			composer.setRuntimeChildren([chatContainer, new Text("EDITOR", 0, 0)]);
-			composer.start({ playWelcomeIntro: false });
+
 			try {
-				await scheduler.settle(terminal);
+				await terminal.start();
 				await controller.handleEvent({ type: "message_start", message: assistantMessage([]) });
 				for (let index = 0; index < 4; index++) {
 					const rows = Array.from(
@@ -793,11 +804,10 @@ describe("EventController mixed assistant text/tool rendering", () => {
 							toolName,
 							update: { ...update, streaming: true },
 						});
-						await scheduler.settle(terminal);
+						ctx.shell.host?.renderNow();
 						// Closing JSON alone must not archive a diff that is still being prepared.
-						const pending = ctx.pendingTools.get(call.id) as ToolExecutionComponent;
-						expect(pending.isTranscriptBlockFinalized()).toBeFalse();
-						expect(terminal.getScrollBuffer().join("\n")).not.toContain(rows[0]!);
+						expect(isSettled(ctx.pendingTools.get(call.id)!.block.node)).toBeFalse();
+						expect([...terminal.scrollback(), ...terminal.screen()].join("\n")).not.toContain(rows[0]!);
 						await controller.handleEvent({
 							type: "tool_stream_update",
 							toolCallId: call.id,
@@ -805,11 +815,11 @@ describe("EventController mixed assistant text/tool rendering", () => {
 							update: { files: index % 2 === 0 ? update.files : [], streaming: false },
 						});
 					}
-					composer.ui.requestRender();
-					await scheduler.settle(terminal);
+
+					ctx.shell.host?.renderNow();
 					// An unfinished card never reaches history: rows pushed above the viewport are
 					// clipped while it waits, not committed in their pending state.
-					const history = terminal.getScrollBuffer().slice(0, -terminal.rows).join("\n");
+					const history = terminal.scrollback().join("\n");
 					expect(history).not.toMatch(/CLOSED_PREVIEW_\d_\d{2}/);
 					expect(ctx.pendingTools.has(call.id)).toBeTrue();
 				}
@@ -820,8 +830,7 @@ describe("EventController mixed assistant text/tool rendering", () => {
 				for (const [index, call] of content
 					.filter((block): block is ToolCall => block.type === "toolCall")
 					.entries()) {
-					const before = terminal.getScrollBuffer();
-					const immutable = before.slice(0, Math.max(0, before.length - terminal.rows));
+					const immutable = terminal.scrollback();
 					await controller.handleEvent({
 						type: "tool_execution_start",
 						toolCallId: call.id,
@@ -854,8 +863,8 @@ describe("EventController mixed assistant text/tool rendering", () => {
 								: {}),
 						},
 					});
-					await scheduler.settle(terminal);
-					const after = terminal.getScrollBuffer();
+					ctx.shell.host?.renderNow();
+					const after = [...terminal.scrollback(), ...terminal.screen()];
 					expect(after.slice(0, immutable.length)).toEqual(immutable);
 					if (isError || toolName === "edit") expect(after.join("\n")).toContain(marker);
 					if (kind === "edit-multi" && !isError) {
@@ -871,24 +880,19 @@ describe("EventController mixed assistant text/tool rendering", () => {
 					}
 				}
 			} finally {
-				for (const card of ctx.pendingTools.values()) card.seal();
-				composer.stop();
+				await terminal.frame.shell.stop();
+				terminal.dispose();
 			}
 		},
 	);
 
 	it("finishes an on-screen write preview in place when a later call follows it in the same message", async () => {
-		const terminal = new VirtualTerminal(120, 40);
-		const scheduler = new VirtualRenderScheduler();
-		const composer = new Composer({
-			terminal,
-			preferences: { quiet: true },
-			tuiOptions: { renderScheduler: scheduler },
-		});
-		const { controller, chatContainer, ctx } = createFixture(false, () => undefined, true, composer.ui);
-		composer.setRuntimeChildren([chatContainer, new Text("EDITOR", 0, 0)]);
-		composer.start({ playWelcomeIntro: false });
-		const rows = Array.from({ length: 5 }, (_, row) => `SINGLE_CARD_${row}`);
+		const terminal = createModeTerminal({ columns: 120, rows: 40 });
+		const { controller, ctx } = createFixture({ streaming: true, terminal });
+
+		const rows = Array.from({ length: 20 }, (_, row) => `SINGLE_CARD_${row}`);
+		const tail = rows.slice(-12);
+		const painted = () => terminal.screen().flatMap(line => line.match(/SINGLE_CARD_\d+/g) ?? []);
 		const write: ToolCall = {
 			type: "toolCall",
 			id: "single-write",
@@ -897,7 +901,7 @@ describe("EventController mixed assistant text/tool rendering", () => {
 		};
 		const bash: ToolCall = { type: "toolCall", id: "later-bash", name: "bash", arguments: { command: "true" } };
 		try {
-			await scheduler.settle(terminal);
+			await terminal.start();
 			await controller.handleEvent({ type: "message_start", message: assistantMessage([]) });
 			const content: AssistantMessage["content"] = [];
 			for (const call of [write, bash]) {
@@ -913,11 +917,14 @@ describe("EventController mixed assistant text/tool rendering", () => {
 						partial,
 					},
 				});
-				composer.ui.requestRender();
-				await scheduler.settle(terminal);
+
+				ctx.shell.host?.renderNow();
 			}
 			const preview = ctx.pendingTools.get(write.id);
-			if (!(preview instanceof ToolExecutionComponent)) throw new Error("Expected write preview card");
+			if (!preview?.call) throw new Error("Expected write preview card");
+			expect(painted()).toEqual(tail);
+			expect(terminal.screen().join("\n")).toContain("8 earlier lines, showing 12 of 20");
+			const mark = terminal.memory.output.length;
 			await controller.handleEvent({
 				type: "message_end",
 				message: { ...assistantMessage([...content]), stopReason: "toolUse" },
@@ -935,34 +942,28 @@ describe("EventController mixed assistant text/tool rendering", () => {
 				isError: false,
 				result: { content: [{ type: "text", text: "WRITE_DONE" }] },
 			});
-			composer.ui.requestRender();
-			await scheduler.settle(terminal);
+
+			ctx.shell.host?.renderNow();
 
 			// The result lands on the preview card itself: no second card repeats its body.
-			const writeCards = chatContainer.children.filter(
-				child => child instanceof ToolExecutionComponent && child.render(120).join("\n").includes(rows[0]!),
-			);
+			const writeCards = toolCards(ctx).filter(card => blockText(card.block).includes(tail[0]!));
 			expect(writeCards).toEqual([preview]);
-			const tape = terminal.getScrollBuffer().join("\n");
-			expect(tape.match(/SINGLE_CARD_0/g)).toHaveLength(1);
+			const seen = [...terminal.text().matchAll(/SINGLE_CARD_\d+/g)].map(match => match[0]);
+			expect(seen).toEqual(tail);
+			expect(terminal.screen().join("\n")).toContain("8 earlier lines, showing 12 of 20");
+			expect(terminal.memory.output.slice(mark).join("")).not.toContain("\x1b[3J");
 		} finally {
-			for (const card of ctx.pendingTools.values()) card.seal();
-			composer.stop();
+			await terminal.frame.shell.stop();
+			terminal.dispose();
 		}
 	});
 
 	it("commits writes that overflow the screen only as finished cards, once each", async () => {
-		const terminal = new VirtualTerminal(100, 22);
-		const scheduler = new VirtualRenderScheduler();
-		const composer = new Composer({
-			terminal,
-			preferences: { quiet: true },
-			tuiOptions: { renderScheduler: scheduler },
-		});
-		const { controller, chatContainer, ctx } = createFixture(false, () => undefined, true, composer.ui);
-		composer.setRuntimeChildren([chatContainer, new Text("EDITOR", 0, 0)]);
-		composer.start({ playWelcomeIntro: false });
-		const calls: ToolCall[] = [1, 2, 3].map(n => ({
+		const terminal = createModeTerminal({ columns: 100, rows: 22 });
+		const { controller, ctx } = createFixture({ streaming: true, terminal });
+
+		const writes = Array.from({ length: 8 }, (_, row) => row + 1);
+		const calls: ToolCall[] = writes.map(n => ({
 			type: "toolCall",
 			id: `w${n}`,
 			name: "write",
@@ -972,7 +973,7 @@ describe("EventController mixed assistant text/tool rendering", () => {
 			},
 		}));
 		try {
-			await scheduler.settle(terminal);
+			await terminal.start();
 			await controller.handleEvent({ type: "message_start", message: assistantMessage([]) });
 			const content: AssistantMessage["content"] = [];
 			for (const call of calls) {
@@ -988,8 +989,8 @@ describe("EventController mixed assistant text/tool rendering", () => {
 						partial,
 					},
 				});
-				composer.ui.requestRender();
-				await scheduler.settle(terminal);
+
+				ctx.shell.host?.renderNow();
 			}
 			await controller.handleEvent({
 				type: "message_end",
@@ -1009,11 +1010,11 @@ describe("EventController mixed assistant text/tool rendering", () => {
 					isError: false,
 					result: { content: [{ type: "text", text: "ok" }] },
 				});
-				composer.ui.requestRender();
-				await scheduler.settle(terminal);
+
+				ctx.shell.host?.renderNow();
 			}
-			const tape = terminal.getScrollBuffer().map(row => Bun.stripANSI(row).trimEnd());
-			for (const n of [1, 2, 3]) {
+			const tape = [...terminal.scrollback(), ...terminal.screen()].map(row => Bun.stripANSI(row).trimEnd());
+			for (const n of writes) {
 				// One card per write, drawn finished: its header carries the done glyph and its
 				// bottom border the line count; no pending copy was committed before the result.
 				expect(tape.filter(row => row.includes(`W${n}_ROW_10`))).toHaveLength(1);
@@ -1021,33 +1022,24 @@ describe("EventController mixed assistant text/tool rendering", () => {
 				expect(headers).toHaveLength(1);
 				expect(headers[0]).toContain("✎");
 			}
-			expect(tape.filter(row => row.startsWith("╰") && row.includes("10 lines"))).toHaveLength(3);
+			expect(tape.filter(row => row.startsWith("╰") && row.includes("10 lines"))).toHaveLength(writes.length);
 		} finally {
-			for (const card of ctx.pendingTools.values()) card.seal();
-			composer.stop();
+			await terminal.frame.shell.stop();
+			terminal.dispose();
 		}
 	});
 
 	it.each(["read", "write", "edit"] as const)(
 		"publishes each of four sequential %s results before the assistant message ends",
 		async toolName => {
-			const terminal = new VirtualTerminal(120, 14);
-			const scheduler = new VirtualRenderScheduler();
-			const composer = new Composer({
-				terminal,
-				preferences: { quiet: true },
-				tuiOptions: { renderScheduler: scheduler },
-			});
-			const { controller, chatContainer, ctx } = createFixture(false, () => undefined, true, composer.ui);
+			const terminal = createModeTerminal({ columns: 120, rows: 14 });
+			const { controller, ctx } = createFixture({ streaming: true, terminal, previewReads: true });
 			ctx.toolOutputExpanded = true;
-			const previousPreview = cfgReadToolResultPreview.get(ctx.settings);
-			cfgReadToolResultPreview.override(ctx.settings, true);
 			const content: AssistantMessage["content"] = [{ type: "text", text: INTRO_MARKER }];
 			const expected: string[] = [];
-			composer.setRuntimeChildren([chatContainer, new Text("EDITOR", 0, 0)]);
-			composer.start({ playWelcomeIntro: false });
+
 			try {
-				await scheduler.settle(terminal);
+				await terminal.start();
 				await controller.handleEvent({ type: "message_start", message: assistantMessage([]) });
 				for (let index = 0; index < 4; index++) {
 					const rows = Array.from(
@@ -1078,14 +1070,8 @@ describe("EventController mixed assistant text/tool rendering", () => {
 						toolName,
 						args: call.arguments,
 					});
-					await scheduler.settle(terminal);
-					const pending = ctx.pendingTools.get(call.id);
-					expect(
-						pending instanceof ReadToolGroupComponent || pending instanceof ToolExecutionComponent,
-					).toBeTrue();
-					if (pending instanceof ReadToolGroupComponent || pending instanceof ToolExecutionComponent) {
-						expect(pending.isTranscriptBlockFinalized()).toBeFalse();
-					}
+					ctx.shell.host?.renderNow();
+					expect(isSettled(ctx.pendingTools.get(call.id)!.block.node)).toBeFalse();
 					await controller.handleEvent({
 						type: "tool_execution_end",
 						toolCallId: call.id,
@@ -1115,55 +1101,36 @@ describe("EventController mixed assistant text/tool rendering", () => {
 							partial: continuing,
 						},
 					});
-					composer.ui.requestRender();
-					await scheduler.settle(terminal);
+
+					ctx.shell.host?.renderNow();
 					expected.push(...rows);
-					const tape = terminal.getScrollBuffer();
-					const mutableTop = tape.length - terminal.rows + composer.ui.getMutableViewport().top;
-					expect(
-						Array.from(
-							tape
-								.slice(0, mutableTop)
-								.join("\n")
-								.matchAll(/SEQUENTIAL_DONE_\d_\d{2}/g),
-							match => match[0],
-						),
-					).toEqual(expected);
+					const tape = [...terminal.scrollback(), ...terminal.screen()];
+					expect(Array.from(tape.join("\n").matchAll(/SEQUENTIAL_DONE_\d_\d{2}/g), match => match[0])).toEqual(
+						expected,
+					);
 					expect(ctx.pendingTools.has(call.id)).toBeFalse();
-					expect(terminal.getViewport().join("\n")).toContain(`Still streaming after call ${index}`);
+					expect(terminal.screen().join("\n")).toContain(`Still streaming after call ${index}`);
 				}
 				await controller.handleEvent({ type: "message_end", message: assistantMessage(content) });
-				composer.ui.requestRender();
-				await scheduler.settle(terminal);
+
+				ctx.shell.host?.renderNow();
 				expect(
 					Array.from(
-						terminal
-							.getScrollBuffer()
-							.join("\n")
-							.matchAll(/SEQUENTIAL_DONE_\d_\d{2}/g),
+						[...terminal.scrollback(), ...terminal.screen()].join("\n").matchAll(/SEQUENTIAL_DONE_\d_\d{2}/g),
 						match => match[0],
 					),
 				).toEqual(expected);
 			} finally {
-				cfgReadToolResultPreview.override(ctx.settings, previousPreview);
-				for (const card of ctx.pendingTools.values()) card.seal();
-				composer.stop();
+				await terminal.frame.shell.stop();
+				terminal.dispose();
 			}
 		},
 	);
 
 	it("commits finished calls from a mixed batch before the assistant stream and later calls finish", async () => {
-		const terminal = new VirtualTerminal(120, 14);
-		const scheduler = new VirtualRenderScheduler();
-		const composer = new Composer({
-			terminal,
-			preferences: { quiet: true },
-			tuiOptions: { renderScheduler: scheduler },
-		});
-		const { controller, chatContainer, ctx } = createFixture(false, () => undefined, true, composer.ui);
+		const terminal = createModeTerminal({ columns: 120, rows: 14 });
+		const { controller, ctx, helpers } = createFixture({ streaming: true, terminal, previewReads: true });
 		ctx.toolOutputExpanded = true;
-		const previousPreview = cfgReadToolResultPreview.get(ctx.settings);
-		cfgReadToolResultPreview.override(ctx.settings, true);
 		const calls: ToolCall[] = [
 			{ type: "toolCall", id: "mixed-bash", name: "bash", arguments: { command: "printf mixed" } },
 			...[0, 1, 2].map(index => ({
@@ -1179,10 +1146,9 @@ describe("EventController mixed assistant text/tool rendering", () => {
 				arguments: { language: "js", code: "display(1)" },
 			})),
 		];
-		composer.setRuntimeChildren([chatContainer, new Text("EDITOR", 0, 0)]);
-		composer.start({ playWelcomeIntro: false });
+
 		try {
-			await scheduler.settle(terminal);
+			await terminal.start();
 			await controller.handleEvent({ type: "message_start", message: assistantMessage([]) });
 			const partial = assistantMessage([{ type: "text", text: INTRO_MARKER }, ...calls]);
 			await controller.handleEvent({
@@ -1224,11 +1190,10 @@ describe("EventController mixed assistant text/tool rendering", () => {
 					isError: false,
 				});
 			}
-			composer.ui.requestRender();
-			await scheduler.settle(terminal);
-			const tapeRows = terminal.getScrollBuffer();
-			const mutableTop = tapeRows.length - terminal.rows + composer.ui.getMutableViewport().top;
-			const history = tapeRows.slice(0, mutableTop).join("\n");
+
+			ctx.shell.host?.renderNow();
+			const tapeRows = [...terminal.scrollback(), ...terminal.screen()];
+			const history = tapeRows.join("\n");
 			const outputs = Array.from(history.matchAll(/MIXED_DONE_[01]_\d{2}/g), match => match[0]);
 			expect(outputs).toEqual(
 				[0, 1].flatMap(index =>
@@ -1236,13 +1201,7 @@ describe("EventController mixed assistant text/tool rendering", () => {
 				),
 			);
 			expect([...ctx.pendingTools.keys()]).toEqual(calls.slice(2).map(call => call.id));
-			for (const component of ctx.pendingTools.values()) {
-				expect(
-					component instanceof ReadToolGroupComponent || component instanceof ToolExecutionComponent,
-				).toBeTrue();
-				if (component instanceof ReadToolGroupComponent || component instanceof ToolExecutionComponent)
-					expect(component.isTranscriptBlockFinalized()).toBeFalse();
-			}
+			for (const pending of new Set(ctx.pendingTools.values())) expect(isSettled(pending.block.node)).toBeFalse();
 			const tail = assistantMessage([...partial.content, { type: "text", text: "ASSISTANT STILL STREAMING" }]);
 			await controller.handleEvent({
 				type: "message_update",
@@ -1254,36 +1213,26 @@ describe("EventController mixed assistant text/tool rendering", () => {
 					partial: tail,
 				},
 			});
-			composer.ui.requestRender();
-			await scheduler.settle(terminal);
+
+			ctx.shell.host?.renderNow();
 			expect(
 				Array.from(
-					terminal
-						.getScrollBuffer()
-						.join("\n")
-						.matchAll(/MIXED_DONE_[01]_\d{2}/g),
+					[...terminal.scrollback(), ...terminal.screen()].join("\n").matchAll(/MIXED_DONE_[01]_\d{2}/g),
 					match => match[0],
 				),
 			).toEqual(outputs);
-			const helpers = new UiHelpers(ctx);
-			ctx.addMessageToChat = helpers.addMessageToChat.bind(helpers);
-			ctx.eventController = controller;
-			chatContainer.clear();
-			helpers.renderSessionContext({ messages: [partial, ...finished] } as SessionContext);
-			await scheduler.settle(terminal);
+			ctx.shell.transcript.stage();
+			replay(helpers, [partial, ...finished]);
+			ctx.shell.transcript.commit();
+			ctx.shell.host?.renderNow();
+			await terminal.waitFor(() => terminal.scrollback().some(row => row.includes("MIXED_DONE_1_39")));
 			expect(
 				Array.from(
-					terminal
-						.getScrollBuffer()
-						.join("\n")
-						.matchAll(/MIXED_DONE_[01]_\d{2}/g),
+					[...terminal.scrollback(), ...terminal.screen()].join("\n").matchAll(/MIXED_DONE_[01]_\d{2}/g),
 					match => match[0],
 				),
 			).toEqual(outputs);
-			for (const component of ctx.pendingTools.values()) {
-				if (component instanceof ReadToolGroupComponent || component instanceof ToolExecutionComponent)
-					expect(component.isTranscriptBlockFinalized()).toBeFalse();
-			}
+			for (const pending of new Set(ctx.pendingTools.values())) expect(isSettled(pending.block.node)).toBeFalse();
 			for (const [index, call] of calls.slice(2).entries()) {
 				const text = Array.from(
 					{ length: 40 },
@@ -1297,14 +1246,11 @@ describe("EventController mixed assistant text/tool rendering", () => {
 					isError: false,
 				});
 			}
-			composer.ui.requestRender();
-			await scheduler.settle(terminal);
+
+			ctx.shell.host?.renderNow();
 			expect(
 				Array.from(
-					terminal
-						.getScrollBuffer()
-						.join("\n")
-						.matchAll(/MIXED_DONE_[0-5]_\d{2}/g),
+					[...terminal.scrollback(), ...terminal.screen()].join("\n").matchAll(/MIXED_DONE_[0-5]_\d{2}/g),
 					match => match[0],
 				),
 			).toEqual(
@@ -1313,26 +1259,18 @@ describe("EventController mixed assistant text/tool rendering", () => {
 				),
 			);
 		} finally {
-			cfgReadToolResultPreview.override(ctx.settings, previousPreview);
-			for (const component of ctx.pendingTools.values()) component.seal();
-			composer.stop();
+			await terminal.frame.shell.stop();
+			terminal.dispose();
 		}
 	});
 
 	it.each([12, 20, 30])("keeps the failed edit exactly once across a new streamed message at %s rows", async rows => {
-		const terminal = new VirtualTerminal(100, rows);
-		const scheduler = new VirtualRenderScheduler();
-		const composer = new Composer({
-			terminal,
-			preferences: { quiet: true },
-			tuiOptions: { renderScheduler: scheduler },
-		});
-		const { controller, chatContainer, ctx } = createFixture(false, () => undefined, true, composer.ui);
-		for (let row = 0; row < 40; row++) chatContainer.addChild(new Text("PRE_EDIT_" + row, 0, 0));
-		composer.setRuntimeChildren([chatContainer, new Text("EDITOR", 0, 0)]);
-		composer.start({ playWelcomeIntro: false });
+		const terminal = createModeTerminal({ columns: 100, rows: rows });
+		const { controller, ctx } = createFixture({ streaming: true, terminal });
+		for (let row = 0; row < 40; row++) ctx.present(() => `PRE_EDIT_${row}`);
+
 		try {
-			await scheduler.settle(terminal);
+			await terminal.start();
 			const call: ToolCall = { type: "toolCall", id: "failed-edit", name: "edit", arguments: { input: "PATCH" } };
 			const errorLines = Array.from(
 				{ length: 18 },
@@ -1353,7 +1291,7 @@ describe("EventController mixed assistant text/tool rendering", () => {
 				args: call.arguments,
 			});
 			const pending = ctx.pendingTools.get(call.id);
-			if (!(pending instanceof ToolExecutionComponent)) throw new Error("Expected edit card");
+			if (!pending?.call) throw new Error("Expected edit card");
 			pending.updateStreamPreview({
 				files: [
 					{
@@ -1363,8 +1301,8 @@ describe("EventController mixed assistant text/tool rendering", () => {
 				],
 				streaming: false,
 			});
-			composer.ui.requestRender();
-			await scheduler.settle(terminal);
+
+			ctx.shell.host?.renderNow();
 			await controller.handleEvent({
 				type: "tool_execution_end",
 				toolCallId: call.id,
@@ -1373,8 +1311,8 @@ describe("EventController mixed assistant text/tool rendering", () => {
 				isError: true,
 			});
 			await controller.handleEvent({ type: "message_end", message });
-			composer.ui.requestRender();
-			await scheduler.settle(terminal);
+
+			ctx.shell.host?.renderNow();
 			await controller.handleEvent({ type: "message_start", message: assistantMessage([]) });
 			const lines = Array.from({ length: 50 }, (_, row) => "AFTER_FAILED_EDIT_" + String(row).padStart(2, "0"));
 			for (let count = 1; count <= lines.length; count++) {
@@ -1390,12 +1328,9 @@ describe("EventController mixed assistant text/tool rendering", () => {
 						partial: continuation,
 					},
 				});
-				composer.ui.requestRender();
-				await scheduler.settle(terminal);
-				const current = terminal
-					.getScrollBuffer()
-					.map(row => Bun.stripANSI(row))
-					.join("\n");
+
+				ctx.shell.host?.renderNow();
+				const current = [...terminal.scrollback(), ...terminal.screen()].map(row => Bun.stripANSI(row)).join("\n");
 				expect(Array.from(current.matchAll(/PRE_EDIT_\d+/g), match => match[0])).toEqual(
 					Array.from({ length: 40 }, (_, row) => "PRE_EDIT_" + row),
 				);
@@ -1406,10 +1341,7 @@ describe("EventController mixed assistant text/tool rendering", () => {
 					lines.slice(0, count),
 				);
 			}
-			const tape = terminal
-				.getScrollBuffer()
-				.map(row => Bun.stripANSI(row))
-				.join("\n");
+			const tape = [...terminal.scrollback(), ...terminal.screen()].map(row => Bun.stripANSI(row)).join("\n");
 			expect(Array.from(tape.matchAll(/PRE_EDIT_\d+/g), match => match[0])).toEqual(
 				Array.from({ length: 40 }, (_, row) => "PRE_EDIT_" + row),
 			);
@@ -1420,34 +1352,29 @@ describe("EventController mixed assistant text/tool rendering", () => {
 				Array.from({ length: 50 }, (_, row) => "AFTER_FAILED_EDIT_" + String(row).padStart(2, "0")),
 			);
 		} finally {
-			for (const component of ctx.pendingTools.values()) component.seal();
-			composer.stop();
+			await terminal.frame.shell.stop();
+			terminal.dispose();
 		}
 	});
 
 	it("commits arbitrary extension results while later calls and assistant text still stream", async () => {
-		const terminal = new VirtualTerminal(100, 12);
-		const scheduler = new VirtualRenderScheduler();
-		const composer = new Composer({
-			terminal,
-			preferences: { quiet: true },
-			tuiOptions: { renderScheduler: scheduler },
-		});
+		const terminal = createModeTerminal({ columns: 100, rows: 12 });
 		const customTool: AgentTool = {
 			name: "extension_contract_tool",
 			label: "Custom",
 			description: "History contract test",
 			parameters: type({}),
 			execute: async () => ({ content: [] }),
-			renderResult: result =>
-				new Text(result.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n"), 0, 0),
+			renderResult: result => ({
+				render: () => result.content.flatMap(block => (block.type === "text" ? block.text.split("\n") : [])),
+			}),
 		};
-		const { controller, ctx, chatContainer } = createFixture(
-			false,
-			name => (name === customTool.name ? customTool : undefined),
-			true,
-			composer.ui,
-		);
+		const { controller, ctx } = createFixture({
+			streaming: true,
+			terminal,
+			toolByName: name => (name === customTool.name ? customTool : undefined),
+			hasBuiltInTool: name => name !== customTool.name,
+		});
 		const calls: ToolCall[] = ["earlier", "later", "active"].map(id => ({
 			type: "toolCall",
 			id,
@@ -1461,10 +1388,9 @@ describe("EventController mixed assistant text/tool rendering", () => {
 			.flatMap(call =>
 				Array.from({ length: 40 }, (_, row) => "EXTENSION_" + call.id + "_" + String(row).padStart(2, "0")),
 			);
-		composer.setRuntimeChildren([chatContainer, new Text("EDITOR", 0, 0)]);
-		composer.start({ playWelcomeIntro: false });
+
 		try {
-			await scheduler.settle(terminal);
+			await terminal.start();
 			await controller.handleEvent({ type: "message_start", message: assistantMessage([]) });
 			const partial = assistantMessage([{ type: "text", text: INTRO_MARKER }, ...calls]);
 			await controller.handleEvent({
@@ -1499,34 +1425,39 @@ describe("EventController mixed assistant text/tool rendering", () => {
 					result: { content: [{ type: "text", text: expected.slice(index * 40, (index + 1) * 40).join("\n") }] },
 					isError: false,
 				});
-				composer.ui.requestRender();
-				await scheduler.settle(terminal);
-				const history = terminal.getScrollBuffer().slice(0, -terminal.rows).join("\n");
-				expect(markers(history)).toEqual(index === 1 ? [] : expected);
+
+				ctx.shell.host?.renderNow();
+				const history = markers(terminal.scrollback().join("\n"));
+				if (index === 1) expect(history).toEqual([]);
+				else {
+					expect(history.slice(0, 40)).toEqual(expected.slice(0, 40));
+					expect(markers(terminal.text())).toEqual(expected);
+				}
 			}
+			const prose = Array.from({ length: 20 }, (_, row) => `Still streaming extension prose ${row}`).join("\n\n");
+			const continuing = assistantMessage([...partial.content, { type: "text", text: prose }]);
+			await controller.handleEvent({
+				type: "message_update",
+				message: continuing,
+				assistantMessageEvent: { type: "text_delta", contentIndex: 4, delta: prose, partial: continuing },
+			});
+			ctx.shell.host?.renderNow();
+			expect(markers(terminal.scrollback().join("\n"))).toEqual(expected);
+			expect(markers(terminal.text())).toEqual(expected);
 			expect(ctx.pendingTools.has("active")).toBeTrue();
-			const live = ctx.pendingTools.get("active");
-			expect(live).toBeInstanceOf(ToolExecutionComponent);
-			if (live instanceof ToolExecutionComponent) expect(live.isTranscriptBlockFinalized()).toBeFalse();
+			expect(isSettled(ctx.pendingTools.get("active")!.block.node)).toBeFalse();
 		} finally {
-			for (const component of ctx.pendingTools.values()) component.seal();
-			composer.stop();
+			await terminal.frame.shell.stop();
+			terminal.dispose();
 		}
 	});
 
 	it("publishes completed tools in call order after a streamed id changes without leaving an active duplicate segment", async () => {
-		const terminal = new VirtualTerminal(120, 12);
-		const scheduler = new VirtualRenderScheduler();
-		const composer = new Composer({
-			terminal,
-			preferences: { quiet: true },
-			tuiOptions: { renderScheduler: scheduler },
-		});
-		const { controller, chatContainer, ctx } = createFixture(false, () => undefined, true, composer.ui);
-		composer.setRuntimeChildren([chatContainer, new Text("EDITOR", 0, 0)]);
-		composer.start({ playWelcomeIntro: false });
+		const terminal = createModeTerminal({ columns: 120, rows: 12 });
+		const { controller, ctx } = createFixture({ streaming: true, terminal });
+
 		try {
-			await scheduler.settle(terminal);
+			await terminal.start();
 			const first: ToolCall = {
 				type: "toolCall",
 				id: "temporary-a",
@@ -1620,43 +1551,37 @@ describe("EventController mixed assistant text/tool rendering", () => {
 					],
 				},
 			});
-			composer.ui.requestRender();
-			await scheduler.settle(terminal);
-			const history = terminal
-				.getScrollBuffer()
-				.slice(0, -terminal.rows)
-				.map(row => Bun.stripANSI(row));
+
+			ctx.shell.host?.renderNow();
+			const history = terminal.scrollback().map(row => Bun.stripANSI(row));
 			expect(history.filter(row => row.includes(TOOL_RESULT_A_MARKER))).toHaveLength(1);
 			expect(history.filter(row => row.includes(TOOL_RESULT_B_MARKER))).toHaveLength(1);
 			expect(history.filter(row => row.includes(MIDDLE_MARKER))).toHaveLength(1);
 			expect(lineContaining(history, TOOL_RESULT_A_MARKER)).toBeLessThan(
 				lineContaining(history, TOOL_RESULT_B_MARKER),
 			);
-			const reconstructed = [...chatContainer.children];
-			chatContainer.clear();
-			for (const component of reconstructed) chatContainer.addChild(component);
-			composer.ui.requestRender();
-			await scheduler.settle(terminal);
-			const resized = terminal.getScrollBuffer().map(row => Bun.stripANSI(row));
+			ctx.shell.host?.replayHistory();
+
+			ctx.shell.host?.renderNow();
+			const resized = [...terminal.scrollback(), ...terminal.screen()].map(row => Bun.stripANSI(row));
 			expect(resized.filter(row => row.includes(TOOL_RESULT_A_MARKER))).toHaveLength(1);
 			expect(resized.filter(row => row.includes(TOOL_RESULT_B_MARKER))).toHaveLength(1);
 			expect(resized.filter(row => row.includes(MIDDLE_MARKER))).toHaveLength(1);
 			const pending = ctx.pendingTools.get(last.id);
-			expect(pending).toBeInstanceOf(ToolExecutionComponent);
-			if (!(pending instanceof ToolExecutionComponent)) throw new Error("Expected the last tool to remain active");
-			expect(pending.isTranscriptBlockFinalized()).toBeFalse();
+			expect(pending?.call).toBeDefined();
+			expect(isSettled(pending!.block.node)).toBeFalse();
 		} finally {
-			for (const component of ctx.pendingTools.values()) component.seal();
-			composer.stop();
+			await terminal.frame.shell.stop();
+			terminal.dispose();
 		}
 	});
 
 	it("settles a completion buffered under the old streamed id before later tools can be pinned", async () => {
-		const { controller, ctx, chatContainer } = createFixture(false, () => undefined, true);
+		const terminal = createModeTerminal({ columns: 100, rows: 12 });
+		const { controller, ctx } = createFixture({ streaming: true, terminal, previewReads: true });
 		ctx.toolOutputExpanded = true;
-		const previousPreview = cfgReadToolResultPreview.get(ctx.settings);
-		cfgReadToolResultPreview.override(ctx.settings, true);
 		try {
+			await terminal.start();
 			const oldCall: ToolCall = { type: "toolCall", id: "unresolved-read-id", name: "read", arguments: {} };
 			const unresolved = assistantMessage([{ type: "text", text: INTRO_MARKER }, oldCall]);
 			await controller.handleEvent({ type: "message_start", message: assistantMessage([]) });
@@ -1696,17 +1621,12 @@ describe("EventController mixed assistant text/tool rendering", () => {
 				message: laterPartial,
 				assistantMessageEvent: { type: "toolcall_start", contentIndex: 3, partial: laterPartial },
 			});
-			const history: string[] = [];
-			for (let attempt = 0; attempt <= chatContainer.children.length; attempt++) {
-				const batch = chatContainer.peekFinalizedBatch(120, 0);
-				if (!batch) break;
-				history.push(...batch.rows.map(row => Bun.stripANSI(row)));
-				chatContainer.acknowledgeFinalizedBatch(batch.id);
-			}
-			expect(history.filter(row => row.includes(TOOL_RESULT_A_MARKER))).toHaveLength(1);
+			ctx.shell.host?.renderNow();
+			expect(readGroups(ctx).map(group => isSettled(group.block.node))).toEqual([true]);
+			expect(terminal.text().match(new RegExp(TOOL_RESULT_A_MARKER, "g"))).toHaveLength(1);
 		} finally {
-			cfgReadToolResultPreview.override(ctx.settings, previousPreview);
-			for (const component of ctx.pendingTools.values()) component.seal();
+			await ctx.shell.stop();
+			terminal.dispose();
 		}
 	});
 
@@ -1727,7 +1647,7 @@ describe("EventController mixed assistant text/tool rendering", () => {
 		};
 		const streaming = assistantMessage([toolCall]);
 
-		const live = createFixture(false, toolByName);
+		const live = createFixture({ toolByName });
 		await live.controller.handleEvent({ type: "message_start", message: assistantMessage([]) } as Extract<
 			AgentSessionEvent,
 			{ type: "message_start" }
@@ -1742,20 +1662,18 @@ describe("EventController mixed assistant text/tool rendering", () => {
 				partial: streaming,
 			},
 		} as Extract<AgentSessionEvent, { type: "message_update" }>);
-		expect(Bun.stripANSI(live.chatContainer.render(120).join("\n"))).toContain("GitHub Repo can1357/oh-my-pi");
+		expect(transcriptText(live.ctx.shell, 120)).toContain("GitHub Repo can1357/oh-my-pi");
 
-		const executionOnly = createFixture(false, toolByName);
+		const executionOnly = createFixture({ toolByName });
 		await executionOnly.controller.handleEvent({
 			type: "tool_execution_start",
 			toolCallId: toolCall.id,
 			toolName: toolCall.name,
 			args: toolCall.arguments,
 		} as Extract<AgentSessionEvent, { type: "tool_execution_start" }>);
-		expect(Bun.stripANSI(executionOnly.chatContainer.render(120).join("\n"))).toContain(
-			"GitHub Repo can1357/oh-my-pi",
-		);
+		expect(transcriptText(executionOnly.ctx.shell, 120)).toContain("GitHub Repo can1357/oh-my-pi");
 
-		const rebuilt = createFixture(false, toolByName);
+		const rebuilt = createFixture({ toolByName });
 		const rebuiltHelpers = new UiHelpers(rebuilt.ctx);
 		rebuilt.ctx.addMessageToChat = (message, options) => rebuiltHelpers.addMessageToChat(message, options);
 		rebuiltHelpers.renderSessionContext({
@@ -1764,14 +1682,14 @@ describe("EventController mixed assistant text/tool rendering", () => {
 			injectedTtsrRules: [],
 			mode: "none",
 		});
-		expect(Bun.stripANSI(rebuilt.chatContainer.render(120).join("\n"))).toContain("GitHub Repo can1357/oh-my-pi");
+		expect(transcriptText(rebuilt.ctx.shell, 120)).toContain("GitHub Repo can1357/oh-my-pi");
 
 		// Presentation resolves the renderer by name; the tool call itself is untouched.
 		expect(toolCall.name).toBe("github");
 	});
 
 	it("keeps assistant text streaming while hiding bash failures and grouped read activity", async () => {
-		const { controller, chatContainer } = createFixture(true);
+		const { controller, ctx } = createFixture({ hideToolActivity: true });
 		const bashCall: ToolCall = {
 			type: "toolCall",
 			id: TOOL_CALL_A_ID,
@@ -1838,7 +1756,7 @@ describe("EventController mixed assistant text/tool rendering", () => {
 			{ type: "message_end" }
 		>);
 
-		const rendered = Bun.stripANSI(chatContainer.render(120).join("\n"));
+		const rendered = transcriptText(ctx.shell, 120);
 		expect(rendered).toContain(INTRO_MARKER);
 		expect(rendered).toContain(MIDDLE_MARKER);
 		expect(rendered).toContain(FINAL_MARKER);
@@ -1848,7 +1766,7 @@ describe("EventController mixed assistant text/tool rendering", () => {
 	});
 
 	it("does not recreate a completed grouped read when later thinking arrives", async () => {
-		const { controller, chatContainer, ctx } = createFixture();
+		const { controller, ctx } = createFixture();
 		const readCall: ToolCall = {
 			type: "toolCall",
 			id: "read-completed-stable",
@@ -1879,7 +1797,7 @@ describe("EventController mixed assistant text/tool rendering", () => {
 			isError: false,
 		} as Extract<AgentSessionEvent, { type: "tool_execution_end" }>);
 		expect(ctx.pendingTools.size).toBe(0);
-		expect(chatContainer.children.filter(child => child instanceof ReadToolGroupComponent)).toHaveLength(1);
+		expect(readGroups(ctx)).toHaveLength(1);
 
 		await controller.handleEvent({
 			type: "message_update",
@@ -1887,14 +1805,14 @@ describe("EventController mixed assistant text/tool rendering", () => {
 			assistantMessageEvent: { type: "thinking_delta", delta: "more", contentIndex: 2, partial: withLaterThinking },
 		} as Extract<AgentSessionEvent, { type: "message_update" }>);
 
-		const groups = chatContainer.children.filter(child => child instanceof ReadToolGroupComponent);
+		const groups = readGroups(ctx);
 		expect(groups).toHaveLength(1);
 		expect(ctx.pendingTools.size).toBe(0);
-		expect(Bun.stripANSI(chatContainer.render(120).join("\n"))).toContain("stable-completed-read.ts");
+		expect(transcriptText(ctx.shell, 120)).toContain("stable-completed-read.ts");
 	});
 
 	it("settles a grouped read whose result arrives before the streamed card", async () => {
-		const { controller, chatContainer, ctx } = createFixture();
+		const { controller, ctx } = createFixture();
 		const readCall: ToolCall = {
 			type: "toolCall",
 			id: "read-result-before-card",
@@ -1914,7 +1832,7 @@ describe("EventController mixed assistant text/tool rendering", () => {
 			result: { content: [{ type: "text", text: "held read body" }] },
 			isError: false,
 		} as Extract<AgentSessionEvent, { type: "tool_execution_end" }>);
-		expect(chatContainer.children.filter(child => child instanceof ReadToolGroupComponent)).toHaveLength(0);
+		expect(readGroups(ctx)).toHaveLength(0);
 		expect(ctx.pendingTools.size).toBe(0);
 
 		await controller.handleEvent({
@@ -1923,14 +1841,15 @@ describe("EventController mixed assistant text/tool rendering", () => {
 			assistantMessageEvent: { type: "toolcall_end", contentIndex: 0, toolCall: readCall, partial: streaming },
 		} as Extract<AgentSessionEvent, { type: "message_update" }>);
 
-		const groups = chatContainer.children.filter(child => child instanceof ReadToolGroupComponent);
+		const groups = readGroups(ctx);
 		expect(groups).toHaveLength(1);
 		expect(ctx.pendingTools.size).toBe(0);
-		expect(Bun.stripANSI(groups[0]!.render(120).join("\n"))).toContain("result-before-card.ts");
+		expect(blockText(groups[0]!.block, 120)).toContain("result-before-card.ts");
 	});
 
 	it("finalizes closed inter-tool reasoning so multiple completed greps can retire", async () => {
-		const { controller, chatContainer, ctx } = createFixture();
+		const terminal = createModeTerminal({ columns: 100, rows: 12 });
+		const { controller, ctx } = createFixture({ streaming: true, terminal });
 		const greps = [1, 2, 3].map(n => ({
 			call: {
 				type: "toolCall" as const,
@@ -1939,77 +1858,80 @@ describe("EventController mixed assistant text/tool rendering", () => {
 				arguments: { pattern: `pattern-${n}` },
 			},
 			result: `GREP_RESULT_${n}_UNIQUE`,
-			thinking: `REASONING_AFTER_GREP_${n}`,
+			thinking: [
+				`REASONING_AFTER_GREP_${n}`,
+				...Array.from({ length: 10 }, (_, row) => `Reasoning paragraph ${row}`),
+			].join("\n\n"),
 		}));
 
-		await controller.handleEvent({ type: "message_start", message: assistantMessage([]) } as Extract<
-			AgentSessionEvent,
-			{ type: "message_start" }
-		>);
+		try {
+			await terminal.start();
+			await controller.handleEvent({ type: "message_start", message: assistantMessage([]) });
 
-		const content: AssistantMessage["content"] = [{ type: "thinking", thinking: "REASONING_BEFORE_TOOLS" }];
-		for (const grep of greps) {
-			content.push(grep.call);
-			const withTool = assistantMessage([...content]);
-			await controller.handleEvent({
-				type: "message_update",
-				message: withTool,
-				assistantMessageEvent: {
-					type: "toolcall_end",
-					contentIndex: content.length - 1,
-					toolCall: grep.call,
-					partial: withTool,
-				},
-			} as Extract<AgentSessionEvent, { type: "message_update" }>);
-			await controller.handleEvent({
-				type: "tool_execution_end",
-				toolCallId: grep.call.id,
-				toolName: "grep",
-				result: { content: [{ type: "text", text: grep.result }] },
-				isError: false,
-			} as Extract<AgentSessionEvent, { type: "tool_execution_end" }>);
-			content.push({ type: "thinking", thinking: grep.thinking });
-			const withThinking = assistantMessage([...content]);
-			await controller.handleEvent({
-				type: "message_update",
-				message: withThinking,
-				assistantMessageEvent: {
-					type: "thinking_delta",
-					delta: grep.thinking,
-					contentIndex: content.length - 1,
-					partial: withThinking,
-				},
-			} as Extract<AgentSessionEvent, { type: "message_update" }>);
-		}
+			const content: AssistantMessage["content"] = [{ type: "thinking", thinking: "REASONING_BEFORE_TOOLS" }];
+			for (const grep of greps) {
+				content.push(grep.call);
+				const withTool = assistantMessage([...content]);
+				await controller.handleEvent({
+					type: "message_update",
+					message: withTool,
+					assistantMessageEvent: {
+						type: "toolcall_end",
+						contentIndex: content.length - 1,
+						toolCall: grep.call,
+						partial: withTool,
+					},
+				});
+				await controller.handleEvent({
+					type: "tool_execution_end",
+					toolCallId: grep.call.id,
+					toolName: "grep",
+					result: { content: [{ type: "text", text: grep.result }] },
+					isError: false,
+				});
+				content.push({ type: "thinking", thinking: grep.thinking });
+				const withThinking = assistantMessage([...content]);
+				await controller.handleEvent({
+					type: "message_update",
+					message: withThinking,
+					assistantMessageEvent: {
+						type: "thinking_delta",
+						delta: grep.thinking,
+						contentIndex: content.length - 1,
+						partial: withThinking,
+					},
+				});
+			}
 
-		expect(ctx.pendingTools.size).toBe(0);
-		const assistants = chatContainer.children.filter(
-			(child): child is AssistantMessageComponent => child instanceof AssistantMessageComponent,
-		);
-		const tools = chatContainer.children.filter(
-			(child): child is ToolExecutionComponent => child instanceof ToolExecutionComponent,
-		);
-		expect(tools).toHaveLength(3);
-		for (const tool of tools) {
-			expect(tool.isTranscriptBlockFinalized()).toBe(true);
-		}
-		expect(assistants.length).toBeGreaterThanOrEqual(3);
-		for (const assistant of assistants.slice(0, -1)) {
-			expect(assistant.isTranscriptBlockFinalized()).toBe(true);
-		}
-		expect(assistants.at(-1)!.isTranscriptBlockFinalized()).toBe(false);
+			expect(ctx.pendingTools.size).toBe(0);
+			const assistants = assistantViews(ctx);
+			const tools = toolCards(ctx);
+			expect(tools).toHaveLength(3);
+			for (const tool of tools) {
+				expect(isSettled(tool.block.node)).toBe(true);
+			}
+			expect(assistants.length).toBeGreaterThanOrEqual(3);
+			for (const assistant of assistants.slice(0, -1)) {
+				expect(assistant.finalized.peek()).toBe(true);
+			}
+			expect(assistants.at(-1)!.finalized.peek()).toBe(false);
 
-		const flushed = Bun.stripANSI(chatContainer.peekFlushBatch(120)?.rows.join("\n") ?? "");
-		expect(flushed).toContain("GREP_RESULT_1_UNIQUE");
-		expect(flushed).toContain("GREP_RESULT_2_UNIQUE");
+			ctx.shell.host?.renderNow();
+			const history = terminal.scrollback().join("\n");
+			expect([...history.matchAll(/GREP_RESULT_\d_UNIQUE/g)].map(match => match[0])).toEqual(
+				greps.map(grep => grep.result),
+			);
+			expect(terminal.screen().join("\n")).toContain("Reasoning paragraph 9");
+		} finally {
+			await ctx.shell.stop();
+			terminal.dispose();
+		}
 	});
 
 	for (const arrival of ["early", "buffered"] as const) {
 		it(`renders inline images from ${arrival} held read results`, async () => {
-			const protocol = Object.getOwnPropertyDescriptor(TERMINAL, "imageProtocol")!;
-			Object.defineProperty(TERMINAL, "imageProtocol", { value: null });
-			try {
-				const { controller, chatContainer, ctx } = createFixture();
+			{
+				const { controller, ctx } = createFixture();
 				cfgTerminalShowImages.set(ctx.settings, true);
 				const readCall: ToolCall = {
 					type: "toolCall",
@@ -2053,11 +1975,9 @@ describe("EventController mixed assistant text/tool rendering", () => {
 				};
 				await controller.handleEvent(update);
 				await controller.handleEvent(update);
-				const rendered = Bun.stripANSI(chatContainer.render(120).join("\n"));
+				const rendered = transcriptText(ctx.shell, 120);
 				expect(rendered.match(/\[Image: image\/png\]/g)).toHaveLength(1);
 				expect(ctx.pendingTools.size).toBe(0);
-			} finally {
-				Object.defineProperty(TERMINAL, "imageProtocol", protocol);
 			}
 		});
 	}

@@ -27,7 +27,7 @@ import type {
 	RpcSessionState,
 } from "../modes/rpc/rpc-types";
 import { buildAvailableSlashCommands, getClientOwnedBuiltinSlashCommands } from "../slash-commands/available-commands";
-import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
+import type { TodoPhase } from "../tools/details/todo";
 import { calculateTokensPerSecond } from "../utils/token-rate";
 import type { AgentSession, AgentSessionEvent, ModelCycleResult, QueueMode, SessionStats } from "./agent-session";
 import type { SessionEntry, SessionHeader } from "./session-entries";

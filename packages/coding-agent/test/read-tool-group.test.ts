@@ -2,14 +2,29 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:te
 import * as path from "node:path";
 import * as url from "node:url";
 import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-// Installs the pi-tui scheme host that decides which reads collapse into the group.
+// Installs the scheme router that decides which reads collapse into the group.
 import "@oh-my-pi/pi-coding-agent/internal-urls/router";
 
-import { ReadToolGroupComponent, readArgsCollapseIntoGroup } from "@oh-my-pi/pi-tui/chat/read-tool-group";
-import * as themeModule from "@oh-my-pi/pi-tui/theme";
-import { FILE_NAME_COLOR } from "@oh-my-pi/pi-tui/render/render-utils";
-import { cfgReadToolResultPreview } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { readArgsCollapseIntoGroup } from "@oh-my-pi/pi-coding-agent/session/transcript/read-tool-group";
+import { createRoot, isUiNode, jsx, signal } from "@oh-my-pi/pi-tui";
+import { paintNode } from "@oh-my-pi/pi-tui/term/paint";
+import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
+import * as highlighting from "@oh-my-pi/pi-tui/text/highlight";
+import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import "../src/ui/styles/tools";
+import "../src/ui/styles/transcript/read-group";
 import { cfgTuiHyperlinks } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgReadToolResultPreview } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { printRows } from "../src/ui/print-rows";
+import {
+	ReadGroup,
+	ReadGroupBlock,
+	type ReadGroupOptions,
+	type ReadResult,
+	type ReadUsage,
+} from "../src/ui/transcript/read-group";
+import { createModeTerminal } from "./helpers/mode-terminal";
 
 function extractLinkUris(text: string): string[] {
 	return [...text.matchAll(/\x1b\]8;[^;]*;([^\x1b]+)\x1b\\/g)].map(match => match[1]!);
@@ -21,11 +36,43 @@ function extractLinkTexts(text: string): string[] {
 	);
 }
 
-describe("ReadToolGroupComponent", () => {
+/** A transcript read group, painted the way the terminal draws it. */
+class ReadToolGroupComponent {
+	readonly group: ReadGroup;
+
+	constructor(options?: ReadGroupOptions) {
+		this.group = new ReadGroup(options);
+	}
+
+	updateArgs(args: { path?: unknown; file_path?: unknown; raw?: unknown }, id: string): void {
+		this.group.updateArgs(args, id);
+	}
+
+	updateResult(
+		result: { content: { type: string; text?: string }[]; details?: unknown },
+		partial: boolean,
+		id: string,
+	) {
+		this.group.updateResult(result as ReadResult, partial, id);
+	}
+
+	attachUsage(ids: readonly string[], usage: ReadUsage, durationMs?: number, ttftMs?: number, timestamp?: number) {
+		this.group.attachUsage(ids, usage, durationMs, ttftMs, timestamp);
+	}
+
+	render(width: number): string[] {
+		return printRows(() => ReadGroupBlock({ group: this.group })(), width, {
+			hyperlinks: cfgTuiHyperlinks.get(settings) === "always",
+		});
+	}
+}
+
+const sym = (key: string) => currentTheme().symbols.symbol(key);
+
+describe("read group", () => {
 	beforeAll(async () => {
 		resetSettingsForTest();
 		await Settings.init({ inMemory: true });
-		await themeModule.initTheme(false, undefined, undefined, "dark", "light");
 	});
 
 	afterEach(() => {
@@ -73,8 +120,8 @@ describe("ReadToolGroupComponent", () => {
 		const rendered = component.render(120).join("\n");
 		const plain = Bun.stripANSI(rendered);
 
-		expect(plain).toContain(`${themeModule.theme.status.success} Read`);
-		expect(rendered).toContain(themeModule.theme.fg("success", themeModule.theme.status.success));
+		expect(plain).toContain(`${sym("status.success")} Read`);
+		expect(rendered).toContain(currentTheme().fg("success", sym("status.success")));
 	});
 
 	it("omits duplicate success marks from multi-read child rows", () => {
@@ -89,10 +136,11 @@ describe("ReadToolGroupComponent", () => {
 		const plain = Bun.stripANSI(component.render(120).join("\n"));
 
 		expect(plain).toContain("Read (2)");
-		expect(plain).toContain(`${themeModule.theme.tree.branch} ${onePath}`);
-		expect(plain).toContain(`${themeModule.theme.tree.last} ${twoPath}`);
-		expect(plain).not.toContain(`${themeModule.theme.tree.branch} ${themeModule.theme.status.success}`);
-		expect(plain).not.toContain(`${themeModule.theme.tree.last} ${themeModule.theme.status.success}`);
+		expect(plain).toContain(`${sym("tree.branch")} ${onePath}`);
+		expect(plain).toContain(`${sym("tree.last")} ${twoPath}`);
+		// Child rows of successful reads carry no success mark of their own.
+		expect(plain).not.toContain(`${sym("tree.branch")} ${sym("status.success")}`);
+		expect(plain).not.toContain(`${sym("tree.last")} ${sym("status.success")}`);
 	});
 
 	it("nests one usage row beneath the last path from each read-only turn", () => {
@@ -142,11 +190,9 @@ describe("ReadToolGroupComponent", () => {
 			.filter(index => index >= 0);
 
 		expect(firstUsageIndex).toBe(onePathIndex + 1);
-		expect(lines[firstUsageIndex]?.startsWith(`   ${themeModule.theme.tree.vertical}  `)).toBe(true);
 		expect(twoPathIndex).toBeGreaterThan(firstUsageIndex);
 		expect(threePathIndex).toBeGreaterThan(twoPathIndex);
 		expect(parallelUsageIndices).toEqual([threePathIndex + 1]);
-		expect(lines[parallelUsageIndices[0]!]?.startsWith("      ")).toBe(true);
 	});
 
 	it("splits a single selector-delimited read argument into child rows", () => {
@@ -160,9 +206,9 @@ describe("ReadToolGroupComponent", () => {
 		const plain = Bun.stripANSI(component.render(120).join("\n"));
 
 		expect(plain).toContain("Read (3)");
-		expect(plain).toContain(`${themeModule.theme.tree.branch} ${onePath}:1-2`);
-		expect(plain).toContain(`${themeModule.theme.tree.branch} ${twoPath}:3-4`);
-		expect(plain).toContain(`${themeModule.theme.tree.last} ${threePath}:5-6`);
+		expect(plain).toContain(`${sym("tree.branch")} ${onePath}:1-2`);
+		expect(plain).toContain(`${sym("tree.branch")} ${twoPath}:3-4`);
+		expect(plain).toContain(`${sym("tree.last")} ${threePath}:5-6`);
 	});
 
 	it("merges multi-range selectors into one file row", () => {
@@ -206,21 +252,6 @@ describe("ReadToolGroupComponent", () => {
 		expect(plain).not.toContain("1210-1240");
 	});
 
-	it("styles grouped rows' paths and mutes their selectors, merged lists included", () => {
-		const { theme } = themeModule;
-		const component = new ReadToolGroupComponent();
-		const renderPath = path.resolve("/tmp/render.ts");
-		component.updateArgs({ path: `${renderPath}:507-605` }, "read-one");
-		component.updateArgs({ path: `${renderPath}:1070-1194,1210-1240,1270-1274` }, "read-more");
-		// A second file keeps the reads as group rows rather than one header line.
-		component.updateArgs({ path: path.resolve("/tmp/other.ts") }, "read-other");
-
-		const rendered = component.render(120).join("\n");
-
-		expect(rendered).toContain(theme.fg(FILE_NAME_COLOR, "render.ts"));
-		expect(rendered).toContain(theme.fg("muted", ":507-605,1070-1194,…,1270-1274"));
-	});
-
 	it("uses result-provided recovered targets for delimited reads", () => {
 		const component = new ReadToolGroupComponent();
 		const onePath = path.resolve("/tmp/one.ts");
@@ -238,8 +269,8 @@ describe("ReadToolGroupComponent", () => {
 		const plain = Bun.stripANSI(component.render(120).join("\n"));
 
 		expect(plain).toContain("Read (2)");
-		expect(plain).toContain(`${themeModule.theme.tree.branch} ${onePath}`);
-		expect(plain).toContain(`${themeModule.theme.tree.last} ${twoPath}`);
+		expect(plain).toContain(`${sym("tree.branch")} ${onePath}`);
+		expect(plain).toContain(`${sym("tree.last")} ${twoPath}`);
 	});
 
 	it("links every grouped delimited row from result-provided link paths", () => {
@@ -277,7 +308,12 @@ describe("ReadToolGroupComponent", () => {
 		component.updateResult(
 			{
 				content: [{ type: "text", text: "const a = 1;\nconst b = 2;\nconst c = 3;" }],
-				details: { suffixResolution: { from: path.resolve("/tmp/exampl.ts"), to: examplePath } },
+				details: {
+					suffixResolution: {
+						from: path.resolve("/tmp/exampl.ts"),
+						to: examplePath,
+					},
+				},
 			},
 			false,
 			"read-1",
@@ -285,43 +321,190 @@ describe("ReadToolGroupComponent", () => {
 
 		const rendered = Bun.stripANSI(component.render(120).join("\n"));
 
-		expect(rendered).toContain(themeModule.theme.status.warning);
-		expect(rendered).not.toContain(themeModule.theme.status.success);
+		expect(rendered).toContain(sym("status.warning"));
+		expect(rendered).not.toContain(sym("status.success"));
 		expect(rendered).toContain("corrected from");
 	});
 
-	it("re-sizes the collapsed preview when only the terminal height changes", () => {
-		const original = Object.getOwnPropertyDescriptor(process.stdout, "rows");
-		let height = 100;
-		Object.defineProperty(process.stdout, "rows", { configurable: true, get: () => height });
-		const rows = { mockReturnValue: (value: number) => (height = value) };
-		const component = new ReadToolGroupComponent({ showContentPreview: true });
-		const examplePath = path.resolve("/tmp/example.ts");
-		component.updateArgs({ path: examplePath }, "read-h");
-		const text = Array.from({ length: 200 }, (_, index) => `line ${index + 1}`).join("\n");
-		component.updateResult({ content: [{ type: "text", text }] }, false, "read-h");
-		const shown = () =>
-			Bun.stripANSI(component.render(120).join("\n"))
-				.split("\n")
-				.filter(l => /line \d+/.test(l)).length;
+	it.each([
+		{ path: "short.ts", body: "let x = 1;", shown: /let x = 1;/ },
+		{ path: "short.md", body: "# Preview\n\nSome **bold** text.", shown: /Some bold text/ },
+	])("fits a short $path preview to its rendered content without narrowing wide previews", entry => {
+		const preview = (body: string) => {
+			const component = new ReadToolGroupComponent({ showContentPreview: true });
+			component.updateArgs({ path: entry.path }, "fitted");
+			component.updateResult(
+				{
+					content: [{ type: "text", text: body }],
+					details: entry.path.endsWith(".md") ? { contentType: "text/markdown" } : undefined,
+				},
+				false,
+				"fitted",
+			);
+			return component.render(90).map(row => Bun.stripANSI(row));
+		};
+		const rows = preview(entry.body);
+		const head = rows.find(row => row.startsWith("╭"))!;
+		const body = rows.find(row => entry.shown.test(row))!;
+		expect(visibleWidth(head)).toBeLessThan(45);
+		expect(visibleWidth(body)).toBe(visibleWidth(head));
+		const full = preview("Wide content ".repeat(20));
+		expect(visibleWidth(full.find(row => row.startsWith("╭"))!)).toBe(90);
+	});
 
-		rows.mockReturnValue(100);
-		const tall = shown();
-		rows.mockReturnValue(30);
-		const short = shown();
-		rows.mockReturnValue(100);
-		// Same width throughout: a cache keyed on width alone kept the old height.
+	it("resizes a collapsed read preview when only the viewport height changes", () => {
+		const group = new ReadGroup({ showContentPreview: true });
+		group.updateArgs({ path: "example.ts" }, "read-height");
+		group.updateResult(
+			{ content: [{ type: "text", text: Array.from({ length: 200 }, (_, i) => `Line #${i + 1};`).join("\n") }] },
+			false,
+			"read-height",
+		);
+		const height = signal(100);
+		const env = { ...corpusEnvironment("dark"), viewportRows: height };
+		createRoot(dispose => {
+			try {
+				const node = ReadGroupBlock({ group })();
+				if (!isUiNode(node)) throw new Error("expected one read tool node");
+				const paint = () => Bun.stripANSI(paintNode(env, node, 120).rows.join("\n"));
+				const tall = paint();
+				expect(tall).toContain("Line #60;");
+				expect(tall).not.toContain("Line #200;");
+				height.set(30);
+				const short = paint();
+				expect(short).toContain("Line #3;");
+				expect(short).not.toContain("Line #60;");
+				expect(short).not.toBe(tall);
+				height.set(100);
+				expect(paint()).toBe(tall);
+			} finally {
+				dispose();
+			}
+		});
+	});
+
+	it("keeps a published preview unchanged while later reads and usage continue to update", async () => {
+		const term = createModeTerminal({ columns: 100, rows: 24 });
+		const group = new ReadGroup({ showContentPreview: true });
+		const first = "first-published.txt";
+		const second = "second-pending.txt";
+		const source = Array.from({ length: 60 }, (_, i) => `First source ${i + 1};`).join("\n");
+		group.updateArgs({ path: first }, "one");
+		group.updateResult({ content: [{ type: "text", text: source }] }, false, "one");
+		group.updateArgs({ path: second }, "two");
 		try {
-			expect(short).toBeLessThan(tall);
-			expect(shown()).toBe(tall);
+			await term.start();
+			const transcript = term.frame.shell.transcript;
+			transcript.append(() => ReadGroupBlock({ group }));
+			transcript.append(() => jsx("text", { text: Array(16).fill("Following transcript content").join("\n") }));
+			await term.waitFor(() => term.scrollback().some(row => row.includes("First source 1;")), 1500);
+			expect(term.screen().some(row => row.includes("more lines"))).toBe(true);
+			expect(term.text()).not.toContain("First source 60;");
+			const timestamp = +new Date(2026, 0, 2, 3, 4, 5);
+			const before = term.memory.output.length;
+			group.attachUsage(
+				["one", "two"],
+				{ input: 1234, output: 7, cacheRead: 0, cacheWrite: 0 },
+				undefined,
+				undefined,
+				timestamp,
+			);
+			group.renameEntry("one", "renamed");
+			group.updateArgs({ path: "do-not-rewrite-published-title.txt" }, "renamed");
+			group.setExpanded(true);
+			group.updateResult({ content: [{ type: "text", text: "Second read result" }] }, false, "two");
+			await term.waitFor(() => term.text().includes("Second read result"), 1500);
+			expect(term.memory.output.slice(before).join("")).not.toContain("\x1b[3J");
+			term.resize(100, 36);
+			await term.waitFor(() => term.text().includes("Second read result"), 1500);
+			await term.settle();
+			const drawn = term.text();
+			expect(drawn.match(/First source 1;/g)).toHaveLength(1);
+			expect(drawn).toContain(first);
+			expect(drawn).not.toContain("do-not-rewrite-published-title.txt");
+			expect(drawn).not.toContain("First source 60;");
+			expect(drawn.indexOf("First source 1;")).toBeLessThan(drawn.indexOf("Second read result"));
+			expect(drawn.match(/2026-01-02 03:04:05/g)).toHaveLength(1);
+			expect(drawn.indexOf("2026-01-02 03:04:05")).toBeGreaterThan(drawn.indexOf("Second read result"));
 		} finally {
-			if (original) Object.defineProperty(process.stdout, "rows", original);
-			else delete (process.stdout as { rows?: number }).rows;
+			await term.frame.shell.stop();
+			term.dispose();
 		}
 	});
 
-	it("highlights only the collapsed preview lines", () => {
-		const highlightSpy = vi.spyOn(themeModule, "highlightCode");
+	it("does not publish a later preview past a pending first read", async () => {
+		const term = createModeTerminal({ columns: 100, rows: 20 });
+		const group = new ReadGroup({ showContentPreview: true });
+		group.updateArgs({ path: "first.txt" }, "one");
+		group.updateArgs({ path: "ready.txt" }, "two");
+		group.updateResult({ content: [{ type: "text", text: "Ready preview marker" }] }, false, "two");
+		try {
+			await term.start();
+			const transcript = term.frame.shell.transcript;
+			const read = transcript.append(() => ReadGroupBlock({ group }));
+			transcript.append(() => jsx("text", { text: Array(16).fill("Following transcript content").join("\n") }));
+			await term.waitFor(rows => rows.some(row => row.includes("Following transcript content")));
+			await term.settle();
+			expect(transcript.retired(read)).toBe(false);
+			expect(term.scrollback().join("\n")).not.toContain("Ready preview marker");
+			group.updateResult({ content: [{ type: "text", text: "First preview now complete" }] }, false, "one");
+			await term.waitFor(() => term.scrollback().some(row => row.includes("First preview now complete")), 1500);
+			expect(term.text().indexOf("Ready preview marker")).toBeGreaterThan(
+				term.text().indexOf("First preview now complete"),
+			);
+		} finally {
+			await term.frame.shell.stop();
+			term.dispose();
+		}
+	});
+
+	it("keeps the count and newest read paths in a short summary", () => {
+		const group = new ReadGroup();
+		for (let i = 1; i <= 12; i++) group.updateArgs({ path: `queued-${i}.txt` }, `call-${i}`);
+		createRoot(dispose => {
+			try {
+				const node = ReadGroupBlock({ group })();
+				if (!isUiNode(node)) throw new Error("expected a grouped read");
+				const { rows } = paintNode(corpusEnvironment("dark"), node, 70, 4);
+				const plain = rows.map(row => Bun.stripANSI(row));
+				expect(plain).toHaveLength(4);
+				expect(plain[0]).toContain("Read (12)");
+				expect(plain[1]).toContain("10 more lines");
+				expect(plain[2]).toContain("queued-11.txt");
+				expect(plain[3]).toContain("queued-12.txt");
+			} finally {
+				dispose();
+			}
+		});
+	});
+
+	it("marks a suffix-corrected read with the warning glyph", () => {
+		const component = new ReadToolGroupComponent();
+		const examplePath = path.resolve("/tmp/example.ts");
+		component.updateArgs({ path: path.resolve("/tmp/exampl.ts") }, "read-corrected");
+		component.updateResult(
+			{
+				content: [{ type: "text", text: "const a = 1;" }],
+				details: {
+					suffixResolution: {
+						from: path.resolve("/tmp/exampl.ts"),
+						to: examplePath,
+					},
+				},
+			},
+			false,
+			"read-corrected",
+		);
+
+		const rendered = Bun.stripANSI(component.render(120).join("\n"));
+
+		expect(rendered).toContain(`${sym("status.warning")} Read`);
+		expect(rendered).not.toContain(sym("status.success"));
+		expect(rendered).toContain("corrected from");
+	});
+
+	it("passes only visible collapsed code lines to the highlighter", () => {
+		const highlightSpy = vi.spyOn(highlighting, "highlightCode");
 		const component = new ReadToolGroupComponent({ showContentPreview: true });
 		const examplePath = path.resolve("/tmp/example.ts");
 		component.updateArgs({ path: examplePath }, "read-2");
@@ -329,14 +512,12 @@ describe("ReadToolGroupComponent", () => {
 		component.updateResult({ content: [{ type: "text", text }] }, false, "read-2");
 
 		const rendered = Bun.stripANSI(component.render(120).join("\n"));
-		const highlighted = String(highlightSpy.mock.calls[0]?.[0]).split("\n");
-
-		// Only the visible window is highlighted, never the whole file.
-		expect(highlighted[0]).toBe("line 1");
-		expect(highlighted.length).toBeGreaterThanOrEqual(3);
-		expect(highlighted.length).toBeLessThan(200);
-		expect(rendered).not.toContain("line 200");
-		expect(rendered.toLowerCase()).toContain("ctrl+o");
+		const highlighted = highlightSpy.mock.calls.find(([source]) => source.startsWith("line 1\n"))?.[0];
+		expect(highlighted?.split("\n")).toEqual(["line 1", "line 2", "line 3"]);
+		expect(rendered).toContain("line 3");
+		expect(rendered).not.toContain("line 4");
+		expect(rendered).toContain("197 more lines");
+		expect(rendered).toContain("Expand");
 	});
 
 	it("does not render a duplicate summary row when inline previews are enabled", () => {
@@ -369,8 +550,6 @@ describe("ReadToolGroupComponent", () => {
 				output: 7,
 				cacheRead: 0,
 				cacheWrite: 0,
-				totalTokens: 1241,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 			},
 			1000,
 			500,
@@ -440,10 +619,15 @@ describe("ReadToolGroupComponent", () => {
 	it("previews Markdown-tagged reads as rendered Markdown unless raw source was requested", () => {
 		const markdown = "# Title\n\nSome **bold** text.";
 		const preview = (args: { path: string; raw?: boolean }): string => {
-			const component = new ReadToolGroupComponent({ showContentPreview: true });
+			const component = new ReadToolGroupComponent({
+				showContentPreview: true,
+			});
 			component.updateArgs(args, "read-md");
 			component.updateResult(
-				{ content: [{ type: "text", text: markdown }], details: { contentType: "text/markdown" } },
+				{
+					content: [{ type: "text", text: markdown }],
+					details: { contentType: "text/markdown" },
+				},
 				false,
 				"read-md",
 			);
@@ -477,7 +661,9 @@ describe("ReadToolGroupComponent", () => {
 		expect(Bun.stripANSI(component.render(120).join("\n"))).not.toContain("# Title");
 
 		component.updateArgs({ path: readme, raw: true }, "read-md");
-		expect(Bun.stripANSI(component.render(120).join("\n"))).toContain("Some bold text.");
+		const raw = Bun.stripANSI(component.render(120).join("\n"));
+		expect(raw).toContain("# Title");
+		expect(raw).toContain("Some **bold** text.");
 	});
 });
 

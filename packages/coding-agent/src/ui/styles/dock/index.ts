@@ -1,0 +1,10 @@
+/** Terminal looks of the dock HUDs (registers every role painter). */
+import "./covering";
+import "./working";
+import "./status";
+import "./todo";
+import "./subagents";
+import "./queue";
+import "./track";
+import "./widgets";
+import "./progress";

@@ -1,5 +1,5 @@
-import type { StatusLineHost, StatusLineSession } from "@oh-my-pi/pi-tui/status-line/host";
-import { Settings, settings } from "../config/settings";
+import type { StatusLineHost, StatusLineSession } from "./view-model/status-line/host";
+import type { Settings } from "../config/settings";
 import type { AgentSession } from "../session/agent-session";
 import { getSessionCompactionBoundaries } from "../session/context-usage-runtime";
 import { claimResetExpiryNotice, classifyResetExpiry } from "../session/reset-expiry";
@@ -65,8 +65,12 @@ export function createStatusLineHost(source: Settings): StatusLineHost<StatusLin
 		canFetchUsageReports: session => typeof session.fetchUsageReports === "function",
 		fetchUsageReports: (session, signal) => session.fetchUsageReports?.(signal) ?? Promise.resolve(null),
 		resolveActiveRepo: resolveActiveRepoContextSync,
-		lookupPullRequest: cwd =>
-			github.run(cwd, ["pr", "view", "--json", "number,url"], AbortSignal.timeout(GH_COMMAND_TIMEOUT_MS)),
+		lookupPullRequest: (cwd, signal) =>
+			github.run(
+				cwd,
+				["pr", "view", "--json", "number,url"],
+				AbortSignal.any([signal, AbortSignal.timeout(GH_COMMAND_TIMEOUT_MS)]),
+			),
 		calculateTokensPerSecond,
 		limitMatchesActiveAccount,
 		classifyResetExpiry,
@@ -81,5 +85,3 @@ export function createStatusLineHost(source: Settings): StatusLineHost<StatusLin
 			getSessionCompactionBoundaries(session.settings ?? source, contextWindow, model),
 	};
 }
-
-export const statusLineHost = createStatusLineHost(settings);

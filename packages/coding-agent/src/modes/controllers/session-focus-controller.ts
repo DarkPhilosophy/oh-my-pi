@@ -34,6 +34,11 @@ function replayedIncludes(replayed: ReadonlyMap<unknown, readonly AgentMessage[]
 	return replayed.get(transcriptKey(message))?.some(candidate => sameMessageContent(candidate, message)) ?? false;
 }
 
+/** Whether a pointer or roster shortcut can open this agent without explicitly reviving a stopped run. */
+export function isFocusableSubagent(ref: AgentRef | undefined): ref is AgentRef {
+	return ref?.kind === "sub" && (ref.status === "running" || ref.status === "idle" || ref.status === "parked");
+}
+
 /**
  * Pick the most recently active focusable subagent. Advisors are read-only
  * transcripts and killed agents wait for an explicit revive, so neither is
@@ -43,8 +48,7 @@ function replayedIncludes(replayed: ReadonlyMap<unknown, readonly AgentMessage[]
  */
 export function pickRecentFocusableAgentId(refs: readonly AgentRef[], currentId?: string): string | undefined {
 	const ordered = refs
-		.filter(ref => ref.id !== MAIN_AGENT_ID && ref.kind !== "advisor" && ref.status !== "aborted")
-		.filter(ref => ref.status === "running" || ref.status === "idle" || ref.status === "parked")
+		.filter(isFocusableSubagent)
 		.toSorted(
 			(a, b) =>
 				b.lastActivity - a.lastActivity || b.createdAt - a.createdAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
@@ -84,6 +88,22 @@ export class SessionFocusController {
 
 	get focusedAgentId(): string | undefined {
 		return this.#focusedAgentId;
+	}
+
+	/** The focused agent and its registered ancestors below Main, outermost first. */
+	viewingLineage(): readonly string[] | undefined {
+		const id = this.#focusedAgentId;
+		if (id === undefined) return undefined;
+		const lineage = [id];
+		const seen = new Set([id]);
+		for (let parent = this.registry.get(id)?.parentId; parent && parent !== MAIN_AGENT_ID && !seen.has(parent);) {
+			const ref = this.registry.get(parent);
+			if (!ref) break;
+			lineage.push(parent);
+			seen.add(parent);
+			parent = ref.parentId;
+		}
+		return lineage.reverse();
 	}
 
 	/** Focused live session, undefined when unfocused. */
@@ -272,7 +292,6 @@ export class SessionFocusController {
 			if (generation !== this.#attachGeneration) return;
 			this.ctx.updatePendingMessagesDisplay();
 			this.ctx.updateEditorBorderColor();
-			this.ctx.ui.requestRender();
 		} catch (error) {
 			if (generation === this.#attachGeneration) {
 				this.#focusedAgentId = undefined;

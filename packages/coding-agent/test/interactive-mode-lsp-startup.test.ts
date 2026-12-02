@@ -1,22 +1,25 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { DaemonConnectionSnapshot } from "@oh-my-pi/pi-tui/chrome/daemon-status";
 import { HostedTerminal } from "@oh-my-pi/pi-coding-agent/session-daemon/terminal-bridge";
 import { LSP_STARTUP_EVENT_CHANNEL, type LspStartupEvent } from "@oh-my-pi/pi-coding-agent/lsp/startup-events";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
-import { initTheme, theme } from "@oh-my-pi/pi-tui/theme";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { DaemonConnectionSnapshot } from "@oh-my-pi/pi-coding-agent/session-daemon/status";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { LspStartupServerInfo } from "@oh-my-pi/pi-coding-agent/tools";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
 
 import { cfgStartupQuiet, cfgTuiTitleState } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { initTheme } from "../src/ui/theme/service";
+import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
 
 describe("InteractiveMode LSP startup events", () => {
 	let authStorage: AuthStorage;
@@ -25,22 +28,16 @@ describe("InteractiveMode LSP startup events", () => {
 	let mode: InteractiveMode;
 	let session: AgentSession;
 	let tempDir: TempDir;
+	let term: ModeTerminal;
 
 	beforeAll(() => {
 		initTheme();
 	});
 
 	beforeEach(async () => {
-		// Prevent ProcessTerminal.start() from sending escape queries to the real
-		// terminal (OSC 11, DA1, kitty protocol, cell-size).  The test only reads
-		// rendered output via mode.ui.render(), so real terminal I/O is unnecessary.
-		vi.spyOn(process.stdout, "write").mockReturnValue(true);
-		vi.spyOn(process.stdin, "resume").mockReturnValue(process.stdin);
-		vi.spyOn(process.stdin, "pause").mockReturnValue(process.stdin);
-		vi.spyOn(process.stdin, "setEncoding").mockReturnValue(process.stdin);
-		if (typeof process.stdin.setRawMode === "function") {
-			vi.spyOn(process.stdin, "setRawMode").mockReturnValue(process.stdin);
-		}
+		// The driver writes into a private terminal, not the test runner's tty.
+		term = createModeTerminal({ columns: 120, rows: 40 });
+		await term.start();
 
 		resetSettingsForTest();
 		tempDir = TempDir.createSync("@pi-interactive-mode-lsp-startup-");
@@ -73,16 +70,18 @@ describe("InteractiveMode LSP startup events", () => {
 				fileTypes: [".rs"],
 			},
 		];
-		mode = new InteractiveMode(session, "test", () => {}, lspServers, undefined, eventBus);
+		mode = new InteractiveMode(session, "test", () => {}, lspServers, undefined, eventBus, term.frame);
 		// This test exercises the LSP startup banner, not git branch watching.
 		// Starting a real fs.watch on the repo HEAD in a parallel Bun worker is
 		// enough to trigger a Bun SIGTRAP in unrelated workers during the
 		// 4-worker suite reproducer, so keep the watcher out of this contract.
-		vi.spyOn(mode.statusLine, "watchBranch").mockImplementation(() => {});
+		vi.spyOn(vcs, "watch").mockImplementation(() => () => {});
 	});
 
 	afterEach(async () => {
 		mode?.stop();
+		await mode?.shell.stop();
+		term?.dispose();
 		vi.restoreAllMocks();
 		await session?.dispose();
 		authStorage?.close();
@@ -93,20 +92,15 @@ describe("InteractiveMode LSP startup events", () => {
 	it("renders a hosted session without initializing global settings", async () => {
 		await mode.init({ suppressWelcomeIntro: true });
 
-		expect(() =>
-			mode.renderInitialMessages({
-				preserveExistingChat: true,
-				clearTerminalHistory: true,
-			}),
-		).not.toThrow();
+		await mode.renderInitialMessages({ preserveExistingChat: true, clearTerminalHistory: true });
+		await term.waitFor(rows => rows.some(row => row.includes("rust-analyzer")));
 	});
 
 	it("updates the welcome banner when startup warmup completes", async () => {
-		const findServerLine = () =>
-			Bun.stripANSI(mode.ui.render(120).join("\n"))
-				.split("\n")
-				.find(line => line.includes("rust-analyzer")) ?? "";
-		await mode.init();
+		const findServerLine = () => term.screen().find(line => line.includes("rust-analyzer")) ?? "";
+		await mode.init({ suppressWelcomeIntro: true });
+		const symbol = (name: "status.pending" | "status.enabled") => currentTheme().symbols.symbol(name);
+		await term.waitFor(() => findServerLine().includes(symbol("status.pending")));
 
 		const showStatusSpy = vi.spyOn(mode, "showStatus");
 		showStatusSpy.mockClear();
@@ -126,8 +120,8 @@ describe("InteractiveMode LSP startup events", () => {
 		eventBus.emit(LSP_STARTUP_EVENT_CHANNEL, event);
 
 		expect(showStatusSpy).not.toHaveBeenCalled();
-		expect(findServerLine()).toContain(theme.status.enabled);
-		expect(findServerLine()).not.toContain(theme.status.pending);
+		await term.waitFor(() => findServerLine().includes(symbol("status.enabled")));
+		expect(findServerLine()).not.toContain(symbol("status.pending"));
 	});
 
 	it("retains daemon status received before the welcome component is initialized", async () => {
@@ -144,29 +138,39 @@ describe("InteractiveMode LSP startup events", () => {
 
 		await mode.init({ suppressWelcomeIntro: true });
 
-		const rendered = Bun.stripANSI(mode.ui.render(120).join("\n"));
-		expect(rendered).toContain("daemon 2947c11e · v1.2");
-		expect(rendered).toContain(" 019f6362 · work");
+		await term.waitFor(rows => rows.some(row => row.includes("daemon 2947c11e · v1.2.3")));
+		const rendered = term.screen().join("\n");
+		expect(rendered).toContain("019f6362 · work");
 		expect(rendered).not.toContain("direct mode");
 	});
 
-	it("forwards working and idle title states through a hosted daemon terminal", async () => {
+	async function startHosted(onDetach: (reason: string) => void = () => {}): Promise<string[]> {
 		mode.stop();
-		cfgTuiTitleState.set(session.settings, true);
+		await mode.shell.stop();
 		const terminal = new HostedTerminal({
 			columns: 120,
 			rows: 40,
+			rawInput: true,
 			kittyProtocolActive: false,
 			kittyEnableSequence: null,
 		});
 		const output: string[] = [];
-		terminal.setOutput(data => output.push(data));
-		mode = new InteractiveMode(session, "test", () => {}, lspServers, undefined, eventBus, {
-			terminal,
-			onDetach: () => {},
+		terminal.setOutput(data => {
+			output.push(data);
+			// A real attached terminal replies to the hosted driver's probes.
+			let replies = "";
+			for (const _query of data.matchAll(/\x1b\[c/g)) replies += "\x1b[?62c";
+			if (data.includes("\x1b[6n")) replies += "\x1b[1;1R";
+			if (replies) queueMicrotask(() => terminal.input(replies));
 		});
-		vi.spyOn(mode.statusLine, "watchBranch").mockImplementation(() => {});
+		mode = new InteractiveMode(session, "test", () => {}, lspServers, undefined, eventBus, { terminal, onDetach });
 		await mode.init({ suppressWelcomeIntro: true });
+		return output;
+	}
+
+	it("forwards working and idle title states through a hosted daemon terminal", async () => {
+		cfgTuiTitleState.set(session.settings, true);
+		const output = await startHosted();
 
 		output.length = 0;
 		mode.setTerminalTitleState("working");
@@ -180,22 +184,8 @@ describe("InteractiveMode LSP startup events", () => {
 	});
 
 	it("finishes graceful session teardown before closing a hosted terminal", async () => {
-		mode.stop();
-		const terminal = new HostedTerminal({
-			columns: 120,
-			rows: 40,
-			kittyProtocolActive: false,
-			kittyEnableSequence: null,
-		});
-		const output: string[] = [];
-		terminal.setOutput(data => output.push(data));
 		const detachReasons: string[] = [];
-		mode = new InteractiveMode(session, "test", () => {}, lspServers, undefined, eventBus, {
-			terminal,
-			onDetach: reason => detachReasons.push(reason),
-		});
-		vi.spyOn(mode.statusLine, "watchBranch").mockImplementation(() => {});
-		await mode.init({ suppressWelcomeIntro: true });
+		const output = await startHosted(reason => detachReasons.push(reason));
 		const releaseDispose = Promise.withResolvers<void>();
 		const disposeStarted = Promise.withResolvers<void>();
 		const disposeSpy = vi.spyOn(session, "dispose").mockImplementation(async () => {
@@ -206,15 +196,16 @@ describe("InteractiveMode LSP startup events", () => {
 		const processQuitSpy = vi.spyOn(postmortem, "quit").mockResolvedValue(undefined as never);
 
 		const shutdown = mode.shutdown();
-		await disposeStarted.promise;
-
-		expect(showStatusSpy).toHaveBeenCalledWith("Closing session…");
-		expect(Bun.stripANSI(output.join(""))).toContain("Closing session…");
-		expect(disposeSpy).toHaveBeenCalledTimes(1);
-		expect(detachReasons).toEqual([]);
-
-		releaseDispose.resolve();
-		await shutdown;
+		try {
+			await disposeStarted.promise;
+			expect(showStatusSpy).toHaveBeenCalledWith("Closing session…");
+			expect(Bun.stripANSI(output.join(""))).toContain("Closing session…");
+			expect(disposeSpy).toHaveBeenCalledTimes(1);
+			expect(detachReasons).toEqual([]);
+		} finally {
+			releaseDispose.resolve();
+			await shutdown;
+		}
 		expect(detachReasons).toEqual(["exit"]);
 		expect(processQuitSpy).not.toHaveBeenCalled();
 	});

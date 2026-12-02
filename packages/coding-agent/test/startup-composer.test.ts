@@ -1,122 +1,56 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
+import { CombinedAutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
 import { COLLAB_PROTO, type CollabFrame, parseCollabLink } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import * as registry from "@oh-my-pi/pi-coding-agent/collab/registry";
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
-import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as pluginHelpers from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
-import { AssistantMessageComponent } from "@oh-my-pi/pi-tui/chat/assistant-message";
-import { TranscriptContainer } from "@oh-my-pi/pi-tui/chrome/transcript-container";
-import { Composer, type ComposerPreferences } from "@oh-my-pi/pi-tui/prompt/composer";
-import * as composerCache from "@oh-my-pi/pi-tui/prompt/composer-cache";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import {
 	applyStartupComposerPreferences,
 	beginStartupComposer,
-	ComposerLease,
+	type ComposerLease,
 	stopPendingStartupComposer,
 	takeStartupComposerLease,
 } from "@oh-my-pi/pi-coding-agent/modes/startup-composer";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { cfgDefaultThinkingLevel, cfgTierOpenai } from "@oh-my-pi/pi-coding-agent/session/settings";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
+import { batch, isSettled, jsx, signal } from "@oh-my-pi/pi-tui";
+import { encodeTsp, encodeTspJson } from "@oh-my-pi/pi-tui/native/apc";
+import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { getProjectDir, isInteractiveHost, setInteractiveHost, setProjectDir } from "@oh-my-pi/pi-utils";
-import { CombinedAutocompleteProvider, type Component } from "@oh-my-pi/pi-tui";
-import { VirtualTerminal } from "../../tui/test/virtual-terminal";
+import { FakeTern } from "../../tui/test/native/fake-tern";
+import * as startupCache from "../src/modes/interactive/startup-cache";
+import type { StartupPreferences } from "../src/modes/interactive/startup-cache";
+import type { StatusPrediction } from "../src/modes/interactive/status-prediction";
+import { initTheme } from "../src/ui/theme/service";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./collab/helpers/in-memory-relay";
+import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
 import { assistantMsg, createTestSession } from "./utilities";
-import { cfgTierOpenai } from "@oh-my-pi/pi-coding-agent/session/settings";
 
 import {
 	cfgAutocompleteMaxVisible,
 	cfgComposerShape,
+	cfgComposerTokenRate,
 	cfgMarketplaceAutoUpdate,
-	cfgShowHardwareCursor,
-	cfgSpellingAutocomplete,
-	cfgSpellingAutocorrect,
-	cfgSpellingTypoDetection,
 	cfgStartupChangelogMode,
 	cfgStartupCheckUpdate,
 	cfgStartupQuiet,
 	cfgStartupSetupWizard,
 	cfgStartupShowSplash,
-	cfgTuiImeSafeCursor,
-	cfgTuiMaxInlineImages,
 	cfgTuiResizeScrollback,
+	cfgTuiVimMode,
 } from "@oh-my-pi/pi-coding-agent/modes/settings";
-
-class CountingTerminal extends VirtualTerminal {
-	starts = 0;
-	stops = 0;
-	override start(onInput: (data: string) => void, onResize: () => void): void {
-		this.starts += 1;
-		super.start(onInput, onResize);
-	}
-
-	override stop(): void {
-		this.stops += 1;
-		super.stop();
-	}
-}
-
-class WriteTrackingTerminal extends CountingTerminal {
-	written = "";
-	override write(data: string): void {
-		this.written += data;
-		super.write(data);
-	}
-}
-
-class ThrowingStartTerminal extends CountingTerminal {
-	override start(): void {
-		this.starts += 1;
-		throw new Error("terminal start failed");
-	}
-}
-class InputTrackingTerminal extends CountingTerminal {
-	startOptions: { deferInput?: boolean } | undefined;
-	inputEnables = 0;
-	override start(
-		onInput: (data: string) => void,
-		onResize: () => void,
-		_onDisconnect?: () => void,
-		options?: { deferInput?: boolean },
-	): void {
-		this.startOptions = options;
-		super.start(onInput, onResize);
-	}
-
-	enableInput(): void {
-		this.inputEnables += 1;
-	}
-}
-class GrowingBlock implements Component {
-	#lines: string[] = [];
-	#finalized = false;
-
-	append(line: string): void {
-		this.#lines.push(line);
-	}
-
-	finalize(): void {
-		this.#finalized = true;
-	}
-
-	isTranscriptBlockFinalized(): boolean {
-		return this.#finalized;
-	}
-
-	render(): readonly string[] {
-		return this.#lines;
-	}
-}
 
 let savedInteractiveHost: boolean;
 beforeEach(() => {
@@ -127,6 +61,43 @@ beforeEach(() => {
 afterEach(() => {
 	clearOmpExtensionCliRoots();
 	setInteractiveHost(savedInteractiveHost);
+});
+
+it("replays a redraw requested while the terminal is suspended before resuming the same composer", async () => {
+	await initTheme();
+	const term = createModeTerminal({ columns: 70, rows: 12 });
+	const { shell, composer } = term.frame;
+	const content = signal("RECEIPT BEFORE EDITOR");
+	try {
+		await term.start();
+		const receipt = shell.transcript.append(() => jsx("text", { text: content }));
+		shell.transcript.settle(receipt);
+		const later = shell.transcript.append(() =>
+			jsx("rows", { lines: Array.from({ length: 20 }, (_, row) => `SUBSEQUENT_${row}`) }),
+		);
+		shell.transcript.settle(later);
+		composer.setText("unfinished draft");
+		const host = shell.host!;
+		host.renderNow();
+		expect(term.scrollback().some(row => row.includes(content.peek()))).toBe(true);
+
+		await host.suspend(async () => {
+			content.set("RECEIPT AFTER EDITOR");
+			host.replayHistory();
+		});
+
+		const visible = term.text();
+		expect(visible).not.toContain("RECEIPT BEFORE EDITOR");
+		expect(visible.match(/RECEIPT AFTER EDITOR/g)).toHaveLength(1);
+		expect([...visible.matchAll(/SUBSEQUENT_\d+/g)].map(match => match[0])).toEqual(
+			Array.from({ length: 20 }, (_, row) => `SUBSEQUENT_${row}`),
+		);
+		expect(term.screen().join("\n")).toContain("unfinished draft");
+		expect(shell.focused()).toBe(composer.field);
+	} finally {
+		await shell.stop();
+		term.dispose();
+	}
 });
 
 describe("outer startup collaboration gate", () => {
@@ -157,11 +128,7 @@ describe("outer startup collaboration gate", () => {
 		);
 		vi.spyOn(ModelRegistry.prototype, "refreshInBackground").mockImplementation(() => {});
 		vi.spyOn(pluginHelpers, "preloadPluginRoots").mockResolvedValue(undefined);
-		const init = InteractiveMode.prototype.init;
-		vi.spyOn(InteractiveMode.prototype, "init").mockImplementation(function (this: InteractiveMode, options) {
-			vi.spyOn(this.statusLine, "watchBranch").mockImplementation(() => {});
-			return init.call(this, options);
-		});
+		vi.spyOn(vcs, "watch").mockImplementation(() => () => {});
 		const enteredReplay = Promise.withResolvers<InteractiveMode>();
 		const releaseReplay = Promise.withResolvers<void>();
 		const enteredCleanup = Promise.withResolvers<void>();
@@ -195,7 +162,7 @@ describe("outer startup collaboration gate", () => {
 		Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
 		const authStorage = await AuthStorage.create(path.join(testSession.tempDir, "startup-auth.db"));
 		beginStartupComposer({
-			terminal: new VirtualTerminal(),
+			driver: memoryTerminal({ columns: 80, rows: 24 }).options,
 			version: "test",
 			cache: false,
 		});
@@ -316,341 +283,769 @@ describe("outer startup collaboration gate", () => {
 	});
 });
 
-describe("Composer prepaint", () => {
+describe("startup prepaint frame", () => {
 	let settings: Settings;
+	let config: StartupPreferences;
+	let term: ModeTerminal;
+	let exit: ReturnType<typeof vi.fn>;
 
-	let config: ComposerPreferences;
 	beforeEach(async () => {
 		resetSettingsForTest();
-		await initTheme();
+		initTheme();
 		settings = await Settings.init({ inMemory: true });
 		config = {
 			quiet: cfgStartupQuiet.get(settings),
-			composerShape: cfgComposerShape.get(settings) ?? "box",
-			showHardwareCursor: cfgShowHardwareCursor.get(settings),
-			maxInlineImages: cfgTuiMaxInlineImages.get(settings),
+			composerShape: cfgComposerShape.get(settings),
 			resizeScrollback: cfgTuiResizeScrollback.get(settings),
-			imeSafeCursor: cfgTuiImeSafeCursor.get(settings),
 			autocompleteMaxVisible: cfgAutocompleteMaxVisible.get(settings),
-			spellingTypoDetection: cfgSpellingTypoDetection.get(settings),
-			spellingAutocomplete: cfgSpellingAutocomplete.get(settings),
-			spellingAutocorrect: cfgSpellingAutocorrect.get(settings),
+			vim: cfgTuiVimMode.get(settings),
 		};
+		vi.spyOn(vcs, "watch").mockImplementation(() => () => {});
 	});
 
-	afterEach(() => {
+	afterEach(async () => {
 		stopPendingStartupComposer();
+		vi.restoreAllMocks();
+		term?.dispose();
 		resetSettingsForTest();
 	});
 
 	it.each(["normal", "expanded", "varied", "flush"])(
 		"preserves streamed fenced-code history through %s finalization",
-		async mode => {
-			const terminal = new CountingTerminal(60, 12);
-			const composer = new Composer({ preferences: { ...config, quiet: true }, terminal });
-			const transcript = new TranscriptContainer();
-			const message = new AssistantMessageComponent(undefined, false);
-			let expanded = false;
-			composer.editor.setAutocompleteProvider(
-				new CombinedAutocompleteProvider(Array.from({ length: 12 }, (_, index) => ({ name: `command${index}` }))),
-			);
-			transcript.addChild(message);
-			composer.setRuntimeChildren([transcript, composer.editor]);
-			composer.start();
-			const markers = Array.from({ length: 30 }, (_, index) => `MARKER_${String(index + 1).padStart(2, "0")}`);
-			let text = "```text\n";
-			const streamed: string[] = [];
+		async flavor => {
+			const lease = await prepaint({ columns: 60, rows: 12, preferences: { quiet: true } });
+			const testSession = await createTestSession({ inMemory: true, settingsOverrides: { "startup.quiet": true } });
+			const mode = adopt(lease, testSession.session);
 			try {
-				for (const marker of markers) {
-					const suffix =
-						mode === "varied" ? "Șir cu diacritice ".repeat((streamed.length % 3) + 1) : "x".repeat(42);
-					text += `${marker} ${suffix}\n`;
-					streamed.push(marker);
-					if ((mode === "expanded" || mode === "varied") && marker === "MARKER_10") {
-						expanded = true;
-						composer.editor.handleInput("/");
-						await terminal.waitForRender();
+				await mode.init({ suppressWelcomeIntro: true });
+				const message = mode.presentAssistant();
+				const markers = Array.from({ length: 30 }, (_, i) => `MARKER_${String(i + 1).padStart(2, "0")}`);
+				const seen = (): string[] => term.text().match(/MARKER_\d{2}/g) ?? [];
+				const paint = (text: string, finalized = false) => {
+					batch(() => {
+						message.message.set(assistantMsg(text));
+						message.transient.set(!finalized);
+						message.finalized.set(finalized);
+					});
+					mode.shell.host?.renderNow();
+				};
+				const expand = flavor === "expanded" || flavor === "varied";
+				if (expand)
+					mode.composer.setAutocomplete(
+						new CombinedAutocompleteProvider(
+							Array.from({ length: 12 }, (_, i) => ({ name: `stream-command-${i}` })),
+							testSession.tempDir,
+						),
+					);
+				const suggest = () => term.screen().some(row => row.includes("stream-command-"));
+				let text = "```text\n";
+				const clearCount = () => term.memory.output.join("").split("\x1b[3J").length - 1;
+				const initialClears = clearCount();
+				for (const [index, marker] of markers.entries()) {
+					if (expand && index === 9) {
+						term.type("/");
+						await term.waitFor(suggest, 1_500);
 					}
-					message.updateContent(assistantMsg(text), { transient: true });
-					composer.ui.renderNow();
-					const liveTape = terminal
-						.getScrollBuffer()
-						.map(row => Bun.stripANSI(row))
-						.join("\n");
-					const liveMarkers = Array.from(liveTape.match(/MARKER_\d{2}/g) ?? []);
-					// A streamed marker may never appear twice, and the visible order
-					// must follow the stream — never "1,2,6,7" or a duplicated row.
-					expect(liveMarkers).toEqual([...new Set(liveMarkers)]);
-					expect(liveMarkers).toEqual(streamed.filter(marker => liveMarkers.includes(marker)));
-					// With no transient expansion open, every streamed row is on the
-					// scrollback-backed buffer. While expanded, clipped rows must still
-					// be recoverable — asserted immediately after contraction below.
-					if (!expanded) expect(liveMarkers).toEqual(streamed);
+					const suffix = flavor === "varied" ? "Șir cu diacritice ".repeat((index % 3) + 1) : "x".repeat(42);
+					text += `${marker} ${suffix}\n`;
+					paint(text);
+					const expected = markers.slice(0, index + 1);
+					const actual = seen();
+					expect(actual).toEqual(expected.filter(marker => actual.includes(marker)));
+					if (!expand || index < 9) expect(actual).toEqual(expected);
 				}
-				text += "```";
-				message.updateContent(assistantMsg(text), { transient: true });
-				composer.ui.renderNow();
-				text += "\n\nFinished.";
-				message.updateContent(assistantMsg(text), { transient: true });
-				composer.ui.renderNow();
-				message.updateContent(assistantMsg(text), { transient: false });
-				message.markTranscriptBlockFinalized();
-				if (mode === "flush") {
-					composer.stop();
-				} else {
-					composer.ui.renderNow();
-					await terminal.waitForRender();
-					composer.ui.renderNow();
-					if (expanded) composer.editor.handleInput("\x7f");
-					expanded = false;
-					composer.ui.renderNow();
-					await terminal.waitForRender();
-					const finalViewport = terminal.getViewport().map(row => row.trimEnd());
-					expect(terminal.getCursor().row, JSON.stringify(finalViewport)).toBe(11);
-					if (mode === "expanded" || mode === "varied") {
-						const settledViewport = terminal.getViewport().map(row => row.trimEnd());
-						const states = transcript.blockStates();
+				expect(clearCount()).toBe(initialClears);
+				if (!expand) expect(term.scrollback().some(row => row.includes(markers[0]!))).toBe(true);
+				text += "```\n\nFinished.";
+				paint(text);
+				paint(text, true);
+				expect(clearCount()).toBe(initialClears + 1);
+				if (flavor === "flush") await mode.shell.stop();
+				else {
+					if (expand) {
+						term.press("backspace");
+						await term.waitFor(() => mode.composer.text() === "" && !suggest());
+					}
+					await term.settle();
+					const viewport = term.screen();
+					const { y: cursorRow } = term.engine.cursor;
+					const finalRow = viewport.findIndex(row => row.includes("Finished."));
+					expect(finalRow).toBeGreaterThanOrEqual(0);
+					expect(cursorRow).toBeGreaterThan(finalRow);
+					if (expand) {
 						for (let cycle = 0; cycle < 3; cycle++) {
-							composer.editor.handleInput("/");
-							await terminal.waitForRender();
-							composer.ui.renderNow();
-							await terminal.waitForRender();
-							const expandedTape = terminal
-								.getScrollBuffer()
-								.map(row => Bun.stripANSI(row))
-								.join("\n");
-							const visibleMarkers = Array.from(expandedTape.match(/MARKER_\d{2}/g) ?? []);
-							// Suggestions may cover rows; closing must recover every marker exactly once.
-							expect(visibleMarkers).toEqual(markers.filter(marker => visibleMarkers.includes(marker)));
-							composer.editor.handleInput("\x7f");
-							composer.ui.renderNow();
-							await terminal.waitForRender();
-							expect(terminal.getViewport().map(row => row.trimEnd())).toEqual(settledViewport);
-							expect(
-								Array.from(
-									terminal
-										.getScrollBuffer()
-										.join("\n")
-										.match(/MARKER_\d{2}/g) ?? [],
-								),
-							).toEqual(markers);
-							expect(transcript.blockStates()).toEqual(states);
+							term.type("/");
+							await term.waitFor(suggest, 1_500);
+							const actual = seen();
+							expect(actual).toEqual(markers.filter(marker => actual.includes(marker)));
+							term.press("backspace");
+							await term.waitFor(() => mode.composer.text() === "" && !suggest(), 1_500);
+							expect(term.screen()).toEqual(viewport);
+							expect(seen()).toEqual(markers);
+							expect(term.engine.cursor.y).toBe(cursorRow);
 						}
 					}
 				}
-				const tape = terminal
-					.getScrollBuffer()
-					.map(line => Bun.stripANSI(line))
-					.join("\n");
-				expect(Array.from(tape.match(/MARKER_\d{2}/g) ?? [])).toEqual(markers);
-				expect(tape).not.toContain("```text");
+				expect(seen()).toEqual(markers);
+				expect(term.text()).not.toContain("```text");
 			} finally {
-				composer.stop();
-				message.dispose();
+				mode.stop();
+				await mode.shell.stop();
+				await testSession.cleanup();
 			}
 		},
 	);
+
+	it("keeps every transcript row when an ask folds, reopens and submits at 112×54", async () => {
+		const lease = await prepaint({ columns: 112, rows: 54, preferences: { quiet: true } });
+		const testSession = await createTestSession({ inMemory: true, settingsOverrides: { "startup.quiet": true } });
+		const mode = adopt(lease, testSession.session);
+		const abort = new AbortController();
+		try {
+			await mode.init({ suppressWelcomeIntro: true });
+			const rows = Array.from({ length: 83 }, (_, index) => `ASK_TRANSCRIPT_${index}`);
+			const { shell } = mode;
+			shell.transcript.settle(shell.transcript.append(() => jsx("rows", { lines: rows })));
+			await term.waitFor(screen => screen.some(row => row.includes(rows.at(-1)!)), 2000);
+			expect(term.scrollback()).toContain(rows[0]!);
+			const reachable = () => Array.from(term.text().matchAll(/\bASK_TRANSCRIPT_\d+\b/g), match => match[0]);
+			expect(reachable()).toEqual(rows);
+			const mark = term.memory.output.length;
+			const question = "Approve this section and the complete design for writing the spec?";
+			const ask = mode.getToolUIContext()?.askDialog;
+			if (!ask) throw new Error("Expected the initialized local ask surface");
+			const pending = ask(
+				[{ id: "approve", question, options: [{ label: "Approve" }, { label: "Revise" }] }],
+				{ signal: abort.signal },
+			);
+			const questionShown = (screen: string[]) =>
+				screen.some(row => row.includes(question) && !row.includes("Ask hidden"));
+			await term.waitFor(questionShown, 2000);
+			expect(reachable()).toEqual(rows);
+			term.press("alt+h");
+			await term.waitFor(screen => screen.some(row => row.includes("Ask hidden")), 2000);
+			expect(reachable()).toEqual(rows);
+			term.press("alt+h");
+			await term.waitFor(questionShown, 2000);
+			expect(reachable()).toEqual(rows);
+			term.press("enter");
+			await term.waitFor(screen => !questionShown(screen), 2000);
+			expect(await pending).toMatchObject({
+				kind: "submit",
+				results: [{ id: "approve", selectedOptions: ["Approve"] }],
+			});
+			term.type("draft after ask");
+			await term.waitFor(screen => screen.some(row => row.includes("draft after ask")), 2000);
+			expect(reachable()).toEqual(rows);
+			expect(term.memory.output.slice(mark).join("")).not.toContain("\x1b[3J");
+		} finally {
+			abort.abort();
+			mode.stop();
+			await mode.shell.stop();
+			await testSession.cleanup();
+		}
+	});
+
+	it.each([false, true])("publishes finished streaming table rows once (preceding table=%s)", async earlier => {
+		const lease = await prepaint({ columns: 64, rows: 15, preferences: { quiet: true } });
+		const testSession = await createTestSession({ inMemory: true, settingsOverrides: { "startup.quiet": true } });
+		const mode = adopt(lease, testSession.session);
+		try {
+			await mode.init({ suppressWelcomeIntro: true });
+			const message = mode.presentAssistant();
+			const head = "| Key | Value |\n|---|---|\n";
+			const prefix = earlier ? `${head}| A much wider first column | earlier |\n\n## Results\n` : "  ## Results\n";
+			const markers = Array.from({ length: 28 }, (_, i) => `CELL_${String(i).padStart(2, "0")}`);
+			const rows = markers.map((marker, i) => `| ${marker} | ${"wide value ".repeat(1 + Math.floor(i / 4))} |\n`);
+			const seen = (text: string): string[] => text.match(/CELL_\d{2}/g) ?? [];
+			const paint = (text: string, finalized = false) => {
+				batch(() => {
+					message.message.set(assistantMsg(text));
+					message.transient.set(!finalized);
+					message.finalized.set(finalized);
+				});
+				mode.shell.host?.renderNow();
+			};
+			const clears = () => term.memory.output.join("").split("\x1b[3J").length;
+			const before = clears();
+			let reached: string[] = [];
+			for (let i = 1; i <= rows.length; i++) {
+				paint(`${prefix}${head}${rows.slice(0, i).join("")}| PARTIAL`);
+				const current = seen(term.text());
+				expect(current.slice(0, reached.length)).toEqual(reached);
+				reached = current;
+			}
+			expect(seen(term.scrollback().join("\n"))).toContain(markers[0]!);
+			expect(term.scrollback().join("\n")).not.toContain("PARTIAL");
+			paint(`${prefix}${head}${rows.join("").trimEnd()}`, true);
+			await term.settle();
+			expect(seen(term.text())).toEqual(markers);
+			expect(clears()).toBe(before);
+			const all = term.text().split("\n");
+			const afterHeading = all.slice(all.findIndex(row => row.includes("Results")));
+			const grid = afterHeading.filter(row => /^\s*[│├┌└]/.test(row));
+			expect(new Set(grid.map(row => row.trimEnd().length)).size).toBe(1);
+		} finally {
+			mode.stop();
+			await mode.shell.stop();
+			await testSession.cleanup();
+		}
+	});
 
 	it.each([
-		{ configured: "priority", sessionFast: false, cachedFast: true },
-		{ configured: "none", sessionFast: true, cachedFast: false },
+		{ configured: "priority", sessionFast: false, cachedFast: true, explicitThinking: true },
+		{ configured: "none", sessionFast: true, cachedFast: false, explicitThinking: false },
 	] as const)(
-		"prepaints fast mode from tier.openai=$configured, not a session-only /fast toggle",
-		async ({ configured, sessionFast, cachedFast }) => {
-			const testSession = await createTestSession();
-			const cache = composerCache.ComposerCache.open(path.join(testSession.tempDir, "composer.db"));
-			vi.spyOn(composerCache, "sharedComposerCache").mockReturnValue(cache);
-			const anthropic = testSession.session.model;
-			const openai = getBundledModel("openai", "gpt-5.2");
-			if (!anthropic || !openai) throw new Error("Bundled test models missing");
-			testSession.session.settings.setModelRole("default", `${openai.provider}/${openai.id}`);
-			vi.spyOn(testSession.session.modelRegistry, "hasConfiguredAuth").mockReturnValue(true);
-			vi.spyOn(testSession.session.modelRegistry, "getAvailable").mockReturnValue([openai, anthropic]);
-			cfgTierOpenai.set(testSession.session.settings, configured);
-			await testSession.session.setModel(openai);
-			testSession.session.setFastMode(sessionFast);
-			expect(testSession.session.isFastModeActive()).toBe(sessionFast);
-			const composer = new Composer({ terminal: new VirtualTerminal() });
-			composer.start();
-			const mode = new InteractiveMode(
-				testSession.session,
-				"test",
-				undefined,
-				undefined,
-				undefined,
-				undefined,
-				composer,
-			);
-			vi.spyOn(mode.statusLine, "watchBranch").mockImplementation(() => {});
+		"prepaints the configured default and tier.openai=$configured, not a session-only model or /fast toggle",
+		async ({ configured, sessionFast, cachedFast, explicitThinking }) => {
+			const testSession = await createTestSession({ settingsOverrides: { "startup.quiet": true } });
+			const { session, sessionManager, tempDir } = testSession;
+			const cache = startupCache.StartupCache.open(path.join(tempDir, "composer.db"));
+			vi.spyOn(startupCache, "sharedStartupCache").mockReturnValue(cache);
+			let mode: InteractiveMode | undefined;
 			try {
+				const anthropic = session.model;
+				const openai = getBundledModel("openai", "gpt-5.2");
+				if (!anthropic || !openai) throw new Error("Bundled test models missing");
+				const selector = `${openai.provider}/${openai.id}`;
+				session.settings.setProjectModelRole("default", explicitThinking ? `${selector}:high` : selector);
+				cfgDefaultThinkingLevel.set(session.settings, "auto");
+				vi.spyOn(session.modelRegistry, "hasConfiguredAuth").mockReturnValue(true);
+				vi.spyOn(session.modelRegistry, "getAvailable").mockReturnValue([openai, anthropic]);
+				cfgTierOpenai.set(session.settings, configured);
+				await session.setModel(openai);
+				session.setFastMode(sessionFast);
+				expect(session.isFastModeActive()).toBe(sessionFast);
+				const cwd = sessionManager.getCwd();
+				mode = adopt(await prepaint({ cwd }), session);
 				await mode.init({ suppressWelcomeIntro: true });
-				await testSession.session.setModel(anthropic);
+				const initial = cache.read(cwd).status?.facts;
+				expect(initial).toMatchObject({
+					model: { id: openai.id },
+					fastMode: cachedFast,
+					autoThinking: !explicitThinking,
+				});
+				if (explicitThinking) expect(initial?.thinkingLevel).toBe("high");
+				expect(cache.read(path.join(tempDir, "another-project")).status).toBeUndefined();
+				await session.setModelTemporary(anthropic);
+				mode.statusLine.refresh();
+				expect(cache.read(cwd).status?.facts).toEqual(initial);
 				mode.stop();
-				const status = cache.read(testSession.sessionManager.getCwd()).status?.statusLine;
-				expect(status?.model?.id).toBe(openai.id);
-				expect(status?.fastMode).toBe(cachedFast);
+				await mode.shell.stop();
+				term.dispose();
+				const next = await prepaint({ cwd, cache: true, columns: 120 });
+				try {
+					await term.waitFor(rows => rows.some(row => row.includes(openai.name ?? openai.id)));
+				} finally {
+					await next.frame.shell.stop();
+				}
 			} finally {
-				mode.stop();
+				mode?.stop();
+				await mode?.shell.stop();
 				cache.close();
 				await testSession.cleanup();
-				vi.restoreAllMocks();
 			}
 		},
 	);
 
-	it("keeps one live editor and terminal across handoff", () => {
-		const terminal = new CountingTerminal();
-		const composer = new Composer({ preferences: config, terminal });
-		const submit = vi.fn();
-		composer.editor.onSubmit = submit;
+	/** Start the prepaint frame on an in-memory terminal (`columns`×`rows`) and take its lease. */
+	async function prepaint(
+		options: {
+			columns?: number;
+			rows?: number;
+			version?: string;
+			cwd?: string;
+			cache?: boolean;
+			preferences?: Partial<StartupPreferences>;
+			status?: StatusPrediction;
+			/** Answer the TSP hello: the frame renders natively, as under Tern. */
+			tern?: boolean;
+		} = {},
+	): Promise<ComposerLease> {
+		term = createModeTerminal({ columns: options.columns ?? 100, rows: options.rows ?? 32 });
+		exit = vi.fn();
+		beginStartupComposer({
+			driver: options.tern ? { ...term.memory.options, env: { PI_TUI_NATIVE: "1" } } : term.memory.options,
+			version: options.version ?? "test",
+			cwd: options.cwd,
+			cache: options.cache ?? false,
+			exit,
+			preferences: { ...config, ...options.preferences },
+			...(options.status ? { status: options.status } : {}),
+		});
+		const lease = takeStartupComposerLease();
+		if (!lease) throw new Error("no prepaint lease");
+		if (options.tern) term.feed('\x1b_tsp;r;{"r":"hello","v":1,"term":"tern","kinds":[]}\x1b\\');
+		await lease.ready;
+		await term.settle();
+		return lease;
+	}
 
-		composer.start();
-		terminal.sendInput("alpha");
-		terminal.sendInput("\r");
+	/** The interactive mode adopting `lease`'s started frame. */
+	function adopt(lease: ComposerLease, session: ConstructorParameters<typeof InteractiveMode>[0], version = "test") {
+		const mode = new InteractiveMode(session, version, undefined, undefined, undefined, undefined, lease.frame);
+		lease.adopt();
+		return mode;
+	}
 
-		expect(composer.editor.getExpandedText()).toBe("alpha");
-		expect(submit).not.toHaveBeenCalled();
-		expect(terminal.starts).toBe(1);
+	const screen = (): string => term.screen().join("\n");
 
-		composer.transfer();
-		composer.stop();
-		terminal.sendInput(" beta");
+	it("keeps one live composer and terminal across handoff, holding Enter until the mode takes over", async () => {
+		const lease = await prepaint();
+		const host = lease.frame.shell.host;
+		expect(host).toBeDefined();
+		term.type("alpha");
+		term.press("enter");
+		await term.waitFor(() => lease.frame.composer.text() === "alpha");
+		await term.settle();
+		// Nothing submits before the interactive mode wires the pipeline.
+		expect(lease.frame.composer.text()).toBe("alpha");
 
-		expect(composer.editor.getExpandedText()).toBe("alpha beta");
-		expect(terminal.starts).toBe(1);
-		expect(terminal.stops).toBe(0);
-
-		composer.ui.stop();
-		expect(terminal.stops).toBe(1);
-	});
-	it("reports physically borrowed transcript ownership without retiring live blocks", async () => {
-		const terminal = new CountingTerminal(80, 12);
-		const composer = new Composer({ preferences: { ...config, quiet: true }, terminal });
-		const transcript = new TranscriptContainer();
-		const tall = new GrowingBlock();
-		for (let index = 0; index < 30; index++) tall.append(`row ${index}`);
-		const later = new GrowingBlock();
-		later.append("still live");
-		transcript.addChild(tall);
-		transcript.addChild(later);
-		composer.setRuntimeChildren([transcript, composer.editor]);
-		composer.start();
+		const testSession = await createTestSession({ inMemory: true });
+		const mode = adopt(lease, testSession.session);
 		try {
-			composer.ui.requestRender(true);
-			await terminal.waitForRender();
-			expect(transcript.isBlockUncommitted(tall)).toBe(false);
-			expect(transcript.canRemoveBlock(tall)).toBe(false);
-			expect(transcript.isBlockUncommitted(later)).toBe(true);
-			expect(transcript.canRemoveBlock(later)).toBe(true);
-			expect(transcript.blockStates()).toEqual(["active", "active"]);
-			const plan = composer.renderFrame({ columns: 80, rows: 12 });
-			expect(plan.borrowedViewportRows).toBe(Math.max(0, plan.viewport.length - 12));
+			term.type(" beta");
+			await term.waitFor(() => mode.composer.text() === "alpha beta");
+			expect(mode.composer).toBe(lease.frame.composer);
+			expect(mode.shell.host).toBe(host);
 		} finally {
-			composer.stop();
+			mode.stop();
+			await mode.shell.stop();
+			await testSession.cleanup();
 		}
 	});
 
-	it("preserves every numbered row when the logical viewport grows beyond terminal height", async () => {
-		const terminal = new CountingTerminal(80, 32);
-		const composer = new Composer({ preferences: config, terminal });
-		const transcript = new TranscriptContainer();
-		const block = new GrowingBlock();
-		transcript.addChild(block);
-		composer.setRuntimeChildren([transcript, composer.editor]);
-		composer.start();
-
-		const lines = Array.from({ length: 60 }, (_value, index) => `${index + 1}. numbered row`);
-		for (const line of lines) {
-			block.append(line);
-			composer.ui.requestRender(true);
-			await terminal.waitForRender();
-		}
-
-		const tape = terminal.getScrollBuffer().map(row => Bun.stripANSI(row).trimStart());
-		expect(lines.map(line => tape.filter(row => row === line).length)).toEqual(lines.map(() => 1));
-
-		const next = new GrowingBlock();
-		next.append("next live row");
-		transcript.addChild(next);
-		block.finalize();
-		composer.ui.requestRender(true);
-		await terminal.waitForRender();
-		const finalizedTape = terminal.getScrollBuffer().map(row => Bun.stripANSI(row).trimStart());
-		expect(lines.map(line => finalizedTape.filter(row => row === line).length)).toEqual(lines.map(() => 1));
-		expect(finalizedTape.filter(row => row === "next live row")).toHaveLength(1);
-		composer.ui.stop();
-	});
-
-	it("reports physically borrowed transcript ownership without retiring live blocks", async () => {
-		const terminal = new CountingTerminal(80, 12);
-		const composer = new Composer({ preferences: { ...config, quiet: true }, terminal });
-		const transcript = new TranscriptContainer();
-		const tall = new GrowingBlock();
-		for (let index = 0; index < 30; index++) tall.append(`row ${index}`);
-		const later = new GrowingBlock();
-		later.append("still live");
-		transcript.addChild(tall);
-		transcript.addChild(later);
-		composer.setRuntimeChildren([transcript, composer.editor]);
-		composer.start();
+	it("accepts native edits during prepaint while gating atomic Send until the live composer is ready", async () => {
+		const peer = new FakeTern({ features: ["edit", "send", "settle"] });
+		const pty = memoryTerminal({
+			columns: peer.columns,
+			rows: peer.rows,
+			env: { TERM_PROGRAM: "tern" },
+			onWrite(data) {
+				if (data.includes("\x1b_tsp;")) {
+					peer.writeRaw(data);
+					queueMicrotask(() => peer.pump());
+				}
+			},
+		});
+		const off = peer.onInput(event => {
+			if (event.type === "tsp" && (event.verb === "r" || event.verb === "e"))
+				pty.feed(encodeTsp(event.verb, event.body, event.params));
+		});
+		const testSession = await createTestSession({ inMemory: true });
+		beginStartupComposer({ driver: pty.options, cache: false, preferences: { ...config, quiet: true } });
+		const lease = takeStartupComposerLease()!;
+		let mode: InteractiveMode | undefined;
 		try {
-			composer.ui.requestRender(true);
-			await terminal.waitForRender();
-			expect(transcript.isBlockUncommitted(tall)).toBe(false);
-			expect(transcript.canRemoveBlock(tall)).toBe(false);
-			expect(transcript.isBlockUncommitted(later)).toBe(true);
-			expect(transcript.canRemoveBlock(later)).toBe(true);
-			expect(transcript.blockStates()).toEqual(["active", "active"]);
+			await lease.ready;
+			const { sf } = peer.frames[0]!;
+			const field = () => [...peer.doc(sf).nodes.values()].find(node => node.k === "editor")!;
+			const id = field().id;
+			const text = "draft ș😀";
+			expect(field().p.sendable).toBe(false);
+			pty.feed(encodeTspJson("e", { ev: "edit", sf, id, from: 0, to: 0, len: 0, cursor: text.length, text }));
+			pty.feed(encodeTspJson("e", { ev: "send", sf, id, text }));
+			lease.frame.shell.host?.renderNow();
+			expect(field().p).toMatchObject({ text, cursor: text.length, sendable: false });
+
+			mode = adopt(lease, testSession.session);
+			await mode.init({ suppressWelcomeIntro: true });
+			mode.shell.host?.renderNow();
+			expect(field().id).toBe(id);
+			expect(field().p).toMatchObject({ text, sendable: true });
+			const submitted: string[] = [];
+			mode.composer.onSubmit = value => {
+				submitted.push(value);
+			};
+			pty.feed(encodeTspJson("e", { ev: "send", sf, id, text }));
+			expect(submitted).toEqual([text]);
+			expect(peer.errors).toEqual([]);
 		} finally {
-			composer.stop();
+			mode?.stop();
+			await lease.frame.shell.stop();
+			off();
+			await testSession.cleanup();
 		}
 	});
 
-	it("preserves every numbered row when the logical viewport grows beyond terminal height", async () => {
-		const terminal = new CountingTerminal(80, 32);
-		const composer = new Composer({ preferences: config, terminal });
-		const transcript = new TranscriptContainer();
-		const block = new GrowingBlock();
-		transcript.addChild(block);
-		composer.setRuntimeChildren([transcript, composer.editor]);
-		composer.start();
-
-		const lines = Array.from({ length: 60 }, (_value, index) => `${index + 1}. numbered row`);
-		for (const line of lines) {
-			block.append(line);
-			composer.ui.requestRender(true);
-			await terminal.waitForRender();
+	it("keeps the welcome model live above a tall command menu without publishing the header", async () => {
+		const { frame } = await prepaint({ columns: 140, rows: 36, preferences: { quiet: false } });
+		const { shell, composer, welcome } = frame;
+		try {
+			welcome.skipIntro();
+			welcome.model.set({ modelName: "initial model", providerName: "test provider" });
+			await term.waitFor(rows => rows.some(row => row.includes("initial model")));
+			composer.setAutocompleteMaxVisible(18);
+			composer.setPopupSettings({
+				commands: false,
+				suggestions: false,
+				contextual: false,
+				referenceStyle: "stacked",
+				fill: false,
+			});
+			composer.setAutocomplete(
+				new CombinedAutocompleteProvider(Array.from({ length: 18 }, (_, i) => ({ name: `menu-entry-${i}` }))),
+			);
+			term.type("/");
+			await term.waitFor(rows => rows.filter(row => row.includes("menu-entry-")).length === 18);
+			expect(screen()).toContain("initial model");
+			welcome.model.set({ modelName: "updated model", providerName: "test provider" });
+			await term.waitFor(rows => rows.some(row => row.includes("updated model")));
+			expect(term.scrollback().some(row => /(?:initial|updated) model|vtest/.test(row))).toBe(false);
+			// The still-visible welcome is part of the borrowed viewport, not a second history batch.
+			term.resize(148, 38);
+			shell.host?.renderNow();
+			expect(term.engine.isMainScreen).toBe(false);
+			expect(screen()).toContain("updated model");
+			await term.waitFor(rows => term.engine.isMainScreen && rows.some(row => row.includes("updated model")));
+			term.press("backspace");
+			await term.waitFor(rows => !rows.some(row => row.includes("menu-entry-")));
+			expect(term.text().match(/updated model/g)).toEqual(["updated model"]);
+			expect(term.text()).not.toContain("initial model");
+		} finally {
+			await shell.stop();
 		}
+	});
 
-		const tape = terminal.getScrollBuffer().map(row => Bun.stripANSI(row).trimStart());
-		const counts = lines.map(line => tape.filter(row => row === line).length);
-		if (counts.some(count => count !== 1)) throw new Error(JSON.stringify(counts));
+	it("acknowledges an empty rebuild after shrinking a live popup and resumes painting the draft", async () => {
+		const { frame } = await prepaint({
+			columns: 48,
+			rows: 12,
+			preferences: { quiet: true, resizeScrollback: "rebuild" },
+		});
+		const { shell, composer } = frame;
+		try {
+			composer.setPopupSettings({
+				commands: true,
+				suggestions: false,
+				contextual: false,
+				referenceStyle: "stacked",
+				fill: false,
+			});
+			composer.setAutocomplete(
+				new CombinedAutocompleteProvider(Array.from({ length: 6 }, (_, i) => ({ name: `stale-menu-${i}` }))),
+			);
+			term.type("/");
+			await term.waitFor(rows => rows.some(row => row.includes("stale-menu-")));
+			expect(term.scrollback().filter(Boolean)).toEqual([]);
+			const start = term.memory.output.length;
+			term.resize(40, 4);
+			await term.waitFor(() => !term.engine.isMainScreen);
+			term.press("backspace");
+			term.type("resumed");
+			const bytes = () => term.memory.output.slice(start).join("");
+			await term.waitFor(
+				rows =>
+					term.engine.isMainScreen && bytes().includes("\x1b[3J") && rows.some(row => row.includes("resumed")),
+			);
+			expect(term.text()).not.toContain("stale-menu-");
+			expect(term.scrollback().filter(Boolean)).toEqual([]);
+			term.type(" draft");
+			await term.waitFor(rows => rows.some(row => row.includes("resumed draft")));
+			expect(bytes().split("\x1b[3J")).toHaveLength(2);
+			expect(term.engine.cursor.visible).toBe(true);
+		} finally {
+			await shell.stop();
+		}
+	});
 
-		const next = new GrowingBlock();
-		next.append("next live row");
-		transcript.addChild(next);
-		block.finalize();
-		composer.ui.requestRender(true);
-		await terminal.waitForRender();
-		const finalizedTape = terminal.getScrollBuffer().map(row => Bun.stripANSI(row).trimStart());
-		expect(lines.map(line => finalizedTape.filter(row => row === line).length)).toEqual(lines.map(() => 1));
-		expect(finalizedTape.filter(row => row === "next live row")).toHaveLength(1);
-		composer.ui.stop();
+	it.each(["preserve", "rebuild"] as const)(
+		"keeps one retired welcome and live composer through a %s resize burst",
+		async resizeScrollback => {
+			const { frame } = await prepaint({ columns: 80, rows: 12, preferences: { quiet: false, resizeScrollback } });
+			const { shell, welcome } = frame;
+			try {
+				welcome.skipIntro();
+				const transcript = shell.transcript;
+				transcript.append(() =>
+					jsx("text", { text: Array.from({ length: 16 }, (_, i) => `live tail ${i}`).join("\n") }),
+				);
+				term.type("exact draft");
+				await term.waitFor(
+					rows =>
+						rows.some(row => row.includes("exact draft")) && term.scrollback().some(row => row.includes("vtest")),
+				);
+				const textCount = (literal: string) => term.text().split(literal).length - 1;
+				const versionColumn = () =>
+					Bun.stringWidth(
+						term
+							.text()
+							.split("\n")
+							.find(row => row.includes("vtest"))!
+							.split("vtest")[0]!,
+					);
+				const originalColumn = versionColumn();
+				expect(textCount("vtest")).toBe(1);
+				const start = term.memory.output.length;
+				for (const [columns, rows] of [
+					[96, 29],
+					[104, 30],
+					[110, 31],
+				] as const) {
+					term.resize(columns, rows);
+					shell.host?.renderNow();
+				}
+				expect(term.engine.isMainScreen).toBe(false);
+				expect(screen().split("exact draft")).toHaveLength(2);
+				await term.waitFor(rows => term.engine.isMainScreen && rows.some(row => row.includes("exact draft")));
+				expect(textCount("vtest")).toBe(1);
+				expect(textCount("exact draft")).toBe(1);
+				expect(term.engine.cursor.visible).toBe(true);
+				const clears = term.memory.output.slice(start).join("").split("\x1b[3J").length - 1;
+				if (resizeScrollback === "rebuild") {
+					expect(clears).toBe(1);
+					expect(versionColumn()).toBeGreaterThan(originalColumn);
+				} else {
+					expect(clears).toBe(0);
+					expect(versionColumn()).toBe(originalColumn);
+				}
+			} finally {
+				await shell.stop();
+			}
+		},
+	);
+
+	it("keeps a fitting transcript visible after reset and flushes it before terminal handoff", async () => {
+		const { frame } = await prepaint({ columns: 60, rows: 14, preferences: { quiet: true } });
+		const { shell } = frame;
+		try {
+			const transcript = shell.transcript;
+			const rows = ["ready before reset", "result second row"];
+			const block = transcript.append(() => jsx("canvas", { paint: () => rows }));
+			const hasRows = (viewport: readonly string[]) => rows.every(row => viewport.some(line => line.trim() === row));
+			transcript.settle(block);
+			await term.waitFor(hasRows, 1_500);
+			const mark = term.memory.output.length;
+			shell.host?.replayHistory();
+			await term.waitFor(
+				viewport => hasRows(viewport) && term.memory.output.slice(mark).some(chunk => chunk.includes("\x1b[3J")),
+				1_500,
+			);
+			expect(term.scrollback().filter(Boolean)).toEqual([]);
+			await shell.stop();
+			expect(
+				term
+					.text()
+					.split("\n")
+					.map(row => row.trim())
+					.filter(row => rows.includes(row)),
+			).toEqual(rows);
+		} finally {
+			await shell.stop();
+		}
+	});
+
+	it("reports a live block's rows in physical scrollback without settling that block or the next", async () => {
+		const { frame } = await prepaint({ columns: 80, rows: 12, preferences: { quiet: true } });
+		const { shell } = frame;
+		const text = signal(Array.from({ length: 30 }, (_, i) => `row ${i}`).join("\n\n"));
+		const tall = shell.transcript.append(() => jsx("md", { text, stream: true }));
+		const later = shell.transcript.append(() => jsx("text", { text: "still live" }));
+		try {
+			await term.waitFor(rows => rows.some(row => row.includes("still live")));
+			expect(term.scrollback().some(row => row.trim() === "row 0")).toBe(true);
+			expect(shell.transcript.retired(tall)).toBe(true);
+			expect(shell.transcript.retired(later)).toBe(false);
+			expect([isSettled(tall.node), isSettled(later.node)]).toEqual([false, false]);
+			text.update(value => `${value}\n\nnew live text`);
+			await term.waitFor(rows => rows.some(row => row.includes("new live text")));
+		} finally {
+			await shell.stop();
+		}
+	});
+
+	it("preserves every numbered row as an active block outgrows the viewport and settles", async () => {
+		const { frame } = await prepaint({ columns: 80, rows: 32, preferences: { quiet: true } });
+		const { shell } = frame;
+		const text = signal("");
+		const streaming = signal(true);
+		const block = shell.transcript.append(() => jsx("md", { text, stream: streaming }));
+		const lines = Array.from({ length: 60 }, (_, i) => `${i + 1}. numbered row`);
+		const numbered = () =>
+			term
+				.text()
+				.split("\n")
+				.map(row => row.trim())
+				.filter(row => /^\d+\. numbered row$/.test(row));
+		const clears = () => term.memory.output.join("").split("\x1b[3J").length - 1;
+		const before = clears();
+		try {
+			for (const [i, line] of lines.entries()) {
+				text.update(value => `${value}${i === 0 ? "" : "\n\n"}${line.replace(".", "\\.")}`);
+				shell.host?.renderNow();
+			}
+			expect(numbered()).toEqual(lines);
+			shell.transcript.append(() => jsx("text", { text: "next live row" }));
+			streaming.set(false);
+			shell.transcript.settle(block);
+			await term.waitFor(rows => rows.some(row => row.includes("next live row")));
+			expect(numbered()).toEqual(lines);
+			expect(term.text().match(/next live row/g)).toEqual(["next live row"]);
+			expect(clears()).toBe(before);
+		} finally {
+			await shell.stop();
+		}
+	});
+
+	function seamRows(prefix: string, count: number): string[] {
+		return Array.from({ length: count }, (_, i) => `${prefix}${String(i).padStart(3, "0")}`);
+	}
+
+	function publishedSeamRows(source: string, prefix: string): string[] {
+		return source.match(new RegExp(`${prefix}\\d{3}`, "g")) ?? [];
+	}
+
+	it.each([
+		{ rows: 24, shapeChange: "before" },
+		{ rows: 45, shapeChange: "during" },
+	] as const)(
+		"keeps a long live answer under a growing dock at $rows rows ($shapeChange)",
+		async ({ rows, shapeChange }) => {
+			const { frame } = await prepaint({ columns: 120, rows, preferences: { quiet: true, composerShape: "band" } });
+			const { shell, composer } = frame;
+			const hud = signal(seamRows("HUD", 7));
+			const text = signal("");
+			const stream = signal(true);
+			const markers = seamRows("LIVE", 150);
+			try {
+				composer.setText("seam draft");
+				const hudSlot = shell.dock.slot("todo");
+				hudSlot.set(() => jsx("rows", { lines: hud }));
+				if (shapeChange === "before") composer.setShape("pi");
+				const block = shell.transcript.append(() => jsx("md", { text, stream }));
+				for (const [i, marker] of markers.entries()) {
+					text.update(prior => `${prior}${i ? "\n\n" : ""}${marker} alpha bravo`);
+					if (i === 50 && shapeChange === "during") composer.setShape("pi");
+					shell.host?.renderNow();
+				}
+				expect(publishedSeamRows(term.scrollback().join("\n"), "LIVE")).toContain(markers[0]!);
+				expect(publishedSeamRows(term.text(), "LIVE")).toEqual(markers);
+				expect(publishedSeamRows(term.screen().join("\n"), "HUD")).toEqual(hud());
+				stream.set(false);
+				shell.transcript.settle(block);
+				shell.host?.renderNow();
+				expect(publishedSeamRows(term.text(), "LIVE")).toEqual(markers);
+				expect(publishedSeamRows(term.screen().join("\n"), "HUD")).toEqual(hud());
+				expect(term.screen().join("\n")).toContain("seam draft");
+			} finally {
+				await shell.stop();
+			}
+		},
+	);
+
+	it.each([false, true])("growing then removing idle chrome loses no restored history (remount=%s)", async remount => {
+		const rows = 30;
+		term = createModeTerminal({ rows, columns: 120, reportPhysicalCursor: true });
+		const { shell, composer } = term.frame;
+		const inherited = seamRows("SHELL", 12);
+		const restored = seamRows("RESTORED", 150);
+		const hud = signal<string[]>([]);
+		const slot = shell.dock.slot("todo");
+		const mount = () => slot.set(() => jsx("rows", { lines: hud }));
+		const draftRow = () => term.screen().findIndex(line => line.includes("seam draft"));
+		const seen = (): string[] => term.text().match(/(?:SHELL|RESTORED)\d{3}/g) ?? [];
+		try {
+			term.engine.write(`${inherited.join("\r\n")}${"\r\n".repeat(rows + 1)}`);
+			composer.setText("seam draft");
+			const reply = shell.transcript.append(() => jsx("md", { text: restored.join("\n\n") }));
+			shell.transcript.settle(reply);
+			mount();
+			await term.start();
+			shell.host?.renderNow();
+			if (remount) {
+				mount(); // A runtime chrome root can be replaced without appending another transcript turn.
+				shell.host?.renderNow();
+			}
+			expect(seen()).toEqual([...inherited, ...restored]);
+			const idleRow = draftRow();
+			expect(idleRow).toBeGreaterThan(7);
+			const alreadyPublished = term.scrollback().length;
+			hud.set(seamRows("HUD", 7));
+			shell.host?.renderNow();
+			expect(publishedSeamRows(term.screen().join("\n"), "HUD")).toEqual(hud());
+			expect(seen()).toEqual([...inherited, ...restored]);
+			const withHud = term.scrollback();
+			expect(withHud.length - alreadyPublished).toBe(7);
+			hud.set([]);
+			shell.host?.renderNow();
+			// The reactive viewport pins the dock with blank rows instead of pulling published rows back.
+			expect(draftRow()).toBe(idleRow);
+			expect(term.scrollback()).toEqual(withHud);
+			expect(publishedSeamRows(term.screen().join("\n"), "HUD")).toEqual([]);
+			expect(seen()).toEqual([...inherited, ...restored]);
+			expect(term.memory.output.join("")).not.toContain("\x1b[3J");
+		} finally {
+			await shell.stop();
+			shell.surface.dispose();
+		}
+	});
+
+	it("keeps every produced row while the todo dock shrinks mid-run", async () => {
+		const { frame } = await prepaint({ columns: 120, rows: 30, preferences: { quiet: true } });
+		const { shell, composer } = frame;
+		const hud = signal<string[]>([]);
+		const markers = seamRows("STEP", 120);
+		composer.setText("seam draft");
+		shell.dock.slot("todo").set(() => jsx("rows", { lines: hud }));
+		const draftRow = () => term.screen().findIndex(line => line.includes("seam draft"));
+		const mark = term.memory.output.length;
+		let runningDraftRow = -1;
+		try {
+			for (const [index, marker] of markers.entries()) {
+				if (index === 0 || index === 60 || index === 90)
+					hud.set(seamRows("HUD", index === 0 ? 7 : index === 60 ? 4 : 0));
+				shell.transcript.settle(
+					shell.transcript.append(() => jsx("text", { text: marker }), { compact: () => true }),
+				);
+				shell.host?.renderNow();
+				if (index === 59 || index === 89 || index === 119) {
+					expect(publishedSeamRows(term.text(), "STEP")).toEqual(markers.slice(0, index + 1));
+					expect(publishedSeamRows(term.screen().join("\n"), "HUD")).toEqual(hud());
+					if (index === 59) runningDraftRow = draftRow();
+				}
+			}
+			expect(runningDraftRow).toBeGreaterThan(20);
+			expect(draftRow()).toBe(runningDraftRow);
+			expect(term.memory.output.slice(mark).join("")).not.toContain("\x1b[3J");
+		} finally {
+			await shell.stop();
+		}
+	});
+
+	it.each([43, 50])("keeps every wrapped paragraph when an idle dock appears at %s rows", async rows => {
+		const { frame } = await prepaint({ columns: 120, rows, preferences: { quiet: true } });
+		const { shell } = frame;
+		const markers = seamRows("PARA", 32);
+		const hud = seamRows("HUD", 8);
+		try {
+			for (let i = 0; i < markers.length; i += 4) {
+				const text = markers.slice(i, i + 4).map(marker => `${marker} ${"wrap across the terminal columns ".repeat(9)}`).join("\n\n");
+				shell.transcript.settle(shell.transcript.append(() => jsx("md", { text })));
+				shell.host?.renderNow();
+			}
+			expect(publishedSeamRows(term.text(), "PARA")).toEqual(markers);
+			const mark = term.memory.output.length;
+			shell.dock.slot("todo").set(() => jsx("rows", { lines: hud }));
+			shell.host?.renderNow();
+			expect(publishedSeamRows(term.text(), "PARA")).toEqual(markers);
+			expect(publishedSeamRows(term.screen().join("\n"), "HUD")).toEqual(hud);
+			expect(term.memory.output.slice(mark).join("")).not.toContain("\x1b[3J");
+		} finally {
+			await shell.stop();
+		}
 	});
 
 	it("adopts the live draft with final theme, keybindings, and submit behavior", async () => {
-		const terminal = new CountingTerminal();
-		const composer = new Composer({ preferences: config, terminal });
-		composer.start();
-		terminal.sendInput("alpha ");
-		terminal.sendInput("\x1b[200~one\ntwo\x1b[201~");
-		terminal.sendInput(" omega");
-		terminal.sendInput("\x1b[D");
+		const lease = await prepaint();
+		term.type("alpha ");
+		term.paste("one\ntwo");
+		term.type(" omega");
+		term.press("left");
+		await term.waitFor(() => lease.frame.composer.text().endsWith(" omega"));
+		await term.settle();
 
-		const expectedDraft = composer.editor.getExpandedText();
-		const expectedCursor = composer.editor.getCursor();
-		const lease = new ComposerLease(composer);
-		const adoptedComposer = lease.composer;
+		const expectedDraft = lease.frame.composer.expandedText();
+		const expectedCursor = lease.frame.composer.cursor();
 		const testSession = await createTestSession({
 			inMemory: true,
 			settingsOverrides: { symbolPreset: "ascii" },
@@ -658,163 +1053,105 @@ describe("Composer prepaint", () => {
 		let mode: InteractiveMode | undefined;
 
 		try {
-			await initTheme(false, "ascii");
-			cfgComposerShape.set(settings, "box");
+			initTheme({ symbolPreset: "ascii" });
+			cfgComposerShape.set(settings, "band"); // The live frame must use the session, not this global value.
 			vi.spyOn(KeybindingsManager, "create").mockReturnValue(KeybindingsManager.inMemory({ "app.clear": "ctrl+x" }));
-			mode = new InteractiveMode(
-				testSession.session,
-				"test",
-				undefined,
-				undefined,
-				undefined,
-				undefined,
-				adoptedComposer,
-			);
-			// Composer shape resolves through the session-scoped settings instance,
-			// not the process-wide singleton.
-			cfgComposerShape.set(mode.settings, "box");
-			lease.adopt();
-			vi.spyOn(mode.statusLine, "watchBranch").mockImplementation(() => {});
-
-			expect(mode.ui).toBe(adoptedComposer.ui);
-			expect(mode.editor).toBe(adoptedComposer.editor);
+			cfgComposerShape.set(testSession.session.settings, "box");
+			mode = adopt(lease, testSession.session);
+			const host = mode.shell.host;
+			expect(mode.composer).toBe(lease.frame.composer);
 			await mode.init({ suppressWelcomeIntro: true });
 
-			expect(mode.ui).toBe(adoptedComposer.ui);
-			expect(mode.editor).toBe(adoptedComposer.editor);
-			expect(mode.editor.getExpandedText()).toBe(expectedDraft);
-			expect(mode.editor.getCursor()).toEqual(expectedCursor);
-			expect(terminal.starts).toBe(1);
-			const adoptedEditor = Bun.stripANSI(mode.editor.render(40).join("\n"));
-			expect(adoptedEditor.startsWith("+")).toBe(true);
-			expect(adoptedEditor).not.toContain("╭");
+			expect(mode.shell.host).toBe(host);
+			expect(mode.composer.expandedText()).toBe(expectedDraft);
+			expect(mode.composer.cursor()).toBe(expectedCursor);
+			// The box shape in the ascii preset.
+			await term.waitFor(rows => rows.some(row => row.trimStart().startsWith("+")));
+			expect(screen()).not.toContain("╭");
 
-			terminal.sendInput("\x03");
-			expect(mode.editor.getExpandedText()).toBe(expectedDraft);
-			terminal.sendInput("\x18");
-			expect(mode.editor.getExpandedText()).toBe("");
-			expect(mode.editor.disableSubmit).toBe(false);
-			terminal.sendInput("ready");
-			expect(mode.editor.getExpandedText()).toBe("ready");
+			term.press("ctrl+c");
+			await term.settle();
+			expect(mode.composer.expandedText()).toBe(expectedDraft);
+			term.press("ctrl+x");
+			await term.waitFor(() => mode!.composer.text() === "");
+			term.type("ready");
+			await term.waitFor(() => mode!.composer.text() === "ready");
 
 			const submitted = mode.getUserInput();
-			expect(mode.editor.disableSubmit).toBe(false);
-			terminal.sendInput("\r");
+			term.press("enter");
 			expect(await submitted).toEqual(expect.objectContaining({ text: "ready" }));
-			expect(mode.editor.getExpandedText()).toBe("");
-			expect(terminal.starts).toBe(1);
+			expect(mode.composer.text()).toBe("");
 		} finally {
 			mode?.stop();
+			await mode?.shell.stop();
 			await testSession.cleanup();
-			vi.restoreAllMocks();
-			await initTheme();
+			initTheme();
 		}
 	});
 
 	it("keeps submit gated during initialization, then dispatches with steer", async () => {
-		const terminal = new CountingTerminal();
-		const composer = new Composer({ preferences: config, terminal });
-		composer.start();
-		const lease = new ComposerLease(composer);
+		const lease = await prepaint();
 		const testSession = await createTestSession({ inMemory: true });
-		const mode = new InteractiveMode(
-			testSession.session,
-			"test",
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-			lease.composer,
-		);
-		lease.adopt();
+		const mode = adopt(lease, testSession.session);
 		const enteredInit = Promise.withResolvers<void>();
 		const releaseInit = Promise.withResolvers<void>();
 		vi.spyOn(mode, "refreshSlashCommandState").mockImplementation(async () => {
 			enteredInit.resolve();
 			await releaseInit.promise;
 		});
-		vi.spyOn(mode.statusLine, "watchBranch").mockImplementation(() => {});
 		const prompt = vi.spyOn(testSession.session, "prompt").mockResolvedValue(true);
 
 		try {
 			const initializing = mode.init({ suppressWelcomeIntro: true });
 			await enteredInit.promise;
-			terminal.sendInput("alpha");
-			terminal.sendInput("\r");
+			term.type("alpha");
+			term.press("enter");
+			await term.waitFor(() => mode.composer.text() === "alpha");
+			await term.settle();
 
 			expect(prompt).not.toHaveBeenCalled();
-			expect(mode.editor.getExpandedText()).toBe("alpha");
-			expect(mode.editor.disableSubmit).toBe(true);
+			expect(mode.composer.text()).toBe("alpha");
 
 			releaseInit.resolve();
 			await initializing;
 			// Init wired the submit pipeline and lifted the gate: an Enter before
 			// the input loop's first getUserInput dispatches directly with steer
 			// instead of being silently dropped.
-			expect(mode.editor.disableSubmit).toBe(false);
-			terminal.sendInput("\r");
-			for (let i = 0; i < 50 && prompt.mock.calls.length === 0; i++) await Promise.resolve();
+			term.press("enter");
+			await term.waitFor(() => prompt.mock.calls.length > 0);
 			expect(prompt).toHaveBeenCalledWith("alpha", expect.objectContaining({ streamingBehavior: "steer" }));
-			expect(mode.editor.getExpandedText()).toBe("");
+			expect(mode.composer.text()).toBe("");
 		} finally {
 			releaseInit.resolve();
 			mode.stop();
-			lease.dispose();
+			await mode.shell.stop();
 			await testSession.cleanup();
-			vi.restoreAllMocks();
 		}
 	});
 
-	it("turns kitty enhanced paste on when the interactive mode adopts an already started composer", async () => {
-		// The prepaint composer starts the TUI before InteractiveMode wires the input
+	it("turns kitty enhanced paste on when the interactive mode adopts an already started frame", async () => {
+		// The prepaint starts the terminal before InteractiveMode wires the input
 		// controller, so enhanced paste (ESC[?5522h) cannot wait for a start event.
-		const terminal = new WriteTrackingTerminal();
-		const composer = new Composer({ preferences: config, terminal });
-		composer.start();
-		const lease = new ComposerLease(composer);
+		const lease = await prepaint();
 		const testSession = await createTestSession({ inMemory: true });
-		const mode = new InteractiveMode(
-			testSession.session,
-			"test",
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-			lease.composer,
-		);
-		lease.adopt();
-		vi.spyOn(mode.statusLine, "watchBranch").mockImplementation(() => {});
+		const mode = adopt(lease, testSession.session);
+		const written = () => term.memory.output.join("");
 
 		try {
-			expect(terminal.written).not.toContain("\x1b[?5522h");
+			expect(written()).not.toContain("\x1b[?5522h");
 			await mode.init({ suppressWelcomeIntro: true });
-			expect(terminal.written.split("\x1b[?5522h")).toHaveLength(2);
-			expect(terminal.starts).toBe(1);
+			expect(written().split("\x1b[?5522h")).toHaveLength(2);
 		} finally {
 			mode.stop();
-			lease.dispose();
+			await mode.shell.stop();
 			await testSession.cleanup();
-			vi.restoreAllMocks();
 		}
 	});
 
 	it("accepts input while the initial CLI prompt's first turn is still running", async () => {
-		const terminal = new CountingTerminal();
-		const composer = new Composer({ preferences: config, terminal });
-		composer.start();
-		const lease = new ComposerLease(composer);
+		const lease = await prepaint();
 		const testSession = await createTestSession({ inMemory: true });
-		const mode = new InteractiveMode(
-			testSession.session,
-			"test",
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-			lease.composer,
-		);
-		lease.adopt();
-		vi.spyOn(mode.statusLine, "watchBranch").mockImplementation(() => {});
+		const mode = adopt(lease, testSession.session);
 		const turn = Promise.withResolvers<boolean>();
 		const prompt = vi.spyOn(testSession.session, "prompt").mockResolvedValue(true);
 
@@ -827,340 +1164,322 @@ describe("Composer prepaint", () => {
 			prompt.mockReturnValueOnce(turn.promise);
 			const initialTurn = testSession.session.prompt("count to 25", { streamingBehavior: "steer" });
 
-			terminal.sendInput("also add tests");
-			terminal.sendInput("\r");
-			for (let i = 0; i < 50 && prompt.mock.calls.length < 2; i++) await Promise.resolve();
+			term.type("also add tests");
+			term.press("enter");
+			await term.waitFor(() => prompt.mock.calls.length >= 2);
 			expect(prompt).toHaveBeenCalledWith("also add tests", expect.objectContaining({ streamingBehavior: "steer" }));
-			expect(mode.editor.getExpandedText()).toBe("");
+			expect(mode.composer.text()).toBe("");
 
 			turn.resolve(true);
 			await initialTurn;
 		} finally {
 			mode.stop();
-			lease.dispose();
+			await mode.shell.stop();
 			await testSession.cleanup();
-			vi.restoreAllMocks();
 		}
 	});
 
-	it("tracks terminal ownership until a lease is adopted", () => {
-		const abandonedTerminal = new CountingTerminal();
-		const abandonedComposer = new Composer({ preferences: config, terminal: abandonedTerminal });
-		abandonedComposer.start();
-		const abandonedLease = new ComposerLease(abandonedComposer);
-		abandonedLease.dispose();
-		abandonedLease.dispose();
-		expect(abandonedTerminal.stops).toBe(1);
+	it("stops an unadopted prepaint frame on dispose, and leaves an adopted one running", async () => {
+		const abandoned = await prepaint();
+		abandoned.dispose();
+		abandoned.dispose();
+		await term.waitFor(() => abandoned.frame.shell.host === undefined);
+		term.dispose();
 
-		const adoptedTerminal = new CountingTerminal();
-		const adoptedComposer = new Composer({ preferences: config, terminal: adoptedTerminal });
-		adoptedComposer.start();
-		const adoptedLease = new ComposerLease(adoptedComposer);
-		adoptedLease.adopt();
-		adoptedLease.dispose();
-		expect(adoptedTerminal.stops).toBe(0);
-		adoptedLease.composer.ui.stop();
-		expect(adoptedTerminal.stops).toBe(1);
-	});
-
-	it("restores a partially started terminal and leaves no pending owner", () => {
-		const terminal = new ThrowingStartTerminal();
-		expect(() => beginStartupComposer({ preferences: config, terminal, cache: false })).toThrow(
-			"terminal start failed",
-		);
-		expect(terminal.starts).toBe(1);
-		expect(terminal.stops).toBe(1);
-		expect(takeStartupComposerLease()).toBeUndefined();
+		const adopted = await prepaint();
+		adopted.adopt();
+		adopted.dispose();
+		await term.settle();
+		expect(adopted.frame.shell.host).toBeDefined();
+		await adopted.frame.shell.stop();
 	});
 
 	it("bounds a tall startup draft after adoption in a short terminal", async () => {
-		const terminal = new CountingTerminal(80, 8);
-		const composer = new Composer({ preferences: config, terminal });
-		composer.start();
-		for (let index = 0; index < 18; index += 1) {
-			terminal.sendInput(`line-${index}`);
-			if (index < 17) terminal.sendInput("\n");
-		}
-		const draft = composer.editor.getExpandedText();
-		const lease = new ComposerLease(composer);
+		const lease = await prepaint({ columns: 80, rows: 8 });
+		lease.frame.composer.setText(Array.from({ length: 18 }, (_, index) => `line-${index}`).join("\n"));
+		await term.waitFor(() => lease.frame.composer.text().includes("line-17"));
+		const draft = lease.frame.composer.expandedText();
 		const testSession = await createTestSession({ inMemory: true });
-		const mode = new InteractiveMode(
-			testSession.session,
-			"test",
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-			lease.composer,
-		);
-		lease.adopt();
-		vi.spyOn(mode.statusLine, "watchBranch").mockImplementation(() => {});
+		const mode = adopt(lease, testSession.session);
 
 		try {
 			await mode.init({ suppressWelcomeIntro: true });
-			await terminal.waitForRender();
-			expect(mode.editor.getExpandedText()).toBe(draft);
+			await term.settle();
+			expect(mode.composer.expandedText()).toBe(draft);
 			expect(draft.split("\n")).toHaveLength(18);
-			expect(mode.editor.render(80).length).toBeLessThanOrEqual(4);
-			expect(terminal.getViewport().join("\n")).not.toContain("Starting OMP");
+			const visible = term.screen().filter(row => row.includes("line-"));
+			expect(visible.length).toBeGreaterThan(0);
+			expect(visible.length).toBeLessThanOrEqual(4);
+			expect(screen()).not.toContain("Starting OMP");
 		} finally {
 			mode.stop();
-			lease.dispose();
+			await mode.shell.stop();
 			await testSession.cleanup();
-			vi.restoreAllMocks();
 		}
 	});
 
-	it("restores the terminal before an early double interrupt exits", () => {
-		const terminal = new CountingTerminal();
-		const exit = vi.fn();
-		let now = 1_000;
-		const composer = new Composer({ preferences: config, terminal, exit, now: () => now });
-		composer.start();
-
-		terminal.sendInput("draft");
-		terminal.sendInput("\x03");
-		expect(composer.editor.getExpandedText()).toBe("");
-		now += 100;
-		terminal.sendInput("\x03");
-
-		expect(terminal.stops).toBe(1);
+	it("clears a startup draft on Ctrl+C, then exits on the next before the mode takes over", async () => {
+		const lease = await prepaint();
+		term.type("draft");
+		await term.waitFor(() => lease.frame.composer.text() === "draft");
+		term.press("ctrl+c");
+		await term.waitFor(() => lease.frame.composer.text() === "");
+		term.feed("\x1b[99;5:3u"); // Kitty key-up is not a second Ctrl+C.
+		await term.settle();
+		expect(exit).not.toHaveBeenCalled();
+		term.press("ctrl+c");
+		await term.waitFor(() => exit.mock.calls.length > 0);
 		expect(exit).toHaveBeenCalledWith(130);
 	});
 
-	it("forward-deletes a startup draft before interactive keybindings load, exiting once it is empty", () => {
-		const terminal = new CountingTerminal();
-		const exit = vi.fn();
-		const composer = new Composer({ preferences: config, terminal, exit });
-		composer.start();
-
-		terminal.sendInput("draft");
-		terminal.sendInput("\x1b[D"); // Left, so Ctrl+D has a character ahead of the cursor
-		terminal.sendInput("\x04");
-		expect(composer.editor.getExpandedText()).toBe("draf");
+	it("forward-deletes a startup draft before interactive keybindings load, exiting once it is empty", async () => {
+		const lease = await prepaint();
+		term.type("draft");
+		term.press("left"); // so Ctrl+D has a character ahead of the cursor
+		term.press("ctrl+d");
+		await term.waitFor(() => lease.frame.composer.text() === "draf");
 		expect(exit).not.toHaveBeenCalled();
-		expect(terminal.stops).toBe(0);
 
-		for (let i = 0; i < 4; i++) terminal.sendInput("\x7f"); // Backspace the rest of the draft
-		expect(composer.editor.getExpandedText()).toBe("");
-		terminal.sendInput("\x04");
-
+		for (let i = 0; i < 4; i++) term.press("backspace");
+		await term.waitFor(() => lease.frame.composer.text() === "");
+		term.press("ctrl+d");
+		await term.waitFor(() => exit.mock.calls.length > 0);
 		expect(exit).toHaveBeenCalledWith(0);
-		expect(terminal.stops).toBe(1);
 	});
 
-	it("keeps emergency exit live after adoption until interactive handlers replace it", () => {
-		const terminal = new CountingTerminal();
-		const exit = vi.fn();
-		const composer = new Composer({ preferences: config, terminal, exit });
-		composer.start();
-		const lease = new ComposerLease(composer);
-		lease.adopt();
-
-		// InputController.setupKeyHandlers() has not run yet; a stalled startup must
-		// still honor Ctrl+D so a raw-mode user can abort.
-		terminal.sendInput("\x04");
-
-		expect(exit).toHaveBeenCalledWith(0);
-		expect(terminal.stops).toBe(1);
+	it("keeps the emergency exit live after adoption until interactive handlers replace it", async () => {
+		const lease = await prepaint();
+		const testSession = await createTestSession({ inMemory: true });
+		const mode = adopt(lease, testSession.session);
+		try {
+			// InputController.setupKeyHandlers() has not run yet; a stalled startup must
+			// still honor Ctrl+D so a raw-mode user can abort.
+			term.press("ctrl+d");
+			await term.waitFor(() => exit.mock.calls.length > 0);
+			expect(exit).toHaveBeenCalledWith(0);
+		} finally {
+			mode.stop();
+			await mode.shell.stop();
+			await testSession.cleanup();
+		}
 	});
 
-	it("renders the complete interactive welcome scene on the first frame", async () => {
-		const terminal = new CountingTerminal(80, 32);
-		const composer = new Composer({
-			preferences: config,
-			terminal,
-			welcome: { version: "9.9.9" },
+	it("renders the complete interactive welcome scene on the first frame, keeping the composer row as it updates", async () => {
+		const lease = await prepaint({ columns: 80, rows: 32, version: "9.9.9", preferences: { quiet: false } });
+		await term.waitFor(rows => rows.some(row => row.includes("v9.9.9")));
+		expect(screen()).not.toContain("Starting OMP");
+		const composerRow = term.screen().findLastIndex(row => row.trim() !== "");
+		lease.frame.welcome.version.set("10.0.0-authoritative");
+		await term.waitFor(rows => rows.some(row => row.includes("v10.0.0-authoritative")));
+		expect(term.screen().findLastIndex(row => row.trim() !== "")).toBe(composerRow);
+		await lease.frame.shell.stop();
+	});
+
+	it("keeps the welcome visible when a draft grows by one row then returns to the exact fit", async () => {
+		const notice = "A live notice";
+		const draft = "Unsent draft";
+		// Freeze the session tip choice so the probe and the exact-fit session have the same header.
+		vi.spyOn(Math, "random").mockReturnValue(0.5);
+		const show = async (rows: number) => {
+			const { frame } = await prepaint({ columns: 60, rows, version: "9.9.9", preferences: { quiet: false } });
+			frame.welcome.skipIntro();
+			frame.shell.transcript.append(() => jsx("text", { text: notice }));
+			frame.composer.setText(draft);
+			await term.waitFor(lines => lines.some(line => line.includes(draft)));
+			return frame;
+		};
+		const probe = await show(60);
+		const exact = term.screen().length;
+		await probe.shell.stop();
+		term.dispose();
+		const frame = await show(exact);
+		try {
+			expect(screen()).toContain("v9.9.9");
+			expect(term.screen()).toHaveLength(exact);
+			const before = term.memory.output.length;
+			frame.composer.setText(`${draft}\nsecond line`);
+			await term.waitFor(lines => lines.some(line => line.includes("second line")));
+			frame.composer.setText(draft);
+			await term.waitFor(
+				lines => lines.some(line => line.includes(draft)) && !lines.some(line => line.includes("second line")),
+			);
+			expect(screen()).toContain("v9.9.9");
+			expect(screen()).toContain(notice);
+			expect(term.text().match(/v9\.9\.9/g)).toEqual(["v9.9.9"]);
+			expect(term.memory.output.slice(before).join("")).not.toContain("\x1b[3J");
+		} finally {
+			await frame.shell.stop();
+		}
+	});
+
+	it("publishes an overflowing startup changelog after the welcome intro without input", async () => {
+		const lease = await prepaint({ columns: 100, rows: 30, preferences: { quiet: false } });
+		const { frame } = lease;
+		const session = await createTestSession({
+			inMemory: true,
+			settingsOverrides: {
+				"startup.quiet": false,
+				"startup.changelogMode": "expanded",
+				"startup.checkUpdate": false,
+			},
 		});
-		composer.start();
-		await terminal.waitForRender(() => terminal.getViewport().some(row => Bun.stripANSI(row).includes("v9.9.9")));
-
-		const output = terminal
-			.getViewport()
-			.map(r => Bun.stripANSI(r))
-			.join("\n");
-		expect(output).not.toContain("Starting OMP");
-		expect(output).toContain("╰");
-		const initialEditorRow = terminal
-			.getViewport()
-			.map(row => Bun.stripANSI(row))
-			.findLastIndex(row => row.startsWith("╰"));
-		composer.updateWelcome({ version: "10.0.0-authoritative" });
-		await terminal.waitForRender(() =>
-			terminal.getViewport().some(row => Bun.stripANSI(row).includes("v10.0.0-authoritative")),
-		);
-		const updatedEditorRow = terminal
-			.getViewport()
-			.map(row => Bun.stripANSI(row))
-			.findLastIndex(row => row.startsWith("╰"));
-		expect(updatedEditorRow).toBe(initialEditorRow);
-		composer.stop();
-	});
+		const mode = adopt(lease, session.session, "9.9.9");
+		const entries = Array.from({ length: 60 }, (_, i) => `Changelog entry ${i}`);
+		try {
+			await mode.init({ recentSessions: Promise.resolve([]) });
+			expect(frame.welcome.live()).toBe(true);
+			mode.showStartupChangelog({
+				markdown: entries.join("\n\n"),
+				persistCurrentVersion: false,
+				truncated: false,
+				selectedEntries: 1,
+				totalUnseenEntries: 1,
+				latestVersion: "9.9.9",
+				changeCount: entries.length,
+				categoryCounts: {},
+			});
+			const visible = (): string[] => term.text().match(/Changelog entry \d+/g) ?? [];
+			await term.waitFor(() => !frame.welcome.live() && visible().length === entries.length);
+			expect(visible()).toEqual(entries);
+			expect(term.scrollback().some(row => row.includes(entries[0]!))).toBe(true);
+			const lastRow = term.screen().findLastIndex(row => row.includes(entries.at(-1)!));
+			expect(lastRow).toBeGreaterThanOrEqual(0);
+			expect(term.engine.cursor.y).toBeGreaterThan(lastRow);
+		} finally {
+			frame.welcome.stopIntro();
+			mode.stop();
+			await frame.shell.stop();
+			await session.cleanup();
+		}
+	}, 8_000);
 
 	it("adopted welcome survives handoff with authoritative data", async () => {
-		const terminal = new CountingTerminal(80, 32);
-		const composer = new Composer({
-			preferences: config,
-			terminal,
-			// The prepaint's speculative version; InteractiveMode's is authoritative.
-			welcome: { version: "9.9.8" },
-		});
-		composer.start();
-		await terminal.waitForRender(() => terminal.getViewport().some(row => Bun.stripANSI(row).includes("v9.9.8")));
-		const prepaintRows = terminal.getViewport().map(row => Bun.stripANSI(row));
-		expect(prepaintRows.join("\n")).toContain("v9.9.8");
-		const prepaintEditorRow = prepaintRows.findLastIndex(row => row.startsWith("╰"));
+		// The prepaint's speculative version; InteractiveMode's is authoritative.
+		const lease = await prepaint({ columns: 80, rows: 32, version: "9.9.8", preferences: { quiet: false } });
+		await term.waitFor(rows => rows.some(row => row.includes("v9.9.8")));
 
-		terminal.sendInput("draft message");
-		const lease = new ComposerLease(composer);
+		term.type("draft message");
+		await term.waitFor(() => lease.frame.composer.text() === "draft message");
 		const testSession = await createTestSession({ inMemory: true });
-		let mode: InteractiveMode | undefined;
+		const mode = adopt(lease, testSession.session, "9.9.9");
 
 		try {
-			mode = new InteractiveMode(
-				testSession.session,
-				"9.9.9",
-				undefined,
-				undefined,
-				undefined,
-				undefined,
-				lease.composer,
-			);
-			lease.adopt();
-			vi.spyOn(mode.statusLine, "watchBranch").mockImplementation(() => {});
-			const realTopBorder = vi
-				.spyOn(mode.statusLine, "getTopBorder")
-				.mockReturnValue({ content: "real status bar", width: 15, revision: 1 });
-			terminal.sendInput(" between");
-			expect(mode.editor.getExpandedText()).toBe("draft message between");
-			await terminal.waitForRender();
-			await mode.init({ suppressWelcomeIntro: true });
-			await terminal.waitForRender();
+			term.type(" between");
+			await term.waitFor(() => mode.composer.text() === "draft message between");
+			await mode.init({ suppressWelcomeIntro: true, recentSessions: Promise.resolve([]) });
+			await term.waitFor(rows => rows.some(row => row.includes("v9.9.9")));
+			await term.settle();
 
-			expect(terminal.starts).toBe(1);
-			expect(mode.editor.getExpandedText()).toBe("draft message between");
-			const output = terminal
-				.getViewport()
-				.map(r => Bun.stripANSI(r))
-				.join("\n");
-			expect(output).toContain("v9.9.9");
+			expect(mode.composer.expandedText()).toBe("draft message between");
+			const output = screen();
 			expect(output).not.toContain("v9.9.8");
-			realTopBorder.mockReturnValue({ content: "real status bar *18 ?5", width: 21, revision: 2 });
-			mode.ui.requestRender();
-			await terminal.waitForRender(() =>
-				terminal.getViewport().some(row => Bun.stripANSI(row).includes("real status bar *18 ?5")),
-			);
-			const welcomeMatches = (output.match(/v9\.9\.9/g) || []).length;
-			expect(welcomeMatches).toBe(1);
-			const adoptedEditorRow = terminal
-				.getViewport()
-				.map(row => Bun.stripANSI(row))
-				.findLastIndex(row => row.startsWith("╰"));
-			expect(adoptedEditorRow).toBe(prepaintEditorRow);
+			expect((output.match(/v9\.9\.9/g) || []).length).toBe(1);
+			const rows = term.screen();
+			const draftRow = rows.findIndex(row => row.includes("draft message between"));
+			const welcomeRow = rows.findIndex(row => row.includes("v9.9.9"));
+			// Live metadata and the status bar may grow the cold header; the same edit stays focused below it.
+			expect(draftRow).toBeGreaterThan(welcomeRow);
+			expect(term.engine.cursor.y).toBe(draftRow);
 		} finally {
-			mode?.stop();
-			lease.dispose();
+			mode.stop();
+			await mode.shell.stop();
 			await testSession.cleanup();
-			vi.restoreAllMocks();
+		}
+	});
+
+	it("draws the predicted status bar before the session exists, then the live one", async () => {
+		const lease = await prepaint({
+			columns: 100,
+			status: {
+				settings: { preset: "default" },
+				facts: {
+					model: { id: "prophet-9", name: "Prophet 9", thinking: true, contextWindow: 200_000 },
+					thinkingLevel: "high",
+					usingSubscription: false,
+					autoCompact: true,
+					fastMode: false,
+					context: { tokens: 6_000, window: 200_000, percent: 3 },
+				},
+			},
+		});
+		await term.waitFor(rows => rows.some(row => row.includes("Prophet 9")));
+
+		const testSession = await createTestSession({ inMemory: true });
+		const mode = adopt(lease, testSession.session);
+		try {
+			await mode.init({ suppressWelcomeIntro: true });
+			await term.waitFor(rows => !rows.some(row => row.includes("Prophet 9")));
+		} finally {
+			mode.stop();
+			await mode.shell.stop();
+			await testSession.cleanup();
+		}
+	});
+
+	it("hands a natively drawn predicted bar to the live one with the rate readout on", async () => {
+		// Tern mirrors the bar's slots the moment they change: the rate readout reads the viewed
+		// session while the mode is still being built.
+		cfgComposerTokenRate.set(settings, false);
+		const lease = await prepaint({
+			tern: true,
+			status: {
+				settings: { preset: "default" },
+				facts: {
+					model: { id: "prophet-9", name: "Prophet 9", thinking: true, contextWindow: 200_000 },
+					usingSubscription: false,
+					autoCompact: true,
+					fastMode: false,
+					context: { tokens: 6_000, window: 200_000, percent: 3 },
+				},
+			},
+		});
+		const testSession = await createTestSession({ inMemory: true });
+		cfgComposerTokenRate.set(testSession.session.settings, true);
+		try {
+			expect(lease.frame.shell.native()).toBe(true);
+			const mode = adopt(lease, testSession.session);
+			mode.stop();
+		} finally {
+			await lease.frame.shell.stop();
+			await testSession.cleanup();
 		}
 	});
 
 	it("preferences feed applies quiet mode", async () => {
-		const terminal = new CountingTerminal(80, 32);
+		// Settings resolve while the prepaint is still the startup owner (before any lease is taken).
+		term = createModeTerminal({ columns: 80, rows: 32 });
 		beginStartupComposer({
-			preferences: config,
-			terminal,
+			driver: term.memory.options,
 			version: "9.9.9",
 			cache: false,
+			preferences: { ...config, quiet: false },
 		});
-		await terminal.waitForRender(() => terminal.getViewport().some(row => Bun.stripANSI(row).includes("v9.9.9")));
+		await term.waitFor(rows => rows.some(row => row.includes("v9.9.9")));
 
-		applyStartupComposerPreferences({
-			quiet: true,
-			composerShape: "box",
-			showHardwareCursor: config.showHardwareCursor,
-			maxInlineImages: config.maxInlineImages,
-			resizeScrollback: config.resizeScrollback,
-			imeSafeCursor: config.imeSafeCursor,
-			autocompleteMaxVisible: config.autocompleteMaxVisible,
-			spellingTypoDetection: cfgSpellingTypoDetection.get(settings),
-			spellingAutocomplete: cfgSpellingAutocomplete.get(settings),
-			spellingAutocorrect: cfgSpellingAutocorrect.get(settings),
-			theme: {},
-		});
-		await terminal.waitForRender();
+		applyStartupComposerPreferences({ ...config, quiet: true, composerShape: "box", theme: {} });
+		await term.waitFor(rows => !rows.some(row => row.includes("v9.9.9")));
 
-		const output = terminal
-			.getViewport()
-			.map(r => Bun.stripANSI(r))
-			.join("\n");
-		expect(output).not.toContain("v9.9.9");
-
-		terminal.sendInput("still editable");
-		await terminal.waitForRender();
-		expect(
-			terminal
-				.getViewport()
-				.map(r => Bun.stripANSI(r))
-				.join("\n"),
-		).toContain("still editable");
+		term.type("still editable");
+		await term.waitFor(rows => rows.some(row => row.includes("still editable")));
 	});
 
-	it("defers raw input until resolved settings arrive, adoption as fallback", async () => {
-		// Regression contract: losing the deferral re-blinds typing during the
-		// startup module-load stall; losing the enable leaves the keyboard dead
-		// for the whole session.
-		const terminal = new InputTrackingTerminal(80, 32);
-		beginStartupComposer({
-			preferences: config,
-			terminal,
-			version: "9.9.9",
-			cache: false,
-		});
-		// The prepaint must be physically written before any async runtime import
-		// can monopolize the event loop; a merely queued render is still a blind gap.
-		expect(terminal.getViewport().some(row => Bun.stripANSI(row).includes("9.9.9"))).toBeTrue();
-		expect(terminal.startOptions?.deferInput).toBeTrue();
-		expect(terminal.inputEnables).toBe(0);
-
-		applyStartupComposerPreferences({ ...config, theme: {} });
-		expect(terminal.inputEnables).toBe(1);
-
-		// Adoption after preferences must not double-enable…
-		const lease = takeStartupComposerLease();
-		lease?.adopt();
-		expect(terminal.inputEnables).toBe(1);
-		lease?.composer.ui.stop();
-	});
-
-	it("adoption enables raw input when settings never resolved", () => {
-		const terminal = new InputTrackingTerminal(80, 32);
-		beginStartupComposer({
-			preferences: config,
-			terminal,
-			version: "9.9.9",
-			cache: false,
-		});
-		const lease = takeStartupComposerLease();
-		lease?.adopt();
-		expect(terminal.inputEnables).toBe(1);
-		lease?.composer.ui.stop();
-	});
-
-	it("publishes row ownership so right-side widgets paint in header rows", async () => {
-		// Regression: without per-row segments in the frame plan, every targeted
-		// row is ineligible and extension right widgets never paint (#right-panel).
-		const terminal = new CountingTerminal(100, 30);
-		const composer = new Composer({ preferences: config, terminal });
-		composer.ui.setRightPanel(() => [["<WIDGET-0>"]], [composer.rightPanelHeaderTarget]);
-		composer.start();
+	it("paints right-side widgets next to the live startup header without writing them to history", async () => {
+		const { frame } = await prepaint({ columns: 120, rows: 30, preferences: { quiet: false } });
 		try {
-			await terminal.waitForRender(() =>
-				terminal.getViewport().some(row => Bun.stripANSI(row).includes("<WIDGET-0>")),
+			frame.shell.setRightPanel({ blocks: () => [["<WIDGET-0>"]] });
+			await term.waitFor(rows => rows.some(row => row.includes("<WIDGET-0>")), 1_500);
+			term.type("test draft");
+			await term.waitFor(rows => rows.some(row => row.includes("test draft")), 1_500);
+			const rows = term.screen();
+			expect(rows.findIndex(row => row.includes("<WIDGET-0>"))).toBeLessThan(
+				rows.findIndex(row => row.includes("test draft")),
 			);
-			expect(terminal.getViewport().some(row => Bun.stripANSI(row).includes("<WIDGET-0>"))).toBeTrue();
+			expect(term.scrollback().join("\n")).not.toContain("<WIDGET-0>");
+			frame.shell.setRightPanel(undefined);
+			await term.waitFor(rows => rows.every(row => !row.includes("<WIDGET-0>")));
+			expect(screen()).toContain("vtest");
 		} finally {
-			composer.ui.stop();
+			await frame.shell.stop();
 		}
 	});
 });

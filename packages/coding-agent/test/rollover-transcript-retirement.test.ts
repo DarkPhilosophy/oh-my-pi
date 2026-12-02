@@ -2,9 +2,8 @@
 import { afterEach, beforeEach, expect, it, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockHandler } from "@oh-my-pi/pi-ai/providers/mock";
-import { Composer } from "@oh-my-pi/pi-tui/prompt/composer";
+import { isSettled } from "@oh-my-pi/pi-tui/surface";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { VirtualTerminal } from "../../tui/test/virtual-terminal";
 import { ModelRegistry } from "../src/config/model-registry";
 import { resetSettingsForTest, Settings } from "../src/config/settings";
 import { InteractiveMode } from "../src/modes/interactive-mode";
@@ -17,11 +16,12 @@ import { ContextNotesTool, NewContextTool } from "../src/tools/context-notes";
 import { GrepTool } from "../src/tools/grep";
 import { ReadTool } from "../src/tools/read";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
 
 let directory: TempDir;
 let session: AgentSession;
 let mode: InteractiveMode;
-let terminal: VirtualTerminal;
+let terminal: ModeTerminal;
 const authStorage = createInMemoryAuthStorage();
 authStorage.keys.setRuntime("mock", "test-key");
 
@@ -66,10 +66,8 @@ async function start(responses: MockHandler[]): Promise<Tool[]> {
 		builtInToolNames: BUILTIN_TOOL_NAMES,
 	});
 	await session.setActiveToolsByName(tools.map(tool => tool.name));
-	terminal = new VirtualTerminal(110, 20, 10_000);
-	const composer = new Composer({ terminal, preferences: { quiet: true } });
-	mode = new InteractiveMode(session, "test", () => {}, undefined, undefined, undefined, composer);
-	vi.spyOn(mode.statusLine, "watchBranch").mockImplementation(() => {});
+	terminal = createModeTerminal({ columns: 110, rows: 20, settings });
+	mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, terminal.frame);
 	await mode.init({ suppressWelcomeIntro: true });
 	return tools;
 }
@@ -84,16 +82,16 @@ beforeEach(async () => {
 afterEach(async () => {
 	await session?.abort();
 	mode?.stop();
+	await mode?.shell.stop();
+	terminal?.dispose();
 	await session?.dispose();
 	await directory?.remove();
 	vi.restoreAllMocks();
 	resetSettingsForTest();
 });
 
-function unfinalized(): string[] {
-	return mode.chatContainer.children
-		.filter(child => (child as { isTranscriptBlockFinalized?(): boolean }).isTranscriptBlockFinalized?.() === false)
-		.map(child => child.constructor.name);
+function unfinalized(): number {
+	return mode.shell.transcript.blocks().filter(block => !isSettled(block.node)).length;
 }
 
 const FILE_NAME = "after-rollover.txt";
@@ -165,30 +163,22 @@ it.each([...LAG_POINTS])(
 		try {
 			if (lagPoint === "mid-tool") {
 				await grepStarted.promise;
-				await settle();
+				await terminal.settle();
 				grepRelease.resolve();
 			}
 			await finalReached.promise;
-			await settle();
-			const screen = terminal
-				.getScrollBuffer()
-				.map(row => Bun.stripANSI(row))
-				.join("\n");
-			expect(screen.split("Grep: AFTER_ROLLOVER_ROW_").length - 1).toBe(1);
-			expect(unfinalized()).toEqual([]);
+			await terminal.settle();
+			expect(terminal.text().match(/Grep:.*AFTER_ROLLOVER_ROW_/g)).toHaveLength(1);
+			expect(unfinalized()).toBe(0);
 		} finally {
 			grepRelease.resolve();
 			finalRelease.resolve();
 			await running;
 			await session.waitForIdle();
+			await terminal.settle();
 		}
+		expect(terminal.text().match(/Grep:.*AFTER_ROLLOVER_ROW_/g)).toHaveLength(1);
+		expect(terminal.text()).toContain("FINAL_REPLY");
 	},
 	30_000,
 );
-
-async function settle(): Promise<void> {
-	for (let pass = 0; pass < 5; pass++) {
-		await terminal.waitForRender();
-		await Bun.sleep(20);
-	}
-}

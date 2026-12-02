@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Images that exceed the terminal image budget keep their text labels when the transcript scrolls into history.
 - Bash cards distinguish a background handoff from a successful command exit.
 - Bash uses the same themed background and border for the command and its output, with execution status on the Output separator.
 - Stacked tool frames keep their junction aligned with the command border even when the Output label needs more room.
@@ -3250,3 +3251,12 @@ Older entries are archived in [packages/tui/CHANGELOG.md@bdbb5c920f69](https://g
 Older entries are archived in [packages/tui/CHANGELOG.md@7049d1b1afeb](https://github.com/can1357/oh-my-pi/blob/7049d1b1afeb8e421e7f9fba5c1dcebd7c382232/packages/tui/CHANGELOG.md).
 Older entries are archived in [packages/tui/CHANGELOG.md@89a034e2c7df](https://github.com/can1357/oh-my-pi/blob/89a034e2c7dfe2e55f68ce21eb86e6b9c905faf9/packages/tui/CHANGELOG.md).
 Older entries are archived in [packages/tui/CHANGELOG.md@a95c0a0773af](https://github.com/can1357/oh-my-pi/blob/a95c0a0773afdfdc7f1f40ef21e79af46c86c11e/packages/tui/CHANGELOG.md).
+- Added `@oh-my-pi/pi-tui`, the terminal UI that replaces `@oh-my-pi/pi-tui`: one tree of Tern Surface Protocol nodes drawn natively by Tern and as terminal rows elsewhere, with signals and a compiler-free JSX runtime, role-based painters and widgets, a terminal driver (input, capabilities, multiplexers, images, resize policies, notifications), Markdown and text utilities, themes, and test utilities (`testing/terminal`, `testing/cells`)
+
+### Fixed
+
+- Cmd+A highlights the full text of editors and inputs when the terminal forwards the shortcut. Typing, deleting or pasting replaces the selected range.
+- Native overlays follow the field they are anchored to, including when the field moves or shares its local key with another field.
+- Native menu and tree toggles now reach the intended control or branch. Clicking behind an explicitly modal sheet no longer moves keyboard focus out of it.
+- In terminal rows, modal sheets block clicks into the screen behind them. Inline clicks and hover follow the visible content after scrolling, and closing a fullscreen view restores the previous mouse setting.
+- Returning to the shell after a native session no longer leaves terminal replies in the shell prompt, including after a fatal error.

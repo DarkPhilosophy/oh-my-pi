@@ -1,22 +1,15 @@
-import { afterEach, describe, expect, it } from "bun:test";
-import { stripVTControlCharacters } from "node:util";
-import { Markdown, renderInlineMarkdown } from "../src/components/markdown";
-import { setTerminalTextSizing, TERMINAL } from "../src/terminal-capabilities";
-import { defaultMarkdownTheme } from "./test-themes.js";
+import { describe, expect, it } from "bun:test";
+import { renderMarkdown } from "../src/text/markdown";
+import { loadThemeSync } from "../src/theme";
 
-const originalTrueColor = TERMINAL.trueColor;
-const originalTextSizing = TERMINAL.textSizing;
+const theme = loadThemeSync("dark");
 
-afterEach(() => {
-	Object.assign(TERMINAL, { trueColor: originalTrueColor });
-	setTerminalTextSizing(originalTextSizing);
-});
+const render = (source: string, width = 100): string[] => renderMarkdown(source, width, { theme });
 
 /** Render markdown and return non-empty, ANSI-stripped, right-trimmed lines. */
 function renderLines(md: string, width = 100): string[] {
-	return new Markdown(md, 0, 0, defaultMarkdownTheme)
-		.render(width)
-		.map(line => stripVTControlCharacters(line).replace(/\s+$/, ""))
+	return render(md, width)
+		.map(line => Bun.stripANSI(line).trimEnd())
 		.filter(line => line !== "");
 }
 
@@ -84,15 +77,13 @@ describe("Markdown math rendering", () => {
 		expect(line).toBe("it costs $5 and $10 total");
 	});
 
-	it("renderInlineMarkdown converts inline math", () => {
-		const out = stripVTControlCharacters(renderInlineMarkdown("energy $E=mc^2$ here", defaultMarkdownTheme));
-		expect(out).toBe("energy E=mc² here");
+	it("stops a math span only at an unescaped closing delimiter", () => {
+		expect(renderLines(String.raw`prose \(x \\) y\) end`)).toEqual(["prose x  ) y end"]);
+		expect(renderLines(String.raw`$$a \$$ + x^2$$`)).toEqual(["a $$ + x²"]);
 	});
 
-	it("renderInlineMarkdown handles a top-level display math token", () => {
-		// A bare $$…$$ becomes a top-level `math` token; it must not leak raw LaTeX.
-		const out = stripVTControlCharacters(renderInlineMarkdown("$$E = mc^2$$", defaultMarkdownTheme));
-		expect(out).toBe("E = mc²");
+	it("keeps a display span inline when it shares a paragraph with prose", () => {
+		expect(renderLines(String.raw`Here $$\frac{a+b}{c}$$, done.`)).toEqual(["Here (a+b)/c, done."]);
 	});
 
 	it("stacks a display $$…$$ fraction across multiple lines", () => {
@@ -113,12 +104,28 @@ describe("Markdown math rendering", () => {
 		expect(lines[barRow + 1]).toContain("c");
 	});
 
+	it("lays out bare right-braced cases as a grid", () => {
+		const cases = renderLines(String.raw`\begin{drcases} a & x \\ b & y \end{drcases}`);
+		expect(cases.map(line => line.at(-1))).toEqual(["⎫", "⎬", "⎭"]);
+		expect(cases[0]).toContain("a");
+		expect(cases[2]).toContain("b");
+	});
+
+	it("omits a column count without swallowing a row that omits it", () => {
+		for (const source of [
+			String.raw`\begin{alignedat}{2} x &= a \\ y &= b \end{alignedat}`,
+			String.raw`\begin{gatheredat} x &= a \\ y &= b \end{gatheredat}`,
+		]) {
+			expect(renderLines(source)).toEqual(["x = a", "y = b"]);
+		}
+	});
+
 	it("preserves ANSI styles through Markdown math wrappers", () => {
-		Object.assign(TERMINAL, { trueColor: true });
+		// Foreground and font controls must survive the inline and display layouts.
 		const markdown = String.raw`$\boxed{\textcolor{red}{x}}+y_{\textit{word}}+\textcolor{red}{\sqrt[n]{x}}$
 
 $$\textbf{\frac{a}{b}}$$`;
-		const rendered = new Markdown(markdown, 0, 0, defaultMarkdownTheme).render(100).join("\n");
+		const rendered = render(markdown).join("\n");
 		const red = Bun.color("#ff0000", "ansi-16m") ?? "";
 
 		expect(rendered).toContain(`[${red}x\x1b[39m]`);
@@ -129,12 +136,10 @@ $$\textbf{\frac{a}{b}}$$`;
 	});
 
 	it("sized headings draw the same bytes for styled and plain inline math", () => {
-		Object.assign(TERMINAL, { trueColor: true });
-		setTerminalTextSizing(true);
-		const plain = new Markdown("# x", 0, 0, defaultMarkdownTheme).render(100).join("\n");
-		const styled = new Markdown(String.raw`# $\textcolor{red}{x}$`, 0, 0, defaultMarkdownTheme)
-			.render(100)
-			.join("\n");
+		const sized = (source: string) => renderMarkdown(source, 100, { theme, textSizing: true }).join("\n");
+		const plain = sized("# x");
+		const styled = sized(String.raw`# $\textcolor{red}{x}$`);
+		expect(plain).toContain("\x1b]66;");
 
 		expect(styled).toBe(plain);
 	});

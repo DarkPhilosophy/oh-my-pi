@@ -1,4 +1,8 @@
-import type { Terminal, TerminalAppearance, TerminalStartOptions } from "@oh-my-pi/pi-tui";
+import { EventEmitter } from "node:events";
+import { StringDecoder } from "node:string_decoder";
+import type { TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
+import type { TtyInput, TtyOutput } from "@oh-my-pi/pi-tui/driver/process/index";
+import type { StreamSink } from "@oh-my-pi/pi-tui/driver/output/index";
 
 /**
  * Env that identifies the CLIENT terminal (multiplexer pane, terminal program,
@@ -51,11 +55,13 @@ export function clientTerminalEnvSnapshot(
 export type HostedTerminalDescriptor = {
 	columns: number;
 	rows: number;
+	/** This client forwards terminal control replies as bytes to the hosted driver. */
+	rawInput?: boolean;
 	kittyProtocolActive: boolean;
 	kittyEnableSequence: string | null;
 	keyboardEnhancementEnterSequence?: string | null;
 	keyboardEnhancementExitSequence?: string | null;
-	appearance?: TerminalAppearance;
+	appearance?: "dark" | "light";
 	/** Whether the attached terminal was focused when the descriptor was captured. */
 	focused?: boolean;
 	/** Terminal-identity env of the attached client (see {@link clientTerminalEnvSnapshot}). */
@@ -64,101 +70,104 @@ export type HostedTerminalDescriptor = {
 
 export type HostedTerminalSize = Pick<HostedTerminalDescriptor, "columns" | "rows">;
 
-export class HostedTerminal implements Terminal {
-	#columns: number;
-	#rows: number;
-	#appearance: TerminalAppearance | undefined;
-	readonly kittyProtocolActive: boolean;
-	readonly kittyEnableSequence: string | null;
-	readonly keyboardEnhancementEnterSequence: string | null;
-	readonly keyboardEnhancementExitSequence: string | null;
-	#inputHandler: ((data: string) => void) | undefined;
-	#resizeHandler: (() => void) | undefined;
-	#focusHandler: ((focused: boolean) => void) | undefined;
+class HostedInput extends EventEmitter implements TtyInput {
+	readonly isTTY = true;
+	resume(): void {}
+	pause(): void {}
+}
+
+class HostedOutput extends EventEmitter implements TtyOutput {
+	constructor(
+		public columns: number,
+		public rows: number,
+	) {
+		super();
+	}
+}
+
+/** Daemon-side byte transport for the normal terminal driver. */
+export class HostedTerminal {
+	readonly rawInput: boolean;
+	readonly driverOptions: TerminalDriverOptions;
+	readonly #stdin = new HostedInput();
+	readonly #stdout: HostedOutput;
+	#appearance: "dark" | "light" | undefined;
 	#focused: boolean;
-	#appearanceListeners = new Set<(appearance: TerminalAppearance) => void>();
 	#output: ((data: string) => void) | undefined;
 	#pendingOutput: string[] = [];
 	#outputFlushQueued = false;
 	#pendingOutputBytes = 0;
+	#drainTimer: Timer | undefined;
 	readonly #transportPendingBytes: () => number;
 
 	constructor(descriptor: HostedTerminalDescriptor, transportPendingBytes: () => number = () => 0) {
 		this.#transportPendingBytes = transportPendingBytes;
-		this.#columns = descriptor.columns;
-		this.#rows = descriptor.rows;
+		this.rawInput = descriptor.rawInput === true;
+		this.#stdout = new HostedOutput(descriptor.columns, descriptor.rows);
 		this.#appearance = descriptor.appearance;
 		this.#focused = descriptor.focused ?? true;
-		this.kittyProtocolActive = descriptor.kittyProtocolActive;
-		this.kittyEnableSequence = descriptor.kittyEnableSequence;
-		this.keyboardEnhancementEnterSequence = descriptor.keyboardEnhancementEnterSequence ?? null;
-		this.keyboardEnhancementExitSequence = descriptor.keyboardEnhancementExitSequence ?? null;
-	}
-
-	get columns(): number {
-		return this.#columns;
-	}
-
-	get rows(): number {
-		return this.#rows;
+		const sink: StreamSink = {
+			write: data => this.write(data),
+			flush: async () => this.#flushOutput(),
+			pending: () => this.pendingOutputBytes,
+			onDrain: callback => this.#waitForDrain(callback),
+		};
+		this.driverOptions = {
+			stdin: this.#stdin,
+			stdout: this.#stdout,
+			events: new EventEmitter(),
+			env: descriptor.clientEnv ?? {},
+			initialDark: descriptor.appearance === undefined ? undefined : descriptor.appearance === "dark",
+			sink,
+			nativeWindowsConsole: false,
+			...(this.rawInput ? {} : { probeTimeoutMs: 200 }),
+		};
 	}
 
 	get pendingOutputBytes(): number {
 		return this.#pendingOutputBytes + this.#transportPendingBytes();
 	}
 
-	get appearance(): TerminalAppearance | undefined {
-		return this.#appearance;
-	}
-
-	start(
-		onInput: (data: string) => void,
-		onResize: () => void,
-		_onDisconnect?: () => void,
-		options?: TerminalStartOptions,
-	): void {
-		this.#inputHandler = onInput;
-		this.#resizeHandler = onResize;
-		this.#focusHandler = options?.onFocusChange;
-		this.#focusHandler?.(this.#focused);
-	}
-
-	stop(): void {
-		this.#inputHandler = undefined;
-		this.#resizeHandler = undefined;
-		this.#focusHandler = undefined;
+	#waitForDrain(callback: () => void): void {
+		this.#drainTimer = undefined;
+		if (!this.#output || this.pendingOutputBytes === 0) {
+			callback();
+			return;
+		}
+		this.#drainTimer = setTimeout(() => this.#waitForDrain(callback), 25);
+		this.#drainTimer.unref?.();
 	}
 
 	setFocus(focused: boolean): void {
 		if (focused === this.#focused) return;
 		this.#focused = focused;
-		this.#focusHandler?.(focused);
+		this.input(focused ? "\x1b[I" : "\x1b[O");
 	}
-
-	drainInput(): Promise<void> {
-		return Promise.resolve();
-	}
-
 	setOutput(output: ((data: string) => void) | undefined): void {
 		if (output !== this.#output) this.#flushOutput();
 		this.#output = output;
+		if (!output) {
+			clearTimeout(this.#drainTimer);
+			this.#drainTimer = undefined;
+		}
 	}
 
 	input(data: string): void {
-		this.#inputHandler?.(data);
+		this.#stdin.emit("data", data);
 	}
 
 	resize(size: HostedTerminalSize): void {
-		if (size.columns === this.#columns && size.rows === this.#rows) return;
-		this.#columns = size.columns;
-		this.#rows = size.rows;
-		this.#resizeHandler?.();
+		if (size.columns === this.#stdout.columns && size.rows === this.#stdout.rows) return;
+		this.#stdout.columns = size.columns;
+		this.#stdout.rows = size.rows;
+		this.#stdout.emit("resize");
 	}
 
-	setAppearance(appearance: TerminalAppearance): void {
+	setAppearance(appearance: "dark" | "light"): void {
 		if (appearance === this.#appearance) return;
 		this.#appearance = appearance;
-		for (const listener of this.#appearanceListeners) listener(appearance);
+		const level = appearance === "light" ? "ffff" : "0000";
+		this.input(`\x1b]11;rgb:${level}/${level}/${level}\x1b\\`);
 	}
 
 	write(data: string): void {
@@ -181,82 +190,77 @@ export class HostedTerminal implements Terminal {
 		this.#output?.(data);
 	}
 
-	moveBy(lines: number): void {
-		if (lines > 0) this.write(`\x1b[${lines}B`);
-		else if (lines < 0) this.write(`\x1b[${-lines}A`);
-	}
-
-	hideCursor(): void {
-		this.write("\x1b[?25l");
-	}
-
-	showCursor(): void {
-		this.write("\x1b[?25h");
-	}
-
-	clearLine(): void {
-		this.write("\x1b[2K");
-	}
-
-	clearFromCursor(): void {
-		this.write("\x1b[0J");
-	}
-
-	clearScreen(): void {
-		this.write("\x1b[2J\x1b[H");
-	}
-
 	setTitle(title: string): void {
 		this.write(`\x1b]0;${title}\x07`);
 	}
 
-	setProgress(active: boolean): void {
-		this.write(`\x1b]9;4;${active ? 1 : 0}\x1b\\`);
-	}
-
-	onAppearanceChange(callback: (appearance: TerminalAppearance) => void): void {
-		this.#appearanceListeners.add(callback);
-		if (this.#appearance !== undefined) callback(this.#appearance);
+	/** Inject the initial focus after the hosted input starts, including an old client's snapshot. */
+	restoreFocus(): void {
+		if (!this.#focused) this.input("\x1b[O");
 	}
 }
 
 export type ClientTerminalBridgeHandlers = {
 	onInput(data: string): void;
 	onResize(size: HostedTerminalSize): void;
-	onAppearance(appearance: TerminalAppearance): void;
-	onFocus(focused: boolean): void;
+	onDisconnect(): void;
 };
 
-export class ClientTerminalBridge {
-	readonly #terminal: Terminal;
-	readonly #handlers: ClientTerminalBridgeHandlers;
-	#started = false;
+interface ClientOutput extends TtyOutput {
+	write(data: string): unknown;
+}
 
-	constructor(terminal: Terminal, handlers: ClientTerminalBridgeHandlers) {
-		this.#terminal = terminal;
-		this.#handlers = handlers;
+/** The client handles local raw mode while the hosted driver owns terminal protocol negotiation. */
+export class ClientTerminalBridge {
+	#started = false;
+	#ownsRawMode = false;
+	readonly #decoder = new StringDecoder("utf8");
+
+	constructor(
+		readonly handlers: ClientTerminalBridgeHandlers,
+		readonly stdin: TtyInput = process.stdin,
+		readonly stdout: ClientOutput = process.stdout,
+	) {}
+
+	get size(): HostedTerminalSize {
+		return { columns: this.stdout.columns ?? 80, rows: this.stdout.rows ?? 24 };
 	}
+
+	readonly #onData = (chunk: Buffer | string): void => {
+		const data = typeof chunk === "string" ? chunk : this.#decoder.write(chunk);
+		if (data) this.handlers.onInput(data);
+	};
+	readonly #onResize = (): void => this.handlers.onResize(this.size);
+	readonly #onDisconnect = (): void => this.handlers.onDisconnect();
 
 	start(): void {
 		if (this.#started) return;
+		this.#ownsRawMode = this.stdin.isTTY === true && !this.stdin.isRaw && this.stdin.setRawMode !== undefined;
+		if (this.#ownsRawMode) this.stdin.setRawMode?.(true);
 		this.#started = true;
-		this.#terminal.onAppearanceChange(appearance => this.#handlers.onAppearance(appearance));
-		this.#terminal.start(
-			data => this.#handlers.onInput(data),
-			() => this.#handlers.onResize({ columns: this.#terminal.columns, rows: this.#terminal.rows }),
-			undefined,
-			{ onFocusChange: focused => this.#handlers.onFocus(focused) },
-		);
+		this.stdin.on("data", this.#onData);
+		this.stdin.on("end", this.#onDisconnect);
+		this.stdin.on("close", this.#onDisconnect);
+		this.stdin.on("error", this.#onDisconnect);
+		this.stdout.on("resize", this.#onResize);
+		this.stdin.resume();
 	}
 
 	output(data: string): void {
-		this.#terminal.write(data);
+		this.stdout.write(data);
 	}
 
-	async stop(): Promise<void> {
+	stop(): void {
 		if (!this.#started) return;
 		this.#started = false;
-		await this.#terminal.drainInput();
-		this.#terminal.stop();
+		this.stdin.off("data", this.#onData);
+		this.stdin.off("end", this.#onDisconnect);
+		this.stdin.off("close", this.#onDisconnect);
+		this.stdin.off("error", this.#onDisconnect);
+		this.stdout.off("resize", this.#onResize);
+		this.#decoder.end();
+		if (this.#ownsRawMode) this.stdin.setRawMode?.(false);
+		this.#ownsRawMode = false;
+		this.stdin.pause();
 	}
 }

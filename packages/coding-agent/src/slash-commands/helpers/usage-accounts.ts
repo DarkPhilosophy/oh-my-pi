@@ -1,4 +1,4 @@
-import { formatUsageOrganizationAlias } from "@oh-my-pi/pi-tui/overlays/usage-mask";
+import { formatUsageOrganizationAlias } from "../../modes/view-model/overlays/usage-mask";
 import type { AuthStorage, UsageReport } from "@oh-my-pi/pi-ai";
 
 /** Identity slice of a stored credential, for "every account" coverage. */

@@ -8,12 +8,15 @@ import { cfgUsageMaskAccountLabels, cfgUsageMergeAccounts } from "@oh-my-pi/pi-c
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { buildUsageReportText } from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/usage-report";
 import * as activityClient from "@oh-my-pi/pi-coding-agent/stats/activity-client";
-import { UsageDashboardComponent } from "@oh-my-pi/pi-tui/overlays/usage-dashboard";
-import type { Component } from "@oh-my-pi/pi-tui";
+import { signal, type UiNode } from "@oh-my-pi/pi-tui";
+import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { TSP_KINDS } from "@oh-my-pi/pi-wire";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { stripVTControlCharacters } from "node:util";
-import { getThemeByName, setThemeInstance, initTheme } from "@oh-my-pi/pi-tui/theme";
-import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
+import { SessionInfo } from "../src/ui/overlays/panels/session-info";
+import { Overlays } from "../src/ui/shell/overlays";
+import { initTheme } from "../src/ui/theme/service";
+import { nativeShell } from "./helpers/native-shell";
 
 const email = "private@example.test";
 const reports: UsageReport[] = [
@@ -41,6 +44,34 @@ afterEach(() => {
 	vi.restoreAllMocks();
 });
 
+function usageSelector(settings: Settings, authStorage: AuthStorage, shell: Pick<InteractiveModeContext["shell"], "overlays" | "focus" | "size" | "native">) {
+	return new SelectorController({
+		settings,
+		session: { modelRegistry: { authStorage }, getUsageReportingModelSelectors: () => [] },
+		shell,
+	} as unknown as InteractiveModeContext);
+}
+
+function terminalUsage(settings: Settings, authStorage: AuthStorage) {
+	const focused = signal<UiNode | null>(null);
+	const focus = (node: UiNode | null) => focused.set(node);
+	const overlays = new Overlays({ focused, focus, fallback: () => null });
+	const size = () => ({ columns: 120, rows: 40 });
+	const selector = usageSelector(settings, authStorage, { overlays, focus, size, native: () => false });
+	return {
+		selector,
+		press(id: string) {
+			overlays.top()?.node.handlers.onKey?.({ id, raw: id === "escape" ? "\x1b" : id, kind: "press" });
+		},
+		render() {
+			const node = overlays.top()?.node;
+			if (!node) throw new Error("Usage overlay is not mounted");
+			return Bun.stripANSI(renderBlock(node, 120, { theme: currentTheme(), height: 40 }).rows.join("\n"));
+		},
+		close: () => overlays.closeAll(),
+	};
+}
+
 describe("usage setting side effects", () => {
 	it("loads global privacy into the overlay and text report without persisting temporary toggles", async () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "usage-privacy-"));
@@ -51,43 +82,33 @@ describe("usage setting side effects", () => {
 		const config = "usage:\n  maskAccountLabels: true\n  mergeAccounts: false\n";
 		await Bun.write(path.join(agentDir, "config.yml"), config);
 		const authStorage = await AuthStorage.create(":memory:");
-		let mounted: UsageDashboardComponent | undefined;
 		try {
 			const settings = await Settings.loadReadOnly({ agentDir, cwd });
 			vi.spyOn(activityClient, "loadDailyActivity").mockImplementation(async push => {
 				push([]);
 			});
-			const ctx = createInteractiveModeContext({
-				settings,
-				session: { modelRegistry: { authStorage }, getUsageReportingModelSelectors: () => [] },
-				ui: {
-					showOverlay: component => {
-						if (!(component instanceof UsageDashboardComponent)) throw new Error("Expected dashboard");
-						mounted = component;
-						return { hide() {}, setHidden() {}, isHidden: () => false };
-					},
-				},
-			});
-			const selector = new SelectorController(ctx);
-			selector.showUsageDashboard(reports);
-			expect(Bun.stripANSI(mounted!.render(120).join("\n"))).not.toContain(email);
-			mounted!.handleInput("p");
-			expect(Bun.stripANSI(mounted!.render(120).join("\n"))).toContain(email);
-			mounted!.handleInput("\u001b");
-			mounted!.dispose();
-			expect(cfgUsageMaskAccountLabels.get(settings)).toBe(true);
-			expect(await Bun.file(path.join(agentDir, "config.yml")).text()).toBe(config);
-			selector.showUsageDashboard(reports);
-			expect(Bun.stripANSI(mounted!.render(120).join("\n"))).not.toContain(email);
-			const text = await buildUsageReportText({
-				settings,
-				session: { model: undefined, fetchUsageReports: async () => reports },
-			} as never);
-			expect(text).not.toContain(email);
-			expect(text).toContain("Account pri***");
-			expect(text).toContain("saved rate-limit resets");
+			const view = terminalUsage(settings, authStorage);
+			try {
+				view.selector.showUsageDashboard(reports);
+				expect(view.render()).not.toContain(email);
+				view.press("p");
+				expect(view.render()).toContain(email);
+				view.press("escape");
+				expect(cfgUsageMaskAccountLabels.get(settings)).toBe(true);
+				expect(await Bun.file(path.join(agentDir, "config.yml")).text()).toBe(config);
+				view.selector.showUsageDashboard(reports);
+				expect(view.render()).not.toContain(email);
+				const text = await buildUsageReportText({
+					settings,
+					session: { model: undefined, fetchUsageReports: async () => reports },
+				} as never);
+				expect(text).not.toContain(email);
+				expect(text).toContain("Account pri***");
+				expect(text).toContain("saved rate-limit resets");
+			} finally {
+				view.close();
+			}
 		} finally {
-			mounted?.dispose();
 			authStorage.close();
 			await fs.rm(root, { recursive: true, force: true });
 		}
@@ -115,37 +136,27 @@ it("organization privacy seeds both reports and temporary overlay controls witho
 	const config = "usage:\n  maskAccountLabels: false\n  maskOrganizationNames: true\n  mergeAccounts: false\n";
 	await Bun.write(path.join(agentDir, "config.yml"), config);
 	const authStorage = await AuthStorage.create(":memory:");
-	let mounted: UsageDashboardComponent | undefined;
 	try {
 		const settings = await Settings.loadReadOnly({ agentDir, cwd });
 		vi.spyOn(activityClient, "loadDailyActivity").mockImplementation(async push => {
 			push([]);
 		});
-		const ctx = createInteractiveModeContext({
-			settings,
-			session: { modelRegistry: { authStorage }, getUsageReportingModelSelectors: () => [] },
-			ui: {
-				showOverlay: component => {
-					if (!(component instanceof UsageDashboardComponent)) throw new Error("Expected dashboard");
-					mounted = component;
-					return { hide() {}, setHidden() {}, isHidden: () => false };
-				},
-			},
-		});
-		const selector = new SelectorController(ctx);
+		await using ui = await nativeShell();
+		const selector = usageSelector(settings, authStorage, ui.shell);
+		const screen = () => JSON.stringify(ui.tree(ui.node("overlay").id));
 		selector.showUsageDashboard(reports);
-		expect(Bun.stripANSI(mounted!.render(120).join("\n"))).not.toContain("Team");
-		expect(Bun.stripANSI(mounted!.render(120).join("\n"))).toContain(email);
-		mounted!.handleInput("enter");
-		expect(Bun.stripANSI(mounted!.render(120).join("\n"))).not.toContain("Team");
-		mounted!.handleInput("o");
-		expect(Bun.stripANSI(mounted!.render(120).join("\n"))).toContain("Team");
-		// Close it the way a user does: a repeat `/usage` focuses a dashboard that is still registered
-		// instead of stacking a copy, so a bare dispose() would leave the revealed one in place.
-		mounted!.handleInput("\x1b"); // detail -> overview
-		mounted!.handleInput("\x1b"); // overview -> closed
+		expect(screen()).not.toContain("Team");
+		expect(screen()).toContain(email);
+		ui.send({ ev: "select", sf: ui.sf, id: ui.node("tabs", "tabs").id, item: "detail" });
+		expect(screen()).not.toContain("Team");
+		ui.click("button", "organization-privacy");
+		expect(screen()).toContain("Team");
+		ui.type("o");
+		expect(screen()).not.toContain("Team");
+		ui.click("button", "organization-privacy");
+		ui.click("button", "close");
 		selector.showUsageDashboard(reports);
-		expect(Bun.stripANSI(mounted!.render(120).join("\n"))).not.toContain("Team");
+		expect(screen()).not.toContain("Team");
 		const text = await buildUsageReportText({
 			settings,
 			session: { model: undefined, fetchUsageReports: async () => reports },
@@ -154,7 +165,6 @@ it("organization privacy seeds both reports and temporary overlay controls witho
 		expect(text).toContain(email);
 		expect(await Bun.file(path.join(agentDir, "config.yml")).text()).toBe(config);
 	} finally {
-		mounted?.dispose();
 		authStorage.close();
 		await fs.rm(root, { recursive: true, force: true });
 	}
@@ -162,50 +172,62 @@ it("organization privacy seeds both reports and temporary overlay controls witho
 
 describe("selector setting side effects", () => {
 	it("keeps account labels masked when only the active session enables masking", async () => {
-		const uiTheme = await getThemeByName("dark");
-		if (!uiTheme) throw new Error("theme unavailable");
-		setThemeInstance(uiTheme);
+		vi.spyOn(activityClient, "loadDailyActivity").mockImplementation(async push => push([]));
 		const normal = Settings.isolated({ "usage.maskAccountLabels": false });
 		const authStorage = await AuthStorage.create(":memory:");
 		const scoped = Settings.isolated();
 		cfgUsageMaskAccountLabels.override(scoped, true);
 		cfgUsageMergeAccounts.override(scoped, false);
-		let overlay: Component | undefined;
-		const controller = new SelectorController({
-			settings: scoped,
-			session: { modelRegistry: { authStorage }, getUsageReportingModelSelectors: () => [] },
-			ui: {
-				showOverlay: (component: Component) => {
-					overlay = component;
-					return { hide() {} };
-				},
-				setFocus() {},
-				requestRender() {},
-			},
-		} as unknown as InteractiveModeContext);
-		controller.showUsageDashboard([
-			{
-				provider: "openai-codex",
-				fetchedAt: Date.now(),
-				metadata: { email: "private@example.test" },
-				limits: [
-					{
-						id: "weekly",
-						label: "Weekly",
-						scope: { provider: "openai-codex", accountId: "account", windowId: "weekly" },
-						window: { id: "weekly", label: "Weekly" },
-						amount: { usedFraction: 0.5, unit: "percent" },
-						status: "ok",
-					},
-				],
-			},
-		]);
-		const rendered = stripVTControlCharacters(overlay!.render(120).join("\n"));
-		expect(rendered).not.toContain("private@example.test");
-		overlay?.handleInput?.("p");
-		expect(stripVTControlCharacters(overlay!.render(120).join("\n"))).toContain("private@example.test");
-		overlay?.dispose?.();
+		const view = terminalUsage(scoped, authStorage);
+		try {
+			view.selector.showUsageDashboard(reports);
+			expect(view.render()).not.toContain(email);
+			view.press("p");
+			expect(view.render()).toContain(email);
+			expect(cfgUsageMaskAccountLabels.get(normal)).toBe(false);
+		} finally {
+			view.close();
+			authStorage.close();
+		}
+	});
+});
+
+it("preserves quota labels and activity on a native peer without meters or charts", async () => {
+	vi.spyOn(activityClient, "loadDailyActivity").mockImplementation(async push => {
+		const today = new Date();
+		const day = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
+		push([{ day, cost: 0.13, requests: 2, totalTokens: 200 }]);
+	});
+	const authStorage = await AuthStorage.create(":memory:");
+	try {
+		await using ui = await nativeShell(undefined, { kinds: TSP_KINDS.filter(kind => kind !== "meter" && kind !== "chart") });
+		const settings = Settings.isolated({ "usage.labelPlacement": "moving" });
+		usageSelector(settings, authStorage, ui.shell).showUsageDashboard(reports);
+		expect(ui.node("progress").p).toMatchObject({ value: 0.5, label: [{ t: "50% left" }] });
+		const table = ui.node("table", "table");
+		expect(JSON.stringify(table.p.rows)).toContain("■");
+		expect(JSON.stringify(ui.tree(table.parent!))).toContain("$0.13 · 2 requests");
+		expect(() => ui.node("chart")).toThrow();
+		expect(() => ui.node("meter")).toThrow();
+	} finally {
 		authStorage.close();
-		expect(cfgUsageMaskAccountLabels.get(normal)).toBe(false);
+	}
+});
+
+it("keeps the session context measurement on native peers without meters", async () => {
+	await using ui = await nativeShell(undefined, { kinds: TSP_KINDS.filter(kind => kind !== "meter") });
+	const theme = currentTheme();
+	ui.shell.overlays.show(() =>
+		SessionInfo({
+			report: `${theme.fg("dim", "ID:")} test-session`,
+			theme,
+			rows: () => ui.shell.size().rows,
+			context: { tokens: 41_200, contextWindow: 200_000, percent: 20.6 },
+			onClose: () => { },
+		}),
+	);
+	expect(ui.node("progress", "meter").p).toMatchObject({
+		value: expect.closeTo(0.206, 6),
+		title: "41,200 of 200,000 tokens",
 	});
 });

@@ -4976,8 +4976,13 @@ describe("ModelRegistry runtime discovery", () => {
 		});
 
 		const registry = new ModelRegistry(authStorage, modelsJsonPath);
+		// Startup must not turn a cache lookup against an expired token into an OAuth refresh.
+		const access = vi.spyOn(authStorage.oauth, "access").mockRejectedValue(new Error("offline hydration"));
+		const accessById = vi.spyOn(authStorage.oauth, "accessById").mockRejectedValue(new Error("offline hydration"));
 		await registry.hydrateCredentialScopedModelCaches();
 
+		expect(access).not.toHaveBeenCalled();
+		expect(accessById).not.toHaveBeenCalled();
 		expect(registry.find("cursor", "claude-opus-5-5-1m")?.contextWindow).toBe(1_000_000);
 	});
 

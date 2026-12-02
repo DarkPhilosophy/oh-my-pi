@@ -17,7 +17,6 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { fetchAntigravityImageModel } from "@oh-my-pi/pi-catalog/discovery/antigravity";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import {
 	applyCodexResidencyHeader,
 	CODEX_BASE_URL,
@@ -40,6 +39,7 @@ import {
 	USER_AGENT,
 	untilAborted,
 } from "@oh-my-pi/pi-utils";
+import { ToolError } from "./tool-errors";
 import { getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { type RoleChainCandidate, resolveModelRoleValue, resolveRoleChain } from "../config/model-resolver";
