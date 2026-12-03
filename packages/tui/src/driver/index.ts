@@ -89,8 +89,8 @@ const SCROLLBACK_MODES: Readonly<Record<string, ResizeScrollback>> = {
 	preserve: "preserve",
 };
 
-/** Ordinary and streaming frames wait for drain above their respective budgets. */
-const BACKLOG_DEFER_BYTES = 256 * 1024;
+/** Ordinary frames defer early; live frames have a separate, bounded budget. */
+const BACKLOG_DEFER_BYTES = 64 * 1024;
 const LIVE_BACKLOG_DEFER_BYTES = 1024 * 1024;
 /** How often a running stall episode re-samples the backlog. */
 const STALL_POLL_MS = 250;
@@ -120,14 +120,18 @@ export function createTerminalDriver(
 		process.stdout.isTTY === true;
 	// The sink is built before the input half (which writes through it), so its closures reach the half lazily.
 	const half: { input?: TerminalInput } = {};
+	const onStdoutError = (error: unknown): void => disconnected("stdout failed", error);
 	const stream: StreamSink | undefined = options.sink
 		? "pending" in options.sink
 			? (options.sink as StreamSink)
 			: undefined
 		: streamSink(process.stdout, {
-				conpty: () => half.input?.identity.conpty ?? false,
-				logPath: env.PI_TUI_WRITE_LOG || undefined,
-			});
+			conpty: () => half.input?.identity.conpty ?? false,
+			logPath: env.PI_TUI_WRITE_LOG || undefined,
+			onError: error => {
+				if (running) onStdoutError(error);
+			},
+		});
 	const base: OutputSink = options.sink ?? stream!;
 	// Hosts reset bracketed paste (iTerm2's state toggle, tmux panes): re-assert it with output.
 	const sink: OutputSink = {
@@ -266,7 +270,13 @@ export function createTerminalDriver(
 		growsBeforeResize: tmux,
 		resizeScrollback,
 		settleMs: options.resizeSettleMs,
-		queryCursor: anchor => terminal.queryCursor(anchor),
+		queryCursor: anchor => {
+			if (stream && stream.pending() > 0) {
+				const epoch = sessionEpoch;
+				return stream.flush().then(() => (running && epoch === sessionEpoch ? terminal.queryCursor(anchor) : null));
+			}
+			return terminal.queryCursor(anchor);
+		},
 		keyboardScreenModes: () => terminal.keyboardScreenModes(),
 		images,
 		canReplay: () => replayListeners.size > 0,
@@ -283,9 +293,10 @@ export function createTerminalDriver(
 	});
 	terminal.onCapabilities(next => capabilities.set(next));
 	terminal.onDisconnect(reason => disconnected(reason));
-	const onStdoutError = (error: unknown): void => disconnected("stdout failed", error);
 
 	let running = false;
+	let handingBack = false;
+	let sessionEpoch = 0;
 	let stopping: Promise<void> | undefined;
 	const stopWriter = (emergency = false): void => {
 		deferred = undefined;
@@ -305,15 +316,28 @@ export function createTerminalDriver(
 		}
 	};
 	const handBack = async (emergency: boolean): Promise<void> => {
+		handingBack = true;
 		try {
 			stopWriter(emergency);
 		} finally {
 			try {
-				if (terminal.drainInput) await terminal.drainInput(() => sink.flush());
+				if (terminal.drainInput) {
+					try {
+						await terminal.drainInput(() => sink.flush());
+						await sink.flush();
+					} finally {
+						release();
+					}
+				} else {
+					try {
+						release();
+					} finally {
+						await sink.flush();
+					}
+				}
 			} finally {
-				release();
+				handingBack = false;
 			}
-			if (!terminal.drainInput) await sink.flush();
 		}
 	};
 	const stop = (emergency: boolean): Promise<void> => {
@@ -351,6 +375,8 @@ export function createTerminalDriver(
 			running = true;
 			claimTerminal(driver, restoreOwner);
 			dead = false;
+			sessionEpoch++;
+			stream?.asyncWrites?.();
 			// Keep native fd-2 writes off the viewport while we own the terminal; a failing stdout means it is gone.
 			if (ownsProcessTerminal) {
 				suppressTerminalStderr();
@@ -385,12 +411,16 @@ export function createTerminalDriver(
 		},
 		stop: () => stop(false),
 		restoreNow() {
-			if (!running && !stopping) return;
+			if (!running && !handingBack) return;
+			// A stop in progress already queued its teardown (screen, cursor, input modes) and cannot write it
+			// again: it goes out. A running session drops its stale frames and tears down afresh.
+			const queued = handingBack ? "flush" : "drop";
 			try {
 				stopRenderer?.();
 			} finally {
 				running = false;
 				try {
+					stream?.syncWrites?.(queued);
 					stopWriter(true);
 				} finally {
 					release();
@@ -408,7 +438,10 @@ export function createTerminalDriver(
 		viewportRow: row => writer.viewportRow(row),
 		replaysOnResize: () => writer.replaysOnWidthChange(),
 		writeRaw: (data: string) => {
-			if (running) writer.writeRaw(data);
+			if (!running) return;
+			writer.writeRaw(data);
+			// Native (TSP) frames never pass `present`: a terminal that stopped reading them must still read as gone.
+			if (stream) sampleStall(stream.pending());
 		},
 		onInput(listener) {
 			inputListeners.add(listener);

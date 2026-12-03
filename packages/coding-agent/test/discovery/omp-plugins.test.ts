@@ -31,7 +31,6 @@ import "@oh-my-pi/pi-coding-agent/discovery";
 import { getPreloadedPluginRoots, injectPluginDirRoots, listClaudePluginRoots } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import {
 	clearOmpExtensionCliRoots,
-	getInjectedOmpExtensionCliRoots,
 	injectOmpExtensionCliRoots,
 	listOmpExtensionRoots,
 	setInvocationConfiguredExtensions,
@@ -259,8 +258,12 @@ test("keeps CLI extension and plugin roots isolated between concurrent session c
 		}),
 	]);
 
-	expect(firstScope.run(() => getInjectedOmpExtensionCliRoots().map(root => root.path))).toEqual([ext]);
-	expect(secondScope.run(() => getInjectedOmpExtensionCliRoots().map(root => root.path))).toEqual([otherExtension]);
+	const [firstExtensions, secondExtensions] = await Promise.all([
+		firstScope.run(() => listOmpExtensionRoots(ctx())),
+		secondScope.run(() => listOmpExtensionRoots({ cwd: otherProject, home, repoRoot: otherProject })),
+	]);
+	expect(firstExtensions.map(root => root.path)).toEqual([ext]);
+	expect(secondExtensions.map(root => root.path)).toEqual([otherExtension]);
 	expect(firstScope.run(() => getPreloadedPluginRoots().map(root => root.path))).toEqual([ext]);
 	expect(secondScope.run(() => getPreloadedPluginRoots().map(root => root.path))).toEqual([otherExtension]);
 	const [first, second] = await Promise.all([

@@ -264,6 +264,7 @@ describe("images from the environment", () => {
 		["trueColor", {}, direct, null],
 		["warp", {}, { ...direct, platform: "win32" as const }, null],
 		["warp", {}, { ...direct, platform: "linux" as const, wsl: true }, null],
+		["warp", {}, direct, "iterm"],
 		["ghostty", { HERDR_ENV: "1" }, direct, null],
 		["base", { HERDR_ENV: "1", HERDR_KITTY_GRAPHICS: "1" }, direct, "kitty"],
 		["ghostty", { HERDR_ENV: "1", HERDR_KITTY_GRAPHICS: "1", TERM: "tmux" }, direct, null],

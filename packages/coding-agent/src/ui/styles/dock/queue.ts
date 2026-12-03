@@ -40,8 +40,8 @@ function paintQueue(node: UiNode, cx: PaintContext): Block {
 	const rows = [""];
 	let canToggle = false;
 	let count = "";
-	for (const { label, messages } of groups) {
-		const title = label === "Steering" ? "Steer" : label === "After yield" ? "Follow-up" : label;
+	for (const { kind, messages } of groups) {
+		const title = kind === "steering" ? "Steer" : "Follow-up";
 		for (const message of messages) {
 			if (rows.length > 1) rows.push(edge(box.bottomLeft, box.bottomRight, count));
 			rows.push(edge(box.topLeft, box.topRight, title, true));

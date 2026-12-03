@@ -145,22 +145,24 @@ describe("copyTextPersistent", () => {
 	it("delegates X11 lifetime to the ownership-aware native copy", async () => {
 		setPlatform("linux");
 		process.env.DISPLAY = ":0";
-		spySpawn([], ["", ""], [1, 1]);
-		const nativeCopy = vi.spyOn(native, "copyToClipboardPersistent").mockImplementation(() => {});
+		const spawn = sequence(["", ""], [1, 1]);
+		const nativeCopy = vi.spyOn(native, "copyToClipboardPersistent").mockImplementation(() => { });
 
 		await copyTextPersistent("persistent");
 
+		expect(spawn.cmds()).toEqual([["xclip", "-selection", "clipboard"], ["xsel", "-ib"]]);
 		expect(nativeCopy).toHaveBeenCalledWith("persistent");
 	});
 
 	it("delegates Wayland fallback lifetime to the ownership-aware native copy", async () => {
 		setPlatform("linux");
 		process.env.WAYLAND_DISPLAY = "wayland-0";
-		spySpawn([], [""], [1]);
-		const nativeCopy = vi.spyOn(native, "copyToClipboardPersistent").mockImplementation(() => {});
+		const spawn = sequence([""], [1]);
+		const nativeCopy = vi.spyOn(native, "copyToClipboardPersistent").mockImplementation(() => { });
 
 		await copyTextPersistent("persistent");
 
+		expect(spawn.cmds()).toEqual([["wl-copy"]]);
 		expect(nativeCopy).toHaveBeenCalledWith("persistent");
 	});
 
@@ -168,13 +170,12 @@ describe("copyTextPersistent", () => {
 		setPlatform("linux");
 		process.env.WAYLAND_DISPLAY = "wayland-0";
 		process.env.DISPLAY = ":0";
-		const calls: SpawnCall[] = [];
-		spySpawn(calls, ["", "", ""], [1, 1, 0]);
-		const nativeCopy = vi.spyOn(native, "copyToClipboardPersistent").mockImplementation(() => {});
+		const spawn = sequence(["", "", ""], [1, 1, 0]);
+		const nativeCopy = vi.spyOn(native, "copyToClipboardPersistent").mockImplementation(() => { });
 
 		await copyTextPersistent("persistent");
 
-		expect(calls.map(call => call.cmd)).toEqual([["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "-ib"]]);
+		expect(spawn.cmds()).toEqual([["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "-ib"]]);
 		expect(nativeCopy).not.toHaveBeenCalled();
 	});
 });
@@ -203,7 +204,7 @@ describe("readTextFromClipboard", () => {
 		on("linux", { WAYLAND_DISPLAY: "wayland-0", DISPLAY: ":0" });
 		const noText = 'Clipboard content is not available as requested type "text"\n';
 		vi.spyOn(Bun, "spawn").mockImplementation(() => fakeProcess("", 1, noText));
-		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => { });
 		expect(await readTextFromClipboard()).toBe("");
 		expect(warn).not.toHaveBeenCalled();
 

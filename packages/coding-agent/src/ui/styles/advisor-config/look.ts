@@ -62,6 +62,7 @@ export type AdvisorScreenLook =
 			readonly rows: readonly AdvisorModelRow[];
 			/** Selected model id (`provider/id`). */
 			readonly selected: string | undefined;
+			readonly warning?: string;
 			readonly detail: string;
 	  }
 	| { readonly k: "editor"; readonly title: string; readonly text: string; readonly cursor: number };
@@ -179,7 +180,8 @@ function previewLines(theme: Theme, lines: readonly AdvisorPreviewLine[], width:
 			for (const part of wrapped) out.push(truncate(style(line, part), width));
 			continue;
 		}
-		const text = line.label === undefined ? style(line, line.text) : `${theme.fg("dim", line.label)} ${line.text}`;
+		const text =
+			line.label === undefined ? style(line, line.text) : `${theme.fg("dim", line.label)} ${style(line, line.text)}`;
 		out.push(truncate(text, width));
 	}
 	return out;
@@ -214,7 +216,7 @@ function modelRows(
 	rows.push(
 		` ${theme.fg("accent", "🔍")} > ${inputLine(screen.query, screen.cursor, Math.max(1, width - visibleWidth(search)), "")}`,
 	);
-	rows.push("");
+	rows.push(screen.warning ? truncate(theme.fg("warning", `  ${screen.warning}`), width) : "");
 	ids.push(undefined, undefined);
 	const budget = Math.max(1, Math.min(MODEL_ROWS, height - MODEL_LIST_TOP));
 	const selectedAt = screen.rows.findIndex(row => !row.sep && row.id === screen.selected);

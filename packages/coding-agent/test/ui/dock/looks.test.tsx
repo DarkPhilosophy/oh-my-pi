@@ -370,8 +370,8 @@ describe("widgets and the editor gap", () => {
 test("keeps a labelled queue box per message in order and one edit hint", () => {
 	const queue = new QueueModel();
 	queue.groups.set([
-		{ label: "Steering", messages: ["/skill:test-skill arg1 arg2"] },
-		{ label: "After yield", messages: ["inspect types", "run tests", "summarize"] },
+		{ kind: "steering", messages: ["/skill:test-skill arg1 arg2"] },
+		{ kind: "follow-up", messages: ["inspect types", "run tests", "summarize"] },
 	]);
 	const { rows } = paint(() => <QueuedMessages model={queue} />, 68);
 	expect(
@@ -393,7 +393,7 @@ test("queue previews use their independent shortcut and show hidden lines when e
 	expect(toggleKey).toBeDefined();
 	expect(keybindings.keysFor("app.links.hint")).not.toContain(toggleKey!);
 	const queue = new QueueModel();
-	queue.groups.set([{ label: "Steering", messages: ["one\ntwo\nthree\nfour\nfive"] }]);
+	queue.groups.set([{ kind: "steering", messages: ["one\ntwo\nthree\nfour\nfive"] }]);
 	queue.preview.set({ rows: 5, expanded: false, toggleKey: toggleKey! });
 	const view = () => <QueuedMessages model={queue} />;
 	const collapsed = paint(view).rows;
@@ -412,7 +412,7 @@ test("queue previews use their independent shortcut and show hidden lines when e
 
 test("computes collapsed queue counts from wrapped visual cells at the actual width", () => {
 	const queue = new QueueModel();
-	queue.groups.set([{ label: "Steering", messages: ["wrapped ".repeat(8).trim()] }]);
+	queue.groups.set([{ kind: "steering", messages: ["wrapped ".repeat(8).trim()] }]);
 	queue.preview.set({ rows: 3, expanded: false, toggleKey: "alt+o" });
 	const view = () => <QueuedMessages model={queue} />;
 	const narrow = paint(view, 60).rows;

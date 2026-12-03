@@ -4,6 +4,7 @@ import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { AdvisorConfigScope, WatchdogConfigDoc } from "../../../src/advisor/advisor-config-types";
+import { resolveModelOverride } from "../../../src/config/model-resolver";
 import {
 	AdvisorConfigOverlay,
 	type AdvisorConfigCallbacks,
@@ -24,6 +25,9 @@ function mount(
 				doc,
 				deps: {
 					getAvailableModels: () => [],
+					resolveModel: selector => resolveModelOverride([selector], {
+						getAvailable: options.deps?.getAvailableModels ?? (() => []),
+					}).model,
 					mruOrder: [],
 					defaultToolNames: new Set(["read", "grep", "glob"]),
 					scopedModels: [],
@@ -33,7 +37,7 @@ function mount(
 				callbacks: {
 					loadDoc: async () => ({ advisors: [] }),
 					save: async (scope, value) => void saved.push({ scope, doc: structuredClone(value) }),
-					close: () => {},
+					close: () => { },
 					notify: message => notices.push(message),
 					...options.effects,
 				},

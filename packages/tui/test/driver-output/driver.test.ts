@@ -3,6 +3,7 @@ import { createRoot, jsx, signal } from "@oh-my-pi/pi-tui";
 import type { FramePlan, InputEvent, TerminalCapabilities, TerminalDriver } from "@oh-my-pi/pi-tui/driver/contract";
 import { createTerminalDriver } from "@oh-my-pi/pi-tui/driver/index";
 import type { KeyboardScreenModes, TerminalIdentity, TerminalInput, TerminalPort } from "@oh-my-pi/pi-tui/driver/io";
+import { ALT_LEAVE, CURSOR_SHOW } from "@oh-my-pi/pi-tui/driver/output/ansi";
 import type { StreamSink } from "@oh-my-pi/pi-tui/driver/output/sink";
 import { createSurface, settle } from "@oh-my-pi/pi-tui/surface";
 import { TermBackend } from "@oh-my-pi/pi-tui/term/backend";
@@ -24,7 +25,6 @@ class FakeInput implements TerminalInput {
 		version: null,
 		notify: "osc99",
 		richNotifications: false,
-		glyphs: false,
 	};
 	readonly log: string[] = [];
 	readonly #port: TerminalPort;
@@ -285,7 +285,7 @@ describe("createTerminalDriver terminal quirks", () => {
 		await driver.start();
 		try {
 			driver.present({ viewport: ["baseline"], cursor: null });
-			pending = 512 * 1024;
+			pending = 128 * 1024;
 			const before = output();
 			driver.present({ viewport: ["ordinary"], cursor: null });
 			expect(output()).toBe(before);
@@ -453,7 +453,11 @@ describe("createTerminalDriver terminal quirks", () => {
 		expect(output()).toContain("<restore>");
 	});
 
-	it("declares a terminal whose output stopped draining for good disconnected", async () => {
+	const stallingWrites: [string, (driver: TerminalDriver) => void][] = [
+		["a frame", driver => driver.present({ viewport: ["live"], cursor: null })],
+		["a raw (TSP) write", driver => driver.writeRaw("\x1b_tsp\x1b\\")],
+	];
+	it.each(stallingWrites)("declares a terminal that stopped draining %s for good disconnected", async (_, write) => {
 		vi.useFakeTimers();
 		try {
 			let pending = 0;
@@ -462,7 +466,7 @@ describe("createTerminalDriver terminal quirks", () => {
 			const reasons: string[] = [];
 			driver.onDisconnect(reason => reasons.push(reason));
 			pending = 100 * 1024 * 1024;
-			driver.present({ viewport: ["live"], cursor: null });
+			write(driver);
 			vi.advanceTimersByTime(59_000);
 			expect(reasons).toEqual([]);
 			vi.advanceTimersByTime(2_000);
@@ -470,5 +474,58 @@ describe("createTerminalDriver terminal quirks", () => {
 		} finally {
 			vi.useRealTimers();
 		}
+	});
+
+	it("delivers a stop's queued teardown when restoreNow interrupts it, without leaving a screen it never entered", async () => {
+		/** A terminal that has not read anything yet: writes wait until `syncWrites` flushes or drops them. */
+		const busySink = () => {
+			const gate = Promise.withResolvers<void>();
+			let queued = "";
+			let synced = false;
+			let delivered = "";
+			const sink: StreamSink = {
+				write: data => {
+					if (synced) delivered += data;
+					else queued += data;
+				},
+				flush: () => gate.promise,
+				pending: () => queued.length,
+				onDrain: callback => void gate.promise.then(callback),
+				syncWrites: policy => {
+					synced = true;
+					if (policy === "flush") delivered += queued;
+					queued = "";
+				},
+				asyncWrites: () => {
+					synced = false;
+				},
+			};
+			return { sink, delivered: () => delivered, drain: () => gate.resolve() };
+		};
+
+		const fullscreen = busySink();
+		const { driver } = await setup({}, fullscreen.sink);
+		driver.present({ viewport: [], cursor: null, fullscreen: ["modal"] });
+		const stopping = driver.stop();
+		driver.restoreNow();
+		const handedBack = fullscreen.delivered();
+		expect(handedBack.split(ALT_LEAVE).length - 1).toBe(1);
+		expect(handedBack).toContain(CURSOR_SHOW);
+		expect(handedBack).toContain("<restore>");
+		fullscreen.drain();
+		await stopping;
+		// Once stop() completes, a later restoreNow() emits nothing.
+		driver.restoreNow();
+		expect(fullscreen.delivered()).toBe(handedBack);
+
+		const inline = busySink();
+		const { driver: inlineDriver } = await setup({}, inline.sink);
+		inlineDriver.present({ viewport: ["live"], cursor: null });
+		const inlineStopping = inlineDriver.stop();
+		inlineDriver.restoreNow();
+		expect(inline.delivered()).toContain(CURSOR_SHOW);
+		expect(inline.delivered()).not.toContain(ALT_LEAVE);
+		inline.drain();
+		await inlineStopping;
 	});
 });

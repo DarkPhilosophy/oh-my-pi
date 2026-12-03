@@ -90,29 +90,28 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 		names.length === 0
 			? undefined
 			: {
-				names,
-				handler: createToolCommandHandler({
-					session,
-					toolCallId: `sh-${crypto.randomUUID()}`,
-					signal,
-					context: toolContext && {
-						...toolContext,
-						programmatic: true,
-						parentToolCallId: options.parentToolCallId,
-					},
-					onDispatch: dispatch => {
-						options.emitStatus?.({
-							op: dispatch.tool,
-							mode: dispatch.mode,
-							code: dispatch.exitCode,
-							...(dispatch.exitCode === 0 ? {} : { hasError: true }),
-						});
-					},
-				}),
-			};
+					names,
+					handler: createToolCommandHandler({
+						session,
+						toolCallId: `sh-${crypto.randomUUID()}`,
+						signal,
+						context: toolContext && { ...toolContext, parentToolCallId: options.parentToolCallId },
+						onDispatch: dispatch => {
+							options.emitStatus?.({
+								op: dispatch.tool,
+								mode: dispatch.mode,
+								code: dispatch.exitCode,
+								...(dispatch.exitCode === 0 ? {} : { hasError: true }),
+							});
+						},
+					}),
+				};
 	const result = await executeBash(command, {
 		cwd: session.cwd,
-		env: sessionShellEnv({ id: owningSessionId(session), file: session.getSessionFile() }),
+		env: {
+			...sessionShellEnv({ id: owningSessionId(session), file: session.getSessionFile() }),
+			PI_TOOL_CALL_ID: options.parentToolCallId ?? "",
+		},
 		// 0 disables the executor deadline: the cell's own deadline governs.
 		timeout: timeout === undefined ? 0 : timeout * 1000,
 		signal,

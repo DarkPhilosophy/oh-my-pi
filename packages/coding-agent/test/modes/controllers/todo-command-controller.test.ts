@@ -135,25 +135,22 @@ describe("TodoCommandController", () => {
 		}
 
 		it("clears the whole list for /todo rm all even when tasks contain the word all", async () => {
-			tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "pi-tui-todo-rm-all-keyword-"));
-			const ctx = createContext(tempRoot, manyPhases());
-			await new TodoCommandController(ctx).handleTodoCommand("rm all");
+			const { ctx, run, reminder } = setup(manyPhases());
+			await run("rm all");
 			expect(committed(ctx)).toEqual([]);
 			expect(ctx.showStatus).toHaveBeenCalledWith("Cleared all todos.");
-			expect(reminderTextFrom(ctx)).toMatch(/Do NOT recreate/i);
+			expect(reminder()).toMatch(/Do NOT recreate/i);
 		});
 
 		it("treats /todo rm ALL case-insensitively with surrounding whitespace", async () => {
-			tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "pi-tui-todo-rm-all-case-"));
-			const ctx = createContext(tempRoot, manyPhases());
-			await new TodoCommandController(ctx).handleTodoCommand("rm   ALL  ");
+			const { ctx, run } = setup(manyPhases());
+			await run("rm   ALL  ");
 			expect(committed(ctx)).toEqual([]);
 		});
 
 		it("completes every task for /todo done all instead of one fuzzy match", async () => {
-			tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "pi-tui-todo-done-all-"));
-			const ctx = createContext(tempRoot, manyPhases());
-			await new TodoCommandController(ctx).handleTodoCommand("done all");
+			const { ctx, run } = setup(manyPhases());
+			await run("done all");
 			expect(
 				committed(ctx)
 					.flatMap(phase => phase.tasks)
@@ -163,9 +160,8 @@ describe("TodoCommandController", () => {
 		});
 
 		it("abandons every task for /todo drop all", async () => {
-			tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "pi-tui-todo-drop-all-"));
-			const ctx = createContext(tempRoot, manyPhases());
-			await new TodoCommandController(ctx).handleTodoCommand("drop all");
+			const { ctx, run } = setup(manyPhases());
+			await run("drop all");
 			expect(
 				committed(ctx)
 					.flatMap(phase => phase.tasks)
@@ -174,9 +170,8 @@ describe("TodoCommandController", () => {
 		});
 
 		it("still targets a single task when all is only part of a longer name", async () => {
-			tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "pi-tui-todo-rm-partial-all-"));
-			const ctx = createContext(tempRoot, manyPhases());
-			await new TodoCommandController(ctx).handleTodoCommand("rm Wire all 4");
+			const { ctx, run } = setup(manyPhases());
+			await run("rm Wire all 4");
 			expect(
 				committed(ctx)
 					.flatMap(phase => phase.tasks)

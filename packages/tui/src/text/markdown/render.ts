@@ -11,14 +11,14 @@
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { listMayContinueAt } from "@oh-my-pi/pi-utils/marked-list";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
-import type { Theme } from "../../theme/contract";
+import { type Theme, themeCacheId } from "../../theme/contract";
 import { highlightCode, highlightCompletedLines } from "../highlight";
 import { type LatexOptions, latexToUnicode } from "../latex";
 import { latexToBlock } from "../latex-block";
 import { hyperlink, textSized } from "../osc";
 import { stripControl } from "../sanitize";
 import { tokens as ansiTokens } from "../ansi";
-import { padTo, pieces, spaces, truncate, visibleWidth, wrap, wrapChars } from "../width";
+import { padTo, pieces, spaces, truncate, visibleWidth, widthEpoch, wrap, wrapChars } from "../width";
 import { closedFenceEnd, fenceDelimiter, FenceSource, normalizeMarkdownSource } from "./fence-source";
 import { FORMATTING_TAGS, type InlineContext, type InlineEnvironment, PLAIN_CONTEXT, renderInline } from "./inline";
 import {
@@ -427,7 +427,7 @@ function renderCode(r: Renderer, token: Tokens.Code, width: number, progress?: F
 		if (progress) progress.lines = complete;
 		lines = highlightCompletedLines(plain, complete, lang, options.theme);
 	} else lines = highlightCode(token.text, lang, options.theme);
-	const linked = options.hyperlinks ? lines.map(linkUrls) : lines;
+	const linked = options.hyperlinks && token.text.includes("://") ? lines.map(linkUrls) : lines;
 	const body = r.fenceBodies?.get(token);
 	if (options.boxedCode && closed) return boxedCode(r, lang, linked, width, body);
 	const delimiter = fenceDelimiter(token) ?? (options.boxedCode ? undefined : "```");
@@ -564,6 +564,7 @@ function trimUrl(url: string): string {
 
 /** A styled code line with every URL in it wrapped in an OSC 8 hyperlink, across its style changes. */
 function linkUrls(line: string): string {
+	if (!line.includes(":")) return line;
 	const parts = pieces(line);
 	let visible = "";
 	const offsets: number[] = [];
@@ -941,13 +942,6 @@ function isClosedFence(token: Token): boolean {
 /** Rows of the settled heads of streaming documents, by prefix (see `renderMarkdownFrame`). */
 const settledHeads = new LRUCache<string, readonly string[]>({ max: 64 });
 
-const kThemeId = Symbol("pi-tui.markdown.theme-id");
-let nextThemeId = 0;
-
-interface KeyedTheme extends Theme {
-	[kThemeId]?: number;
-}
-
 /**
  * A cache key for blocks rendered under `options` at `width` with the
  * document's reference definitions `links`; undefined when options hold
@@ -955,11 +949,10 @@ interface KeyedTheme extends Theme {
  */
 function blockKey(width: number, options: MarkdownOptions, links: string): string | undefined {
 	if (options.linkTarget || options.marks) return undefined;
-	const theme = options.theme as KeyedTheme;
-	const id = (theme[kThemeId] ??= ++nextThemeId);
 	return [
-		id,
+		themeCacheId(options.theme),
 		width,
+		widthEpoch(),
 		options.paddingX ?? 0,
 		options.colorful ?? true,
 		options.hyperlinks ?? false,
@@ -1209,16 +1202,9 @@ export function renderMarkdownFrame(source: string, width: number, given: Markdo
 		? { layout: options.tableLayout, index: 0 }
 		: undefined;
 	if (!stream) {
-		const rows = renderPart(
-			lexMarkdown(repairOrphanClosingFence(normalized)),
-			inner,
-			width,
-			options,
-			undefined,
-			false,
-			copy,
-			tables,
-		);
+		const tokens = lexMarkdown(repairOrphanClosingFence(normalized));
+		const key = blockKey(width, options, linksKey(tokens));
+		const rows = renderPart(tokens, inner, width, options, key, false, copy, tables);
 		return { rows: paddingY > 0 ? padVertically(rows, width, paddingY, []) : rows, stable: 0 };
 	}
 	const lexed = lexStream(source, normalized);

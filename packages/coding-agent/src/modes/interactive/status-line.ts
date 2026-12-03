@@ -196,6 +196,8 @@ export class SessionStatusLine implements StatusLineModel {
 	readonly #prs = new Map<string, { at: number; pr: { number: number; url: string } | null }>();
 	#usageKey = "";
 	#usageFetchedAt = 0;
+	/** Timestamp of the failed turn the last forced usage refresh answered. */
+	#usageFailedAt: number | undefined;
 	#usageInFlight = false;
 	#usageTimer: NodeJS.Timeout | undefined;
 	/** Bumped per usage fetch. */
@@ -239,7 +241,9 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#toolRevision();
 		const session = this.#session;
 		const model = session.state.model ?? session.model;
-		if (this.#live()) this.#syncUsage(model?.provider, model?.id);
+		const last = session.state.messages.at(-1);
+		const failedAt = last?.role === "assistant" && last.stopReason === "error" ? last.timestamp : undefined;
+		if (this.#live()) this.#syncUsage(model?.provider, model?.id, failedAt);
 		return session.getAnthropicSlowModeLabel();
 	});
 	readonly #speculation = computed(() => {
@@ -1031,7 +1035,7 @@ export class SessionStatusLine implements StatusLineModel {
 		if (event) this.#onCodexResetFireworks?.(event);
 	}
 
-	#syncUsage(provider: string | undefined, modelId: string | undefined): void {
+	#syncUsage(provider: string | undefined, modelId: string | undefined, failedAt: number | undefined): void {
 		const session = this.#session;
 		if (this.#disposed || !provider || !this.#host.canFetchUsageReports(session)) return;
 		const identity = this.#host.activeAccount(session, provider);
@@ -1040,6 +1044,11 @@ export class SessionStatusLine implements StatusLineModel {
 			this.#usageKey = key;
 			this.#usageFetchedAt = 0;
 			if (this.#quota.peek() !== undefined) queueMicrotask(() => this.#quota.set(undefined));
+		}
+		// A failed turn may have just recorded a usage limit (a retry-after block): refresh now, not at the TTL.
+		if (failedAt !== undefined && failedAt !== this.#usageFailedAt) {
+			this.#usageFailedAt = failedAt;
+			this.#usageFetchedAt = 0;
 		}
 		if (this.#usageInFlight || (this.#usageFetchedAt > 0 && Date.now() - this.#usageFetchedAt < USAGE_TTL_MS)) return;
 		this.#usageInFlight = true;

@@ -38,7 +38,6 @@ import {
 	formatCompactQuota,
 	type WatchdogConfigDoc,
 } from "../../../advisor/advisor-config-types";
-import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../../../config/model-selector";
 import {
 	sanitizeDisplayLine,
 	sanitizeDisplaySingleLine,
@@ -46,7 +45,7 @@ import {
 } from "../../../extensibility/inventory/display-text";
 import { getThinkingLevelMetadata, parseThinkingLevel } from "../../../thinking/levels";
 import { fuzzyRank } from "../../../utils/fuzzy";
-import { sanitizeDisplayWarnings } from "../../../utils/render-utils";
+import { sanitizeDisplayWarning, sanitizeDisplayWarnings } from "../../../utils/render-utils";
 import {
 	ADVISOR_CONFIG_ROLE,
 	ADVISOR_POINTER_ACT,
@@ -132,12 +131,12 @@ type Screen =
 	| { readonly k: "name"; readonly index: number; readonly line: LineState }
 	| { readonly k: "model"; readonly index: number; readonly query: LineState; readonly selected: string | undefined }
 	| {
-			readonly k: "thinking";
-			readonly index: number;
-			readonly selector: string;
-			readonly efforts: readonly string[];
-			readonly cursor: number;
-	  }
+		readonly k: "thinking";
+		readonly index: number;
+		readonly selector: string;
+		readonly efforts: readonly string[];
+		readonly cursor: number;
+	}
 	| { readonly k: "review-mode"; readonly index: number; readonly cursor: number }
 	| { readonly k: "review-interval"; readonly index: number; readonly line: LineState }
 	| { readonly k: "sync-backlog"; readonly index: number; readonly cursor: number }
@@ -307,11 +306,11 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		void cb
 			.getUsageReports()
 			.then(result => reports.set(result))
-			.catch(() => {});
+			.catch(() => { });
 	}
 
 	const modelLabel = (advisor: AdvisorConfig): string =>
-		displayName(advisor.model, deps.defaultModelLabel ?? "advisor role default");
+		modelChoice(advisor)?.warning ?? displayName(advisor.model, displayName(deps.defaultModelLabel, "advisor role default"));
 	const syncBacklogLabel = (advisor: AdvisorConfig): string =>
 		advisor.syncBacklog ?? `${deps.syncBacklog ?? "off"} (inherited)`;
 
@@ -459,15 +458,23 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 	};
 	const models = computed(catalogue);
 
-	/** The catalogue entry the advisor runs (whatever thinking suffix it carries). */
-	const currentModel = (index: number): string | undefined => {
-		const model = advisors()[index]?.model?.trim();
-		if (!model) return undefined;
-		const entries = models();
-		if (entries.some(entry => entry.selector === model)) return model;
-		const { base } = splitThinkingSuffix(model, -1, MAX_THINKING_SUFFIX_OPTIONS);
-		return entries.find(entry => entry.selector === base)?.selector;
-	};
+	/** Resolve aliases and effort suffixes the same way the runtime does. */
+	const configuredModels = computed(() => {
+		const choices = new Map<string, { selected?: string; warning?: string }>();
+		for (const advisor of advisors()) {
+			const selector = advisor.model?.trim();
+			if (!selector || choices.has(selector)) continue;
+			const model = deps.resolveModel(selector);
+			const canonical = model && `${model.provider}/${model.id}`;
+			const selected = canonical && models().find(entry => entry.selector === canonical)?.selector;
+			const warning = selected
+				? undefined
+				: `${model ? "Model not in this picker" : "Unavailable model"}: ${sanitizeDisplayWarning(selector)}`;
+			choices.set(selector, { selected, warning });
+		}
+		return choices;
+	});
+	const modelChoice = (advisor: AdvisorConfig | undefined) => configuredModels().get(advisor?.model?.trim() ?? "");
 
 	const visibleModels = (query: string): ModelEntry[] => {
 		const all = models();
@@ -477,12 +484,15 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 	};
 
 	const showModelPicker = (index: number): void => {
-		const current = untrack(() => currentModel(index));
+		const advisor = untrack(advisors)[index];
+		const selected = advisor?.model?.trim()
+			? untrack(() => modelChoice(advisor)?.selected)
+			: untrack(models)[0]?.selector;
 		setScreen({
 			k: "model",
 			index,
 			query: { text: "", cursor: 0 },
-			selected: current ?? untrack(models)[0]?.selector,
+			selected,
 		});
 	};
 
@@ -494,9 +504,9 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			current === undefined
 				? 0
 				: Math.max(
-						0,
-						thinkingItems(efforts).findIndex(item => item.value === current),
-					);
+					0,
+					thinkingItems(efforts).findIndex(item => item.value === current),
+				);
 		setScreen({ k: "thinking", index, selector, efforts, cursor });
 	};
 
@@ -757,7 +767,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		const visible = untrack(() => visibleModels(current.query.text));
 		if (visible.length === 0) return;
 		const at = visible.findIndex(entry => entry.selector === current.selected);
-		const target = at + delta;
+		const target = at < 0 ? (delta < 0 && wrap ? visible.length - 1 : 0) : at + delta;
 		const index = wrap ? wrapIndex(target, visible.length) : Math.max(0, Math.min(visible.length - 1, target));
 		screen.set({ ...current, selected: visible[index]!.selector });
 	};
@@ -770,7 +780,12 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 	const setQuery = (current: Extract<Screen, { k: "model" }>, query: LineState): void => {
 		const visible = untrack(() => visibleModels(query.text));
 		const keep = visible.some(entry => entry.selector === current.selected);
-		screen.set({ ...current, query, selected: keep ? current.selected : visible[0]?.selector });
+		const needsSelection = untrack(() => modelChoice(advisors()[current.index])?.warning !== undefined);
+		screen.set({
+			...current,
+			query,
+			selected: keep ? current.selected : needsSelection ? undefined : visible[0]?.selector,
+		});
 	};
 
 	const runExternalEditor = (current: Extract<Screen, { k: "instructions" }>): void => {
@@ -1173,16 +1188,17 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 					hint: model ? undefined : `Uses the advisor role default (${deps.defaultModelLabel ?? "unset"}).`,
 					changed: model ? true : undefined,
 					defaultLabel: model ? (deps.defaultModelLabel ?? "advisor role default") : undefined,
-					control: { k: "action", label: modelLabel(advisor), act: "edit" },
+					warning: modelChoice(advisor)?.warning,
+					control: { k: "action", label: model || modelLabel(advisor), act: "edit" },
 				},
 				...(model
 					? [
-							{
-								id: "resetModel",
-								label: "Reset model to advisor-role default",
-								control: { k: "action" as const, label: "Reset", act: "edit" },
-							},
-						]
+						{
+							id: "resetModel",
+							label: "Reset model to advisor-role default",
+							control: { k: "action" as const, label: "Reset", act: "edit" },
+						},
+					]
 					: []),
 				{
 					id: "reviewMode",
@@ -1322,7 +1338,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			{ text: displayName(advisor.name), style: "strong" },
 			{ text: "" },
 			{ label: "Enabled:", text: enabledLabel(advisor) },
-			{ label: "Model:", text: modelLabel(advisor) },
+			{ label: "Model:", text: modelLabel(advisor), style: modelChoice(advisor)?.warning ? "warning" : undefined },
 			{ label: "Tools:", text: formatAdvisorTools(advisor.tools) },
 			{ label: "Review:", text: formatReviewCadence(advisor) },
 			{ label: "Sync backlog:", text: syncBacklogLabel(advisor) },
@@ -1390,6 +1406,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			cursor: current.query.cursor,
 			rows,
 			selected: current.selected,
+			warning: modelChoice(advisors()[current.index])?.warning,
 			detail: selected ? modelDetail(selected.model) : "",
 		};
 	};
@@ -1406,7 +1423,9 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			case "name":
 				return `Type a name  ${save} save  ${esc} cancel`;
 			case "model":
-				return `Type to search  ${ok} / click twice picks  ${esc} back`;
+				return current.selected
+					? `Type to search · ${ok} / click twice picks · ${esc} back`
+					: `Type to search · ${selectNavGlyphs()} / click highlight a model · ${esc} back`;
 			case "thinking":
 				return `Thinking effort for ${current.selector}  ${ok} / click pick  ${esc} back`;
 			case "review-mode":
@@ -1598,14 +1617,19 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				if (range) hits[entry.selector] = range;
 			}
 		}
-		const modelCurrent = currentModel(current.index);
+		const advisor = advisors()[current.index];
+		const { selected: modelCurrent, warning } = modelChoice(advisor) ?? {};
 		const selected = catalogue.find(entry => entry.selector === current.selected);
 		const fallback = deps.defaultModelLabel ?? "the advisor role default";
 		return (
 			<picker
 				key={`${scope()}:model:${current.index}`}
 				title="Advisor model"
-				subtitle={`${advisorName(current.index, "This advisor")} reviews with this model. Unset, it uses ${fallback}.`}
+				subtitle={
+					warning
+						? [{ t: warning, s: "warning" }]
+						: `${advisorName(current.index, "This advisor")} reviews with this model. Unset, it uses ${fallback}.`
+				}
 				icon="model"
 				noun="models"
 				size="md"
@@ -1629,7 +1653,10 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				total={catalogue.length}
 				empty="No models available"
 				actions={[
-					pickerAction("use", "Use for advisor", confirmKbd(), { primary: true }),
+					pickerAction("use", "Use for advisor", confirmKbd(), {
+						primary: true,
+						...(selected ? {} : { disabled: "Select a model first" }),
+					}),
 					query.length > 0 ? closeAction("Clear search") : closeAction(),
 				]}
 				onEvent={onPickerEvent}

@@ -5,7 +5,6 @@ import * as path from "node:path";
 import { formatBytes, isRecord, postmortem, Snowflake, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
 import type { HTMLElement } from "@oh-my-pi/pi-utils/dom";
 import type {
-	Accessibility,
 	Browser,
 	BrowserContext,
 	CDPSession,
@@ -258,7 +257,7 @@ import {
 } from "./navigation";
 
 import { type HiddenFrame, isHiddenFrame } from "./relay/protocol";
-import { cloneSafe, RunOutput } from "./run-output";
+import { cloneSafe, describeThrown, RunOutput } from "./run-output";
 import { type UploadRoute, UploadStaging } from "./upload-files";
 import {
 	type Observation,
@@ -1268,9 +1267,6 @@ function redactUrlCredentials(url: string): string {
 	}
 }
 
-class RequestInterceptionCleanupError extends ToolError { }
-class NavigationCleanupError extends ToolError { }
-
 /** `tab.goto` outlasted its budget; the page stays on what loaded. */
 class NavigationTimeoutError extends ToolError { }
 
@@ -1313,8 +1309,11 @@ interface RunPageScope {
 	instrumentBrowser(browser: Browser): void;
 	/** Restore page/browser methods and remove every handler this run registered. */
 	detach(): void;
-	/** Return request interception on every page this run touched to the tab's persistent state. */
-	restoreInterception(): Promise<void> /** `detach()` then `restoreInterception()`; for callers with nothing to interleave between them. */;
+	/** Whether the run changed interception on the tab's main page. */
+	readonly interceptionChanged: boolean;
+	/** Restore request interception on every page this run changed, or reject if it cannot be restored. */
+	restoreInterception(): Promise<void>;
+	/** Detach and restore when there is no other work to do between them. */
 	cleanup(): Promise<void>;
 }
 
@@ -1334,7 +1333,7 @@ interface RunPageScope {
 export function createRunPageScope(
 	page: Page,
 	onNavigationTimeout?: () => void,
-	restoreInterception?: () => Promise<void>,
+	restoreInterception?: (target: Page) => Promise<void>,
 ): RunPageScope {
 	let disposed = false;
 	const pageRestorers = new Map<Page, () => void>();
@@ -1603,35 +1602,25 @@ export function createRunPageScope(
 			for (const target of browser.targets()) instrumentTarget(target);
 		},
 		detach() {
+			if (disposed) return;
 			disposed = true;
 			for (const restore of acquisitionRestorers.reverse()) restore();
 			detachedPages = [...pageRestorers.keys()];
 			for (const restore of pageRestorers.values()) restore();
 			pageRestorers.clear();
 		},
+		get interceptionChanged() {
+			return interceptionChangedPages.has(page);
+		},
 		async restoreInterception() {
-			try {
-				await withTimeout(
-					Promise.all(
-						detachedPages
-							.filter(target => !target.isClosed() && interceptionChangedPages.has(target))
-							.map(target =>
-								target === page && restoreInterception
-									? restoreInterception()
-									: target.setRequestInterception(false),
-							),
-					),
-					REQUEST_INTERCEPTION_CLEANUP_TIMEOUT_MS,
-					"Timed out restoring browser request interception",
-				);
-			} catch (error) {
-				throw new RequestInterceptionCleanupError(
-					"Failed to restore browser request interception after browser.run",
-					{
-						error: error instanceof Error ? error.message : String(error),
-					},
-				);
-			}
+			const changed = detachedPages.filter(target => !target.isClosed() && interceptionChangedPages.has(target));
+			detachedPages = [];
+			if (changed.length === 0) return;
+			await withTimeout(
+				Promise.all(changed.map(target => restoreInterception?.(target) ?? target.setRequestInterception(false))),
+				REQUEST_INTERCEPTION_CLEANUP_TIMEOUT_MS,
+				"Timed out restoring browser request interception",
+			);
 		},
 		async cleanup() {
 			scope.detach();
@@ -1642,8 +1631,6 @@ export function createRunPageScope(
 }
 
 function errorPayload(error: unknown): RunErrorPayload {
-	const recoverTab =
-		error instanceof RequestInterceptionCleanupError || error instanceof NavigationCleanupError || undefined;
 	const navigationTimeout = error instanceof NavigationTimeoutError || undefined;
 	const rendererCrashed = error instanceof RendererCrashedError || undefined;
 	const debuggerDetached =
@@ -1659,7 +1646,6 @@ function errorPayload(error: unknown): RunErrorPayload {
 			stack: error.stack,
 			isToolError: true,
 			isAbort: false,
-			recoverTab,
 			navigationTimeout,
 			rendererCrashed,
 			debuggerDetached,
@@ -1676,7 +1662,7 @@ function errorPayload(error: unknown): RunErrorPayload {
 			missingPageGlobal: isMissingPageGlobal(error) || undefined,
 		};
 	}
-	return { name: "Error", message: String(error), isToolError: false, isAbort: false };
+	return { name: "Error", message: describeThrown(error), isToolError: false, isAbort: false };
 }
 
 function replyError(payload: RunErrorPayload): Error {
@@ -2591,7 +2577,7 @@ export class WorkerCore {
 		if (this.#active !== active) {
 			this.#log("warn", "Unhandled rejection after browser run ended", {
 				runId: active.id,
-				error: reason instanceof Error ? reason.message : String(reason),
+				error: describeThrown(reason),
 			});
 			return;
 		}
@@ -2601,8 +2587,7 @@ export class WorkerCore {
 	}
 
 	#floatingRejectionError(reason: unknown): Error {
-		const message = reason instanceof Error ? reason.message : String(reason);
-		const error = new Error(`Unhandled rejection (missing await?): ${message}`, { cause: reason });
+		const error = new Error(`Unhandled rejection (missing await?): ${describeThrown(reason)}`, { cause: reason });
 		if (reason instanceof Error) error.name = reason.name;
 		return error;
 	}
@@ -2619,7 +2604,7 @@ export class WorkerCore {
 		}
 		for (const reason of reported) {
 			this.#log("warn", "Additional unhandled browser-run rejection", {
-				error: reason instanceof Error ? reason.message : String(reason),
+				error: describeThrown(reason),
 			});
 		}
 		return failure;
@@ -2903,11 +2888,9 @@ export class WorkerCore {
 			throwIfAborted(ac.signal);
 			this.#transport.send({ type: "selected", id: msg.id, info: await this.#currentReadyInfo() });
 		} catch (error) {
-			const reported =
-				error instanceof Error && error.name === "TimeoutError"
-					? new NavigationCleanupError(error.message, { cause: error })
-					: error;
-			this.#transport.send({ type: "select-failed", id: msg.id, error: errorPayload(reported) });
+			const recoverTab = error instanceof Error && error.name === "TimeoutError";
+			const reported = errorPayload(recoverTab ? new ToolError(error.message, { cause: error }) : error);
+			this.#transport.send({ type: "select-failed", id: msg.id, error: { ...reported, recoverTab: recoverTab || undefined } });
 		} finally {
 			if (this.#activeSelection?.id === msg.id) this.#activeSelection = undefined;
 		}
@@ -3193,7 +3176,10 @@ export class WorkerCore {
 			runPage = createRunPageScope(
 				this.#requirePage(),
 				this.#webDriverBiDi ? () => (this.#cleanupRequired = true) : undefined,
-				() => this.#requireNetwork().restoreInterception(),
+				target => {
+					const network = target === this.#page ? this.#pageState.network : this.#bidiPageStates.get(target)?.network;
+					return network?.restoreInterception() ?? target.setRequestInterception(false);
+				},
 			);
 			const browser = this.#requireBrowser();
 			runPage.instrumentBrowser(browser);
@@ -3295,23 +3281,19 @@ export class WorkerCore {
 			runPage?.detach();
 			// A cancelled or timed-out run leaves no button or key pressed for the user's next move.
 			if (ac.signal.aborted || timeoutSignal.aborted) this.#releaseHeldInput();
-			// A cancelled run abandons its main-frame navigation: left loading, it still replaces the
-			// page later and holds up any interception restore below. Stopping is gated on
-			// that navigation because Page.stopLoading also cancels every fetch and subresource
-			// load in flight. A run that merely ended keeps an unawaited goto going.
-			if (ac.signal.aborted && this.#pageState.network?.hasPendingMainFrameNavigation()) await this.#stopLoading();
+			// Stop a pending main-frame load only when cancelling or when that page's interception restore
+			// otherwise waits on it. An ordinary unawaited navigation remains free to finish.
+			if ((ac.signal.aborted || runPage?.interceptionChanged) && this.#pageState.network?.hasPendingMainFrameNavigation()) {
+				await this.#stopLoading();
+			}
 			try {
 				await runPage?.restoreInterception();
 			} catch (error) {
-				// A finished run keeps its result; the supervisor still recycles the tab.
-				if (completed && active.floatingRejections.length === 0) {
-					recoverTab = true;
-					this.#log("warn", "Browser tab state could not be restored after a completed run", {
-						error: error instanceof Error ? error.message : String(error),
-					});
-				} else {
-					failure = { error };
-				}
+				// The run's own outcome stands; the supervisor recycles the tab whose state is now unknown.
+				recoverTab = true;
+				this.#log("warn", "Browser request interception could not be restored after a run", {
+					error: describeThrown(error),
+				});
 			}
 			failure = this.#foldFloatingRejections(active, failure);
 			if (this.#active?.id === msg.id) this.#active = null;
@@ -3356,6 +3338,7 @@ export class WorkerCore {
 				error.message = [error.message, ...nativeNotices].join("\n");
 				if (error.stack) error.stack = [error.stack, ...nativeNotices].join("\n");
 			}
+			if (recoverTab) error.recoverTab = true;
 			this.#sendResult({ id: msg.id, ok: false, error });
 			return;
 		}
@@ -3799,10 +3782,7 @@ export class WorkerCore {
 							// later op on this page and cascades into more opaque timeouts.
 							await this.#stopLoading();
 							const message = `tab.goto(${JSON.stringify(url)}) timed out after ${budgetBound}ms; pending navigation stopped — retry with a longer tool timeout or waitUntil:"domcontentloaded"`;
-							if (this.#webDriverBiDi) {
-								this.#cleanupRequired = true;
-								throw new NavigationCleanupError(message);
-							}
+							if (this.#webDriverBiDi) this.#cleanupRequired = true;
 							throw new NavigationTimeoutError(message);
 						}
 						throw err;

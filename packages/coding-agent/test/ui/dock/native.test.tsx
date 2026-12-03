@@ -165,7 +165,7 @@ function queueFixture(fixture: DescribedNode): DescribedNode {
 test("keeps line breaks and indentation while leaving Edit reachable", () => {
 	const source = "first line\n\n    indented second\r\nthird\twith tab";
 	const model = new QueueModel();
-	model.groups.set([{ label: "Steering", messages: [source] }]);
+	model.groups.set([{ kind: "steering", messages: [source] }]);
 	const queue = described(() => <QueuedMessages model={model} />);
 	const pill = queue.c?.find(item => item.p?.role === "omp.queue.item");
 	const text = pill?.c?.find(item => item.k === "text");
@@ -183,11 +183,11 @@ test.each([
 	[
 		"queue",
 		[
-			{ label: "Steering", messages: ["also update the README"] },
-			{ label: "After yield", messages: ["then summarize\nthe diff"] },
+			{ kind: "steering", messages: ["also update the README"] },
+			{ kind: "follow-up", messages: ["then summarize\nthe diff"] },
 		],
 	],
-	["queueOne", [{ label: "Steering", messages: ["one"] }]],
+	["queueOne", [{ kind: "steering", messages: ["one"] }]],
 ] as const)("queued messages: %s", (fixture, groups) => {
 	const model = new QueueModel();
 	model.groups.set(groups.map(group => ({ ...group, messages: [...group.messages] })));

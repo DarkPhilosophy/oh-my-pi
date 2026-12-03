@@ -1,4 +1,5 @@
 import {
+	errorMessage,
 	getProjectDir,
 	getPuppeteerDir,
 	logger,
@@ -112,6 +113,8 @@ export interface PendingRun {
 	closeAc?: AbortController;
 	/** A direct `tab.waitForDownload()` call: it holds the tab until a download finishes. */
 	waitsForDownload?: boolean;
+	/** The worker failed this run and could not restore tab state after it; the tab must be recycled. */
+	recoverTab?: boolean;
 }
 
 interface TabSessionBase<TBrowser extends BrowserHandle = BrowserHandle> {
@@ -136,7 +139,10 @@ interface TabSessionBase<TBrowser extends BrowserHandle = BrowserHandle> {
 	 * Opt out of settle-freeze and idle-close reaping, and keep a page omp
 	 * opened in the user's Chrome (relay) open when the session ends. Set at
 	 * creation or explicit reuse by the owning session; another session's
-	 * reuse cannot change the tab's lifetime.
+	 * reuse cannot change the tab's lifetime. Leaving the conversation (`/new`,
+	 * `/delete`, `/resume` of another session, `/clear`) clears it on
+	 * omp-launched tabs so the idle sweep can reclaim them; forks and branches
+	 * continue the conversation and keep it (see `demotePersistTabsForOwner`).
 	 */
 	persist?: boolean;
 	/** Wall-clock (`Date.now()`) last use: create, reuse, or run start. Drives idle-close. */
@@ -271,7 +277,10 @@ export interface AcquireTabOptions {
 	/**
 	 * Keep the tab live across turn settle and idle close, and open in the
 	 * user's Chrome (relay) after the session ends. Set at creation or explicit
-	 * reuse by the owning session, never by another session's reuse.
+	 * reuse by the owning session, never by another session's reuse. The opt-out
+	 * lasts for its conversation: `/new`, `/delete`, `/resume` of another session
+	 * and `/clear` hand omp-launched persist tabs back to the idle sweep; forks and
+	 * branches keep them, and only a relay page outlives them.
 	 */
 	persist?: boolean;
 }
@@ -356,6 +365,14 @@ function longerBudgetHint(timeoutMs: number): string {
 	if (timeoutMs >= TOOL_TIMEOUTS.browser.max * 1000) return "";
 	return ` To give long page work more time, raise the Eval cell's \`timeout\` or pass \`timeout\` to \`tab.run\` (seconds, at most ${TOOL_TIMEOUTS.browser.max}); also raise or disable \`tools.maxTimeout\` if it caps that budget.`;
 }
+/** Reports the recycle after a run whose request interception could not be reset. */
+function interceptionResetNote(reattached: boolean | Error): string {
+	return reattached === true
+		? `Browser request interception could not be reset after this run; the tab was reattached to a new worker. ${RECYCLE_RESETS}`
+		: reattached === false
+			? "Browser request interception could not be reset after this run; the tab was closed."
+			: `Browser request interception could not be reset after this run. ${reattached.message}`;
+}
 const RENDERER_RELOADED_NOTE = `This tab's renderer had crashed, so the tab was reattached to a new worker and its page reloaded. ${RECYCLE_RESETS}`;
 /** What a recycle of a connection-scoped tab (see `WorkerTabSession.connectionScoped`) did to its page. */
 function recreatedPageNote(tab: WorkerTabSession): string {
@@ -407,7 +424,8 @@ const USER_CANCELLED_DEBUGGER = "canceled_by_user";
 const WORKER_EXIT_REATTACH_TIMEOUT_MS = 10_000;
 // A replacement worker that exits on its own this soon after the previous exit closes the tab instead of looping.
 const WORKER_EXIT_RETRY_WINDOW_MS = 10_000;
-class RecoverableWorkerError extends ToolError { }
+/** A Firefox selection left the shared worker's state uncertain before there was a tab to run. */
+class FirefoxSelectionCleanupError extends ToolError { }
 /** A message from a tab worker failed to deserialize; the worker keeps running. */
 class WorkerMessageError extends ToolError { }
 /** A worker `tab.goto` outlasted its budget; the page stays on what loaded. */
@@ -818,7 +836,7 @@ async function acquireTabImpl(
 			return { tab, created: true };
 		} catch (error) {
 			safeSend(firefoxSharedTab, { type: "release-runtime", name });
-			if (error instanceof RecoverableWorkerError) {
+			if (error instanceof FirefoxSelectionCleanupError) {
 				await invalidateFirefoxWorker(firefoxSharedTab.worker, "Firefox tab selection failed recoverably");
 			}
 			if (tempHold || browser.refCount === 0) await releaseBrowser(browser, { kill: false });
@@ -1699,15 +1717,7 @@ async function dispatchRun(
 						if (error instanceof TabHeldOutError) return error;
 						throw error;
 					});
-					result.displays.push({
-						type: "text",
-						text:
-							reattached === true
-								? `Browser request interception could not be reset after this run; the tab was reattached to a new worker. ${RECYCLE_RESETS}`
-								: reattached === false
-									? "Browser request interception could not be reset after this run; the tab was closed."
-									: `Browser request interception could not be reset after this run. ${reattached.message}`,
-					});
+					result.displays.push({ type: "text", text: interceptionResetNote(reattached) });
 				}
 			}
 			return result;
@@ -1844,13 +1854,13 @@ async function dispatchRun(
 				error instanceof ToolError && error.message.startsWith("Browser code execution timed out after ");
 			if (
 				tab.kindTag === "firefox-relay" &&
-				(runTimedOut || error instanceof ToolAbortError || error instanceof RecoverableWorkerError)
+				(runTimedOut || error instanceof ToolAbortError || pending.recoverTab)
 			) {
 				const reason = runTimedOut
 					? "Firefox browser operation timed out; shared relay worker killed"
 					: "Firefox browser operation aborted or requires cleanup; shared relay worker killed";
 				await forceKillTab(name, reason, { sharedFirefoxWorker: true });
-			} else if (runTimedOut || error instanceof RecoverableWorkerError) {
+			} else if (runTimedOut || pending.recoverTab) {
 				const reason = runTimedOut
 					? "Browser code execution timed out; tab killed"
 					: "Browser request interception cleanup failed; tab killed";
@@ -1859,7 +1869,7 @@ async function dispatchRun(
 					: opts.timeoutMs;
 				const reattached = await recoverWorkerTab(tab, name, recoveryTimeoutMs, reason, {
 					signal: cancellation.signal,
-				}).catch(heldOutWith(error.message));
+				}).catch(heldOutWith(errorMessage(error)));
 				if (runTimedOut) {
 					throw new ToolError(
 						reattached
@@ -1867,6 +1877,8 @@ async function dispatchRun(
 							: `${error.message}. The tab could not be reattached and was released; open it again with browser.open().${longerBudgetHint(opts.timeoutMs)}`,
 					);
 				}
+				// The run's own error stands; the note says what the recycle did.
+				if (error instanceof Error) error.message = `${error.message}\n${interceptionResetNote(reattached)}`;
 			}
 			throw error;
 		}
@@ -2347,6 +2359,30 @@ export async function releaseTabsForOwner(ownerId: string, opts: ReleaseTabOptio
 		if (await releaseTab(name, { ...opts, keepPage })) count++;
 	}
 	return count;
+}
+
+/**
+ * Conversation end for `persist` tabs (issue #21359). `/new`, `/delete`, `/resume` of
+ * another session and `/clear` leave the conversation that opted a tab out of turn settle
+ * and idle close; an omp-launched tab must not then pin its host — and WebKit's renderer
+ * and network processes — for the rest of the process. Forks and branches continue the
+ * conversation and keep the flag. Clears the flag instead of
+ * closing, so the normal idle sweep reaps the tab once it has no run in flight, and a
+ * reuse by the same owner can opt back in. A persist page omp opened in the user's
+ * Chrome through the relay is the user's: it is left as it is.
+ */
+export function demotePersistTabsForOwner(ownerId: string): number {
+	if (!ownerId) return 0;
+	let demoted = 0;
+	for (const tab of tabs.values()) {
+		if (tab.ownerSessionId !== ownerId || tab.persist !== true) continue;
+		if (tab.kindTag !== "headless" && tab.kindTag !== "webkit" && tab.kindTag !== "tern") continue;
+		// An adopted Tern block is the user's own PiP: releasing it hands the block back, it is not ours to reap.
+		if (tab.backend === "tern" && tab.ternTab.adopted !== undefined) continue;
+		tab.persist = false;
+		demoted++;
+	}
+	return demoted;
 }
 
 /**
@@ -2858,6 +2894,7 @@ export function handleTabMessage(tab: WorkerTabSession, msg: WorkerOutbound): vo
 			pending.resolve(msg.payload);
 			return;
 		}
+		pending.recoverTab = msg.error.recoverTab;
 		pending.reject(errorFromPayload(msg.error));
 		return;
 	}
@@ -2953,7 +2990,8 @@ export async function selectFirefoxWorkerTab(
 			selected.resolve(msg.info);
 		} else if (msg.type === "select-failed" && msg.id === id) {
 			acknowledged.resolve();
-			selected.reject(errorFromPayload(msg.error));
+			const error = errorFromPayload(msg.error);
+			selected.reject(msg.error.recoverTab ? new FirefoxSelectionCleanupError(error.message, { cause: error }) : error);
 		}
 	});
 	const unlistenError = worker.onError(error => {
@@ -3552,15 +3590,13 @@ function errorFromPayload(payload: RunErrorPayload): Error {
 	}
 	const error = payload.rendererCrashed
 		? new RendererCrashedError(payload.message)
-		: payload.recoverTab
-			? new RecoverableWorkerError(payload.message)
-			: payload.isAbort
-				? new ToolAbortError()
-				: payload.navigationTimeout
-					? new NavigationTimeoutError(payload.message)
-					: payload.isToolError
-						? new ToolError(payload.message)
-						: new Error(payload.message);
+		: payload.isAbort
+			? new ToolAbortError()
+			: payload.navigationTimeout
+				? new NavigationTimeoutError(payload.message)
+				: payload.isToolError
+					? new ToolError(payload.message)
+					: new Error(payload.message);
 	error.name = payload.name;
 	if (payload.stack) error.stack = payload.stack;
 	if (payload.missingPageGlobal) addPageGlobalHint(error);

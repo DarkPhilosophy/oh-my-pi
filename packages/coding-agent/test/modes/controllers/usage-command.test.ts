@@ -676,7 +676,7 @@ describe("interactive /usage account visibility", () => {
 
 	const press = (id: string, raw: string) => mounted()?.handlers.onKey?.({ id, kind: "press", raw } as KeyEvent);
 
-	it("renders advisor status before usage refresh returns", async () => {
+	it("renders unavailable advisor selectors before usage refresh returns", async () => {
 		const refresh = Promise.withResolvers<UsageReport[] | null>();
 		const shell = rowsShell();
 		overlays = shell.overlays;
@@ -693,7 +693,11 @@ describe("interactive /usage account visibility", () => {
 					tokens: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 					cost: 0,
 					messages: { user: 0, assistant: 0, total: 0 },
-					advisors: [{ name: "Review advisor", status: "paused" }],
+					advisors: [
+						{ name: "Review advisor", status: "paused" },
+						{ name: "Reviewer", status: "no_model", unavailableModel: "missing-provider/missing-model:high" },
+						{ name: "Default", status: "no_model" },
+					],
 				}),
 				fetchUsageReports: () => refresh.promise,
 				modelRegistry: { authStorage },
@@ -705,6 +709,8 @@ describe("interactive /usage account visibility", () => {
 			expect(display()).toContain("Advisor Status");
 			expect(display()).toContain("Review advisor");
 			expect(display()).toContain("[off]");
+			expect(display()).toMatch(/Reviewer[^\n]*\n[^\n]*"missing-provider\/missing-model:high" is unavailable/);
+			expect(display()).toMatch(/Default[^\n]*\n[^\n]*No model is assigned to the 'advisor' role/);
 		} finally {
 			refresh.resolve([]);
 			await result;

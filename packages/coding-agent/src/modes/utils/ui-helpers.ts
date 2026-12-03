@@ -39,6 +39,7 @@ import {
 } from "../../session/transcript/transcript-render-helpers";
 import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
+import type { QueuedMessageGroup } from "../../ui/dock/queue";
 import type { Shell, TranscriptBlock } from "../../ui/shell";
 import { NoticeLine, StatusBlock, StatusNotice, StrippedToolCalls } from "../../ui/transcript/messages/notices";
 import { ToolActivity } from "../../ui/transcript/messages/panel";
@@ -1186,12 +1187,11 @@ export class UiHelpers {
 			toggleKey: this.ctx.keybindings.keysFor("app.message.expandQueue")[0] ?? "",
 		});
 		queue.onEdit = () => this.ctx.handleDequeue();
-		queue.groups.set(
-			[
-				{ label: "Steering", messages: steeringMessages },
-				{ label: "After yield", messages: followUpMessages },
-			].filter(group => group.messages.length > 0),
-		);
+		const groups: QueuedMessageGroup[] = [
+			{ kind: "steering", messages: steeringMessages },
+			{ kind: "follow-up", messages: followUpMessages },
+		];
+		queue.groups.set(groups.filter(group => group.messages.length > 0));
 	}
 
 	queueCompactionMessage(
@@ -1432,11 +1432,10 @@ export class UiHelpers {
 			// recordLocalSubmission and dispose manually in the catch. Skill prompts
 			// are rebuilt as user-attributed custom messages so queued `/skill:` text
 			// is not sent as a literal prompt after compaction.
-			let promptPromise: Promise<unknown>;
 			if (isKnownSkillCommand(this.ctx, first.text)) {
 				const built = await buildSkillCommandPrompt(this.ctx, first.text, first.mode, first.images);
-				promptPromise = built
-					? this.ctx.session
+				if (built) {
+					this.ctx.session
 						.promptCustomMessage(built.message, {
 							...built.options,
 							onPromptQueued: onFirstQueued,
@@ -1444,11 +1443,11 @@ export class UiHelpers {
 						})
 						.then(sent => {
 							if (sent === false) onFirstDropped();
-						}, onFirstFailed)
-					: Promise.resolve();
+						}, onFirstFailed);
+				}
 			} else {
 				const disposeFirstPrompt = this.ctx.recordLocalSubmission(first.text, first.images?.length ?? 0);
-				promptPromise = this.ctx.session
+				this.ctx.session
 					.prompt(first.text, {
 						streamingBehavior: first.mode === "followUp" ? "followUp" : "steer",
 						images: first.images,
@@ -1474,7 +1473,6 @@ export class UiHelpers {
 			// The dispatch above bypasses `getUserInput`, so nothing would schedule
 			// the next loop iteration for a prompt queued during compaction.
 			if (this.ctx.loopModeEnabled) this.ctx.armLoopAutoSubmit();
-			void promptPromise;
 		} catch (error) {
 			restoreQueue(error);
 		}

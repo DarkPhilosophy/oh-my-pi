@@ -73,6 +73,8 @@ export interface ThemeExportColors {
 
 const listeners = new Set<(change: ThemeChange) => void>();
 let preferences: ThemePreferences = {};
+/** Symbol preset the terminal dictates over the preference ({@link setTerminalSymbolPreset}). */
+let terminalSymbolPreset: SymbolPreset | undefined;
 let controller: ThemeController | undefined;
 /** What the theme last followed: the driver's capabilities, else the environment's. */
 let followed: ThemeCapabilities | undefined;
@@ -105,7 +107,10 @@ export function initTheme(options: ThemeInitOptions = {}): void {
 	followed = capabilities ?? environmentCapabilities(environment);
 	if (appearance) followed = { ...followed, dark: appearance === "dark" };
 	controller?.dispose();
-	controller = new ThemeController(preferences, publish);
+	controller = new ThemeController(
+		{ ...preferences, symbolPreset: terminalSymbolPreset ?? preferences.symbolPreset },
+		publish,
+	);
 	controller.initSync(followed);
 	if (watch) controller.watch();
 }
@@ -217,10 +222,24 @@ export async function setThemeSlot(appearance: "dark" | "light", name: string): 
 	await controller?.setSlot(appearance, name);
 }
 
-/** Symbol preset override (`symbolPreset`); unset uses the theme file's preset. */
+/**
+ * Symbol preset override (`symbolPreset`); unset uses the theme file's preset. A terminal's preset
+ * ({@link setTerminalSymbolPreset}) outranks it until cleared.
+ */
 export async function setSymbolPreset(preset: SymbolPreset | undefined): Promise<void> {
 	preferences = { ...preferences, symbolPreset: preset };
-	await controller?.setSymbolPreset(preset);
+	if (terminalSymbolPreset === undefined) await controller?.setSymbolPreset(preset);
+}
+
+/**
+ * Symbol preset the terminal itself dictates, outranking the `symbolPreset` preference across
+ * {@link initTheme} restarts and preference writes; `undefined` hands the preference back. The app
+ * frame sets `nerd` while Tern renders it natively (Tern draws omp's icons with its own Nerd Font).
+ */
+export async function setTerminalSymbolPreset(preset: SymbolPreset | undefined): Promise<void> {
+	if (preset === terminalSymbolPreset) return;
+	terminalSymbolPreset = preset;
+	await controller?.setSymbolPreset(preset ?? preferences.symbolPreset);
 }
 
 /** Color-blind mode (`colorBlindMode`): diff additions shift from green toward blue. */

@@ -12,6 +12,8 @@ import { type CorpusCase, corpusEnvironment } from "@oh-my-pi/pi-tui/testing/cor
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { TspPrefsProps } from "@oh-my-pi/pi-wire";
 import type { WatchdogConfigDoc } from "../../../src/advisor/advisor-config-types";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { loadWatchdogConfigFile, saveWatchdogConfigFile } from "../../../src/advisor/config";
 import { fullscreenMenuView } from "../../../src/modes/controllers/selector-views";
 import { nativeShell } from "../../helpers/native-shell";
 import { nodeAtKeypath } from "../overlays/panels/harness";
@@ -184,6 +186,56 @@ test("native picker returns to the selected field, and a removed picker cannot a
 		{ mode: "agent-end", model: "anthropic/claude-sonnet-4-5:high" },
 		{ mode: undefined, model: "ollama/llama-3.1-70b" },
 	]);
+});
+
+test("an unavailable advisor model survives confirmation until a replacement is selected", async () => {
+	await using temp = await TempDir.create("omp-advisor-picker-");
+	const file = temp.join("WATCHDOG.yml");
+	const selector = "missing-provider/missing-model:high";
+	await Bun.write(file, `advisors:\n  - name: Reviewer\n    model: ${selector}\n`);
+	const env = corpusEnvironment("dark");
+	const saves: Promise<void>[] = [];
+	const { root } = buildAdvisorConfig("unavailable-model", "dark", {
+		save: (_scope, doc) => {
+			const save = saveWatchdogConfigFile(file, doc);
+			saves.push(save);
+			return save;
+		},
+	});
+	const driven = { root, height: HEIGHT };
+	const width = 100;
+	const screen = () => Bun.stripANSI(paintNode(env, root, width, HEIGHT).rows.join("\n"));
+	const press = (...keys: string[]) => {
+		for (const key of keys) sendInput(env, driven, key, width);
+	};
+	const up = "\x1b[A";
+	const down = "\x1b[B";
+	const enter = "\r";
+	const esc = "\x1b";
+	const warning = `Unavailable model: ${selector}`;
+
+	press(enter, down, down);
+	expect(screen()).toContain("Unavailable model:");
+	press(enter, enter);
+	expect(screen()).toContain(warning);
+
+	// Filtering the list is not a choice, even when only one model matches.
+	press(..."sonnet", enter);
+	expect(screen()).toContain(warning);
+	expect(screen()).not.toContain("unsaved");
+	press(esc, esc, esc, down, down, down, enter);
+	expect(saves).toHaveLength(1);
+	await saves[0];
+	expect((await loadWatchdogConfigFile(file)).advisors[0]?.model).toBe(selector);
+
+	press(up, up, up, enter, down, down, enter, ..."sonnet", down, enter);
+	expect(screen()).toContain("Thinking effort for anthropic/claude-sonnet-4-5");
+	press(down, enter);
+	expect(screen()).toContain("unsaved");
+	press(esc, down, down, down, enter);
+	expect(saves).toHaveLength(2);
+	await saves[1];
+	expect((await loadWatchdogConfigFile(file)).advisors[0]?.model).toMatch(/^anthropic\/claude-sonnet-4-5:[a-z]+$/);
 });
 
 describe.skipIf(!hasCorpus(SCREEN))("overlays/advisor-config corpus", () => {

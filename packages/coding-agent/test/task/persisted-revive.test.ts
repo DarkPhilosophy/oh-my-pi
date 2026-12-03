@@ -196,6 +196,8 @@ async function createPersistedSession(cwd: string, init: InitContract = {}): Pro
 interface ReviveOwnerOptions {
 	extensionRoots?: () => EffectiveExtensionRoots;
 	preparedExtensions?: readonly PreparedExtension[];
+	/** The root's `allowRestrictedExtensionTools` policy. */
+	allowRestrictedExtensionTools?: boolean;
 	authStorage?: AuthStorage;
 	modelRegistry?: ModelRegistry;
 	settings?: Settings;
@@ -213,6 +215,7 @@ function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
 			return owner.extensionRoots?.() ?? MERGE_ROOTS;
 		},
 		preparedExtensions: owner.preparedExtensions,
+		allowRestrictedExtensionTools: owner.allowRestrictedExtensionTools === true,
 		getSessionAgents: () => owner.sessionAgents ?? [],
 		model: owner.model,
 	} as unknown as AgentSession;
@@ -440,6 +443,36 @@ describe("persisted subagent revival", () => {
 		expect(revived.getActiveToolNames()).toEqual(expect.arrayContaining(["read", "yield"]));
 		expect(revived.getEnabledToolNames()).not.toContain("bash");
 		expect(revived.getEnabledToolNames()).not.toContain("owner_policy_escalation");
+	});
+
+	it("admits owner extension tools in restricted revival when the root opted in (#20291)", async () => {
+		const cwd = makeTempDir();
+		const toolExtension: PreparedExtension = {
+			path: "<owner-tools>",
+			resolvedPath: "<owner-tools>",
+			factory: pi => {
+				pi.registerTool({
+					name: "owner_probe",
+					label: "Owner Probe",
+					description: "An owner extension tool admitted by the root's opt-in.",
+					parameters: type({}),
+					async execute() {
+						return { content: [{ type: "text", text: "probe" }] };
+					},
+				});
+			},
+			error: null,
+		};
+		const { revive } = await realReviver(
+			cwd,
+			{ restrictToolNames: true, modelRole: "default" },
+			{ preparedExtensions: [toolExtension], allowRestrictedExtensionTools: true },
+		);
+
+		const revived = await revive();
+		expect(revived.getAllToolNames()).toContain("owner_probe");
+		// Admitted, but the persisted roster does not name it.
+		expect(revived.getEnabledToolNames()).not.toContain("owner_probe");
 	});
 
 	it("anchors wake-turn artifacts to the revived ref's own dir and keeps a completed report (#11563)", async () => {
@@ -894,7 +927,7 @@ describe("persisted subagent revival", () => {
 	it.each([false, true])("inherits the nearest live ancestor scope across a parked parent=%s", async parkedParent => {
 		AgentRegistry.resetGlobalForTests();
 		const cwd = makeTempDir();
-		const sessionFile = await createPersistedSession(cwd, undefined, undefined, "on");
+		const sessionFile = await createPersistedSession(cwd, { advisor: "on" });
 		const parentScope = new AdvisorScope();
 		parentScope.setSuppressed(true);
 		const parentSession = { ...createSessionDefaults(), advisorScope: parentScope } as unknown as AgentSession;
@@ -922,9 +955,7 @@ describe("persisted subagent revival", () => {
 			return { session: createRevivedSession([]).session } as CreateAgentSessionResult;
 		});
 		const ref = { ...createRef(sessionFile), parentId: parkedParent ? "parked-parent" : "revived-parent" };
-		const reviver = await createFactory(cwd)(ref);
-		if (!reviver) throw new Error("Expected a persisted reviver");
-		await reviver(ref);
+		await (await reviverFor(cwd, ref))(ref);
 		expect(capturedOptions?.advisorScope).toBe(parentScope);
 		const descendantScope = new AdvisorScope(capturedOptions?.advisorScope);
 		expect(descendantScope.suppressed).toBe(true);
@@ -960,6 +991,12 @@ describe("persisted subagent revival", () => {
 		expect(resolveThresholdTokens(200_000, revivedCompaction)).toBe(144_000);
 		expect(shouldCompact(130_000, 200_000, revivedCompaction)).toBe(false);
 		expect(shouldCompact(144_001, 200_000, revivedCompaction)).toBe(true);
+	});
+
+	it("caps a revived subagent's cache warming at streaming, like a fresh spawn, so it never warms once settled", async () => {
+		const created = stubCreate();
+		await revivePersisted({}, { settings: Settings.isolated({ "providers.cacheWarming": "idle" }) });
+		expect(created.options?.cacheWarming).toBe("streaming");
 	});
 
 	it("reinstalls the spawn's subagent fallback chain so it still routes at a changed effort (#13789)", async () => {

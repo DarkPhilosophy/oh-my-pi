@@ -3,13 +3,11 @@ import { escapeLength, stripEscapes } from "../../text/ansi";
 import { padTo, visibleWidth } from "../../text/width";
 import { wrapTmuxPassthrough } from "../mux/tmux";
 import { column } from "../output/ansi";
-import { kittyDeletePlacement } from "./kitty";
 import { type SixelBands, sixelBands, sliceSixel } from "./sixel-window";
 
 const ANCHOR = /\x1b7\x1b\[(\d+)A/;
 const TMUX = "\x1bPtmux;";
 const ST = "\x1b\\";
-const DIRECT_KITTY = /\x1b_Ga=p,q=2,C=1,i=(\d+),p=(\d+),/;
 const DRAW = /\x1b(?:_Ga=[pT],|\]1337;File=|P(?:[\d;]*q|tmux;|\x1b(?:_G|\]1337;)))/;
 
 interface Anchored {
@@ -91,24 +89,6 @@ export function clipViewportImages(
 		if (stripEscapes(frame[target]!) !== stripEscapes(blank)) continue; // Never replace another row's chrome.
 		frame[target] = a.prefix + (height === 1 ? sequence : `\x1b7\x1b[${height - 1}A${sequence}\x1b8`) + a.suffix;
 	}
-}
-
-/** Assign an alternate-screen position to a direct Kitty band and encode how to remove just that placement. */
-export function alternatePlacement(row: string, y: number): { row: string; deletion: string } | undefined {
-	if (!row.includes("\x1b_Ga=p,")) return undefined;
-	const match = DIRECT_KITTY.exec(row);
-	if (!match) return undefined;
-	// Direct placement IDs are per image. The same blob can appear twice at the same fitted size
-	// (an attachment reused in two turns). Address its alternate placements by screen row, outside
-	// the 24-bit range reserved for virtual placements, so showing one copy never moves the other.
-	const id = Number(match[1]);
-	const placement = 0x100_0000 + y;
-	const at = match.index + match[0].length - match[2]!.length - 1;
-	const multiplexer = row.includes(TMUX) ? "tmux" : row.includes("\x1bP\x1b_G") ? "screen" : null;
-	return {
-		row: row.slice(0, at) + placement + row.slice(at + match[2]!.length),
-		deletion: kittyDeletePlacement(id, placement, multiplexer),
-	};
 }
 
 /** Dirty cells which row-string equality misses: an iTerm/SIXEL anchor draws into the rows above it. */

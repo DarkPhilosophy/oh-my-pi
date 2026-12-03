@@ -212,11 +212,6 @@ export function sectionDiagnostics(node: UiNode): FileDiagnostics | undefined {
 	return (node.props() as { term?: { diagnostics?: FileDiagnostics } }).term?.diagnostics;
 }
 
-/** A numbered code row: the dim gutter (`  1 `) then the code. */
-export function gutterRow(theme: Theme, number: number, gutterWidth: number, code: string): string {
-	return `${theme.fg("dim", `${String(number).padStart(gutterWidth, " ")} `)}${code}`;
-}
-
 /** A numbered row wrapped to `width`, continuation rows indented under the code. */
 export function wrapGutterRow(
 	theme: Theme,
@@ -233,7 +228,7 @@ export function wrapGutterRow(
 	);
 }
 
-/** Rows of `text` wrapped to `width` (blank lines kept). */
+/** Wrap each supplied row without dropping blank or control-only rows. */
 export function wrapLines(lines: readonly string[], width: number): string[] {
 	const rows: string[] = [];
 	for (const line of lines) {

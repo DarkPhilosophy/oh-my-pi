@@ -5,7 +5,7 @@ import { Shell } from "../../../src/ui/shell/shell";
 import type { SettingsDisplayEntry, SettingsHost } from "../../../src/config/settings-defs";
 import { SettingsWindow } from "../../../src/ui/overlays/settings/settings";
 import { nativeShell } from "../../helpers/native-shell";
-import { mountSettingsWindow, settingsScreen } from "../../helpers/settings-window";
+import { settingsScreen, setupSettingsWindow } from "../../helpers/settings-window";
 
 const entries: readonly SettingsDisplayEntry[] = [
 	{
@@ -127,7 +127,7 @@ async function openSettings(initial: Record<string, unknown> = {}) {
 			context,
 			callbacks: {
 				onChange: (id, value) => changes.push([id, value]),
-				onCancel: () => {},
+				onCancel: () => { },
 				onThemePreview: name => void previews.push(name),
 				describeStatusLinePreview: () => jsx("text", { text: "STATUS_SAMPLE" }),
 			},
@@ -174,6 +174,8 @@ async function openSettings(initial: Record<string, unknown> = {}) {
 }
 
 describe("settings over the negotiated native protocol", () => {
+	const mountSettingsWindow = setupSettingsWindow();
+
 	it("keeps settings usable in a generic card when a native peer has no prefs kind", async () => {
 		await using ui = await nativeShell(new Shell(), { kinds: TSP_KINDS.filter(kind => kind !== "prefs") });
 		const context = settingsFixture();
@@ -181,7 +183,7 @@ describe("settings over the negotiated native protocol", () => {
 			SettingsWindow({
 				context,
 				viewportRows: () => ui.shell.size().rows,
-				callbacks: { onChange: () => {}, onCancel: () => {} },
+				callbacks: { onChange: () => { }, onCancel: () => { } },
 			}),
 		);
 		const screen = () =>

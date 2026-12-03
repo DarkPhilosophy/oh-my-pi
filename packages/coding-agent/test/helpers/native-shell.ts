@@ -1,3 +1,4 @@
+import type { TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
 import { encodeTsp, encodeTspJson } from "@oh-my-pi/pi-tui/native/apc";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -31,11 +32,16 @@ export interface NativePage {
 	region(id: "main" | "dock" | "layer"): unknown;
 }
 
+/** How {@link nativeShell} sets up its Tern peer and starts the shell. */
+export interface NativeShellOptions extends Pick<FakeTernOptions, "features" | "kinds"> {
+	/** Negotiate the same native protocol over a Herdr-style relay instead of direct terminal identity. */
+	readonly relay?: boolean;
+	/** Starts the shell on the Tern stream (default: `shell.start` in the `omp.session` role). */
+	readonly start?: (driver: TerminalDriverOptions) => Promise<void>;
+}
+
 /** Start the app's shell on a byte stream with a Tern peer and inspect its negotiated native document. */
-export async function nativeShell(
-	shell = new Shell(),
-	{ relay, ...peer }: Pick<FakeTernOptions, "features" | "kinds"> & { readonly relay?: boolean } = {},
-) {
+export async function nativeShell(shell = new Shell(), { relay, start, ...peer }: NativeShellOptions = {}) {
 	const tern = new FakeTern({ features: ["aside", "settle"], ...peer, autoAck: false });
 	const term = memoryTerminal({
 		columns: tern.columns,
@@ -51,7 +57,7 @@ export async function nativeShell(
 		if (event.type === "tsp" && (event.verb === "r" || event.verb === "e"))
 			term.feed(encodeTsp(event.verb, event.body, event.params));
 	});
-	await shell.start({ theme: currentTheme, driver: term.options, role: "omp.session" });
+	await (start ?? (driver => shell.start({ theme: currentTheme, driver, role: "omp.session" })))(term.options);
 	const sf = tern.frames[0]?.sf;
 	if (!shell.native() || !sf) throw new Error("The shell did not negotiate Tern");
 	const flush = () => {

@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, it } from "bun:test";
 import { settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { cfgComposerPredictions } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgComposerPredictions, cfgFollowUpMode, cfgSteeringMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { settingsScreen, setupSettingsWindow } from "../../helpers/settings-window";
@@ -67,5 +67,17 @@ describe("settings search selection", () => {
 		expect(selectedRow(term)).toBe("");
 		expect(highlightedTab(term)).toBe("");
 		expect(settingsScreen(term)).toContain("No matching settings");
+	});
+
+	it("changes each queue mode independently through the terminal settings", () => {
+		cfgSteeringMode.set(settings, "one-at-a-time");
+		cfgFollowUpMode.set(settings, "all");
+		const term = mountSettingsWindow();
+		term.type("steering mode");
+		for (let i = 0; i < 10 && !selectedRow(term).includes("Steering Mode"); i++) term.press("up");
+		expect(selectedRow(term)).toContain("Steering Mode");
+		term.press("enter");
+		expect(cfgSteeringMode.get(settings)).toBe("coalescing");
+		expect(cfgFollowUpMode.get(settings)).toBe("all");
 	});
 });

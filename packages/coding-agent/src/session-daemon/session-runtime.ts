@@ -64,7 +64,7 @@ import { calculateTokensPerSecond } from "../utils/token-rate";
 import { DAEMON_PROTOCOL_MAJOR } from "./protocol";
 import type { DaemonConnectionSnapshot } from "./status";
 import { HostedTerminal, type HostedTerminalDescriptor } from "./terminal-bridge";
-import { cfgImagesAutoResize } from "../modes/settings";
+import { cfgImagesNoAutoResize } from "../modes/settings";
 
 /** Narrow session surface owned by the daemon registry. */
 export type DaemonSession = {
@@ -497,8 +497,8 @@ async function createAgentSessionRuntimeInScope(
 		const processedFiles =
 			initialArgs.fileArgs.length > 0
 				? await processFileArguments(initialArgs.fileArgs, {
-						autoResizeImages: cfgImagesAutoResize.get(result.session.settings),
-					})
+					autoResizeImages: !cfgImagesNoAutoResize.get(result.session.settings),
+				})
 				: undefined;
 		({ initialMessage, initialImages } = buildInitialMessage({
 			parsed: initialArgs,
@@ -692,12 +692,12 @@ async function createAgentSessionRuntimeInScope(
 	let terminalOutputBacklog = () => 0;
 	let hosted:
 		| {
-				attachmentId: string;
-				terminal: HostedTerminal;
-				mode: InteractiveMode;
-				startup: Promise<void>;
-				task: Promise<void>;
-		  }
+			attachmentId: string;
+			terminal: HostedTerminal;
+			mode: InteractiveMode;
+			startup: Promise<void>;
+			task: Promise<void>;
+		}
 		| undefined;
 	const requestClientExit = (): void => {
 		void hosted?.mode.detachHosted("exit");
@@ -1169,8 +1169,8 @@ export function createAgentSessionRuntime(options: CreateAgentSessionRuntimeOpti
 				session: runtime.session,
 				...(runtime.protectedJobCount
 					? {
-							protectedJobCount: () => runInScope(() => runtime.protectedJobCount?.() ?? 0),
-						}
+						protectedJobCount: () => runInScope(() => runtime.protectedJobCount?.() ?? 0),
+					}
 					: {}),
 				snapshot: () => runInScope(() => runtime.snapshot()),
 				command: (command: unknown, attachmentId?: string) =>

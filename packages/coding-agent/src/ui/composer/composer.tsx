@@ -57,6 +57,7 @@ import { terminalIdentity } from "@oh-my-pi/pi-tui/driver/session";
 import "../styles/composer";
 import { type AutocompleteItem, midPromptSkillTokenMatches } from "../../autocomplete/autocomplete";
 import { getGithubRefContext, getGithubRefSuggestions } from "../../autocomplete/github-ref";
+import { CHIP_BAND_ROWS } from "../styles/composer/chips";
 import type { UnifiedMentionSnapshot } from "../../autocomplete/mentions/engine";
 import { mentionTypedPart } from "../../autocomplete/mentions/parse";
 import { mentionScopeToken } from "../../autocomplete/mentions/scopes";
@@ -582,11 +583,17 @@ export class Composer {
 
 	/** Undo the last meaningful edit, optionally skipping an accepted action's typed trigger. */
 	undo(transientText = ""): void {
+		this.#stepHistory("undo", transientText);
+	}
+
+	#stepHistory(direction: "undo" | "redo", transientText = ""): void {
+		// A speech preview must never become an undo or redo snapshot.
+		if (this.#volatile.peek()) return;
 		const text = this.#text();
 		const cursor = this.#cursor();
 		const start = cursor - transientText.length;
 		let current = { text, cursor };
-		const hasTrigger = transientText !== "" && start >= 0 && text.slice(start, cursor) === transientText;
+		const hasTrigger = direction === "undo" && transientText !== "" && start >= 0 && text.slice(start, cursor) === transientText;
 		if (hasTrigger) {
 			const before = text.slice(0, start);
 			const after = text.slice(cursor);
@@ -601,14 +608,15 @@ export class Composer {
 			});
 			this.#historyIndex = -1;
 		}
-		const last = this.#history.undo(current) ?? (hasTrigger ? current : undefined);
-		if (!last) return;
+		const snapshot = this.#history[direction](current) ?? (hasTrigger ? current : undefined);
+		if (!snapshot) return;
+		this.field.fieldSelection!.anchor = null;
 		this.#typingAt = -1;
 		this.#closeCompletion();
 		this.#revision++;
 		batch(() => {
-			this.#text.set(last.text);
-			this.#cursor.set(last.cursor);
+			this.#text.set(snapshot.text);
+			this.#cursor.set(Math.min(snapshot.cursor, snapshot.text.length));
 		});
 		this.#afterEdit("", true);
 	}
@@ -1307,6 +1315,18 @@ export class Composer {
 		const text = this.#text();
 		return this.#atoms().filter(atom => atom.kind !== "token" && text.includes(atom.label));
 	}
+
+	/** Ranges of the draft that chips cover (attachments and token chips), in text order. */
+	chipRanges(): readonly { readonly from: number; readonly to: number }[] {
+		return atomRanges(this.#text(), this.#atoms());
+	}
+
+	/**
+	 * Rows the terminal's attachment band takes above the editor: one 12×4 chip card plus its
+	 * borders while the draft has chips, 0 without (`paintChips` paints a fixed-height band).
+	 * Memoized, so readers rerun only when a chip appears or the last one leaves, not per keystroke.
+	 */
+	readonly chipsBandRows = computed(() => (this.chips().length > 0 ? CHIP_BAND_ROWS : 0));
 
 	/**
 	 * A paste into the field: the app's handlers first ({@link addPasteHandler}), then a large
@@ -2136,6 +2156,10 @@ export class Composer {
 		}
 		if (this.#backslashSubmit(key)) return true;
 		const bindings = getKeybindings();
+		if (!vim && bindings.matches(key, "tui.editor.redo")) {
+			this.#stepHistory("redo");
+			return true;
+		}
 		const submit = bindings.matches(key, "tui.input.submit");
 		const tab = bindings.matches(key, "tui.input.tab");
 		const right = bindings.matches(key, "tui.editor.cursorRight");

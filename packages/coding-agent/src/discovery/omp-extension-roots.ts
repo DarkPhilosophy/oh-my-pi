@@ -165,11 +165,6 @@ export function clearOmpExtensionCliRoots(): void {
 	state.mode = "merge";
 }
 
-/** Inspect currently-injected CLI roots (read-only). Exposed for diagnostics + tests. */
-export function getInjectedOmpExtensionCliRoots(): readonly OmpExtensionRoot[] {
-	return cliRootState().roots.map(({ path: p, level }) => ({ path: p, level, name: path.basename(p) }));
-}
-
 interface ScopeDirs {
 	project: string;
 	user: string;
