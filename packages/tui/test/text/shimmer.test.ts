@@ -14,7 +14,7 @@ describe("terminal shimmer", () => {
 		const close = `\x1b]8;;${end}`;
 		const link = `${open}a😀b${close}`;
 		const italic = "\x1b[3mtilt\x1b[23m";
-		const drawn = shimmerText(`${link} ${italic}`, 333, "classic", tiers);
+		const drawn = shimmerText(`${link} ${italic}`, 525, "classic", tiers);
 		expect(drawn).toContain(`${open}${CREST}a😀b\x1b[39m${close}`);
 		const start = drawn.indexOf("\x1b[3m");
 		const stop = drawn.indexOf("\x1b[23m", start + 1);
@@ -28,7 +28,7 @@ describe("terminal shimmer", () => {
 		const grapheme = "👩‍🔬";
 		const tail = "abcdefghijklmnop";
 		const text = `......${grapheme}${tail}`;
-		const drawn = shimmerText(text, 333, "classic", tiers);
+		const drawn = shimmerText(text, 525, "classic", tiers);
 		expect(drawn).toContain(`${CREST}...\x1b[39m`);
 		expect(drawn).toContain(`\x1b[90m.${grapheme}${tail}\x1b[39m`);
 		expect(Bun.stripANSI(drawn)).toBe(text);

@@ -6,24 +6,26 @@
  * exits: no auto-backgrounding, async jobs, output minimizing, or model-facing
  * notices. The cell's deadline and abort signal bound the run. Commands share
  * one persistent shell per agent session (separate from the `bash` tool's):
- * variables and functions carry over, but each command starts in the session
- * cwd or its own `cwd`.
+ * variables and functions carry over, but each command starts in the session cwd.
  * The session's tool commands run in it too, each reported as a status event
  * under its tool name.
  */
 import { ToolError } from "../tools/tool-errors";
+import { bashInterception } from "../tools/bash-interceptor";
+import { extractLeadingCdTarget } from "../tools/shell-tokenize";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { shellChangeSnapshots } from "../commit/selective/journal";
-import { executeBash } from "../exec/bash-executor";
+import { executeBash, sessionShellEnv } from "../exec/bash-executor";
 import { createToolCommandHandler, toolCommandNames } from "../exec/tool-command-host";
 import { cfgBashGitGuard } from "../exec/settings";
 import { sessionResolveContext } from "../internal-urls/context";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
 import { ovnfsCommand } from "../task/settings";
 import type { ToolSession } from "../tools";
-import { resolveToCwd } from "../tools/path-utils";
+import { owningSessionId } from "../tools/session-id";
 import { sessionShellSpeech } from "../tts/shell-speech";
 import type { JsStatusEvent } from "./js/shared/types";
+import type { FileChange } from "../tools/file-changes";
 
 /** Synthetic bridge name reserved for the `sh` helper across both runtimes. */
 export const EVAL_SHELL_BRIDGE_NAME = "__shell__";
@@ -37,6 +39,8 @@ export interface EvalShellBridgeOptions {
 	/** Enclosing eval call, for the tool commands the command runs. */
 	parentToolCallId?: string;
 	emitStatus?: (event: JsStatusEvent) => void;
+	/** Each file the command changed, for the eval card; the session's journal records it either way. */
+	onFileChange?: (change: FileChange) => void;
 }
 
 /** A finished `sh` command; the kernel helper raises `ShellError` unless `exitCode` is 0. */
@@ -56,8 +60,7 @@ export interface EvalShellResult {
  */
 export async function runEvalShell(args: unknown, options: EvalShellBridgeOptions): Promise<EvalShellResult> {
 	if (!isRecord(args) || typeof args.command !== "string") throw new ToolError("sh() expects a command string");
-	const { command, cwd, timeout } = args;
-	if (cwd !== undefined && typeof cwd !== "string") throw new ToolError("sh() cwd must be a string");
+	const { command, timeout } = args;
 	if (timeout !== undefined && (typeof timeout !== "number" || !(timeout >= 0))) {
 		throw new ToolError("sh() timeout must be a non-negative number of seconds");
 	}
@@ -68,32 +71,48 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 	let truncated = false;
 	const names = toolCommandNames(session);
 	const toolContext = session.getToolContext?.();
+	// Same redirect-to-dedicated-tool guidance the bash tool gives; surfaces as a ShellError.
+	const interception = bashInterception(
+		session.settings,
+		command,
+		extractLeadingCdTarget(command)?.rest ?? command,
+		undefined,
+		toolContext?.toolNames ?? [],
+		new Set(names),
+		false, // Eval's shell bridge does not dispatch Bash-tool forwarding.
+	);
+	if (interception) {
+		const output = interception.message ?? "Command blocked";
+		options.emitStatus?.({ op: "run", cmd: command, code: 1, output, hasError: true });
+		return { output, exitCode: 1 };
+	}
 	const commands =
 		names.length === 0
 			? undefined
 			: {
-					names,
-					handler: createToolCommandHandler({
-						session,
-						toolCallId: `sh-${crypto.randomUUID()}`,
-						signal,
-						context: toolContext && {
-							...toolContext,
-							programmatic: true,
-							parentToolCallId: options.parentToolCallId,
-						},
-						onDispatch: dispatch => {
-							options.emitStatus?.({
-								op: dispatch.tool,
-								mode: dispatch.mode,
-								code: dispatch.exitCode,
-								...(dispatch.exitCode === 0 ? {} : { hasError: true }),
-							});
-						},
-					}),
-				};
+				names,
+				handler: createToolCommandHandler({
+					session,
+					toolCallId: `sh-${crypto.randomUUID()}`,
+					signal,
+					context: toolContext && {
+						...toolContext,
+						programmatic: true,
+						parentToolCallId: options.parentToolCallId,
+					},
+					onDispatch: dispatch => {
+						options.emitStatus?.({
+							op: dispatch.tool,
+							mode: dispatch.mode,
+							code: dispatch.exitCode,
+							...(dispatch.exitCode === 0 ? {} : { hasError: true }),
+						});
+					},
+				}),
+			};
 	const result = await executeBash(command, {
-		cwd: cwd ? resolveToCwd(cwd, session.cwd) : session.cwd,
+		cwd: session.cwd,
+		env: sessionShellEnv({ id: owningSessionId(session), file: session.getSessionFile() }),
 		// 0 disables the executor deadline: the cell's own deadline governs.
 		timeout: timeout === undefined ? 0 : timeout * 1000,
 		signal,
@@ -108,8 +127,13 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 			context: sessionResolveContext(session, { signal }),
 			tier: "read",
 			onFileChange:
-				session.recordFileChange &&
-				(change => session.recordFileChange?.({ tool: "eval", ...shellChangeSnapshots(change) })),
+				session.recordFileChange || options.onFileChange
+					? change => {
+						const snapshots = shellChangeSnapshots(change);
+						options.onFileChange?.(snapshots);
+						session.recordFileChange?.({ tool: "eval", ...snapshots });
+					}
+					: undefined,
 		}).shellFilesystem(),
 		speech: sessionShellSpeech(session),
 		commands,

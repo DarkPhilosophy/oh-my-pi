@@ -247,31 +247,29 @@ describe("issue #3656 /shake mid-stream preserves the in-flight assistant turn",
 		// An old background task: its persisted result said "running", so the
 		// handle stayed in pendingTools long after the job ended. Its call is no
 		// longer in the rebuilt transcript (compacted away) nor in the stream.
-		const oldTask = new ToolExecutionComponent(
-			"task",
-			{ tasks: [] },
-			{},
-			undefined,
-			mode.ui,
-			tempDir.path(),
-			"old-task",
-		);
+		const oldTask = mode.presentToolCall({
+			name: "task",
+			args: { description: "retired task", prompt: "go" },
+			tool: undefined,
+			cwd: tempDir.path(),
+			id: "old-task",
+		});
 		oldTask.updateResult(
 			{
 				content: [{ type: "text", text: "started" }],
 				details: { async: { state: "running", jobId: "Old", type: "task" } },
-			} as never,
+			},
 			false,
+			"old-task",
 		);
 		oldTask.parkAsBackground();
-		mode.chatContainer.addChild(oldTask);
 		mode.pendingTools.set("old-task", oldTask);
 
 		mode.rebuildChatFromMessages();
 
 		// Regression: the ancient Task card was re-mounted below the compaction
 		// divider as if an agent had just spawned it.
-		expect(mode.chatContainer.children).not.toContain(oldTask);
+		expect(blocks()).not.toContain(oldTask.block);
 		expect(mode.pendingTools.has("old-task")).toBe(false);
 		expect(mode.pendingTools.has("call-1")).toBe(true);
 	});
@@ -308,7 +306,7 @@ describe("issue #3656 /shake mid-stream preserves the in-flight assistant turn",
 				isStreaming: true,
 				buildTranscriptSessionContext: () => ({ messages: [] }),
 				getToolByName: () => undefined,
-				sessionManager: { getCwd: () => tempDir.path() },
+				sessionManager: { getCwd: () => tempDir.path(), getEntries: () => [] },
 				retryAttempt: undefined,
 				agent: { state: {}, getPendingToolResults: () => [] },
 			}),

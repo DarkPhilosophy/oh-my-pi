@@ -18,7 +18,15 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getAgentDir, isEnoent, logger, MAIN_CONFIG_FILENAMES, tryParseJson } from "@oh-my-pi/pi-utils";
+import {
+	createProjectDirContextKey,
+	getAgentDir,
+	getProjectDirContextValue,
+	isEnoent,
+	logger,
+	MAIN_CONFIG_FILENAMES,
+	tryParseJson,
+} from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import { readDirEntries, readFile } from "../capability/fs";
 import type { ExtensionRootMode, LoadContext } from "../capability/types";
@@ -64,8 +72,16 @@ interface InvocationRootScope {
 
 const invocationRootScope = new AsyncLocalStorage<InvocationRootScope>();
 
-let injectedCliRoots: InjectedRoot[] = [];
-let injectedCliRootMode: OmpExtensionRootMode = "merge";
+interface CliRootState {
+	roots: InjectedRoot[];
+	mode: OmpExtensionRootMode;
+}
+
+const cliRootStateKey = createProjectDirContextKey<CliRootState>("omp-extension-cli-roots");
+
+function cliRootState(): CliRootState {
+	return getProjectDirContextValue(cliRootStateKey, () => ({ roots: [], mode: "merge" }));
+}
 
 export interface InjectOmpExtensionCliRootOptions {
 	/**
@@ -122,8 +138,9 @@ export function injectOmpExtensionCliRoots(
 	cwd: string,
 	options: InjectOmpExtensionCliRootOptions = {},
 ): void {
-	if (options.mode) injectedCliRootMode = options.mode;
-	if (options.replace) injectedCliRoots = [];
+	const state = cliRootState();
+	if (options.mode) state.mode = options.mode;
+	if (options.replace) state.roots = [];
 	if (paths.length === 0) return;
 	const expanded = paths.map(raw => {
 		const tilde = expandTilde(raw, home);
@@ -133,23 +150,24 @@ export function injectOmpExtensionCliRoots(
 		};
 	});
 	const merged = new Map<string, InjectedRoot>();
-	for (const root of injectedCliRoots) merged.set(root.path, root);
+	for (const root of state.roots) merged.set(root.path, root);
 	for (const { path: resolved, relativePath } of expanded) {
 		// CLI scope mirrors how `--extension` is treated elsewhere — user-level overrides win.
 		if (!merged.has(resolved)) merged.set(resolved, { path: resolved, relativePath, level: "user" });
 	}
-	injectedCliRoots = [...merged.values()];
+	state.roots = [...merged.values()];
 }
 
 /** Drop every CLI-injected root. Tests use this between cases. */
 export function clearOmpExtensionCliRoots(): void {
-	injectedCliRoots = [];
-	injectedCliRootMode = "merge";
+	const state = cliRootState();
+	state.roots = [];
+	state.mode = "merge";
 }
 
 /** Inspect currently-injected CLI roots (read-only). Exposed for diagnostics + tests. */
 export function getInjectedOmpExtensionCliRoots(): readonly OmpExtensionRoot[] {
-	return injectedCliRoots.map(({ path: p, level }) => ({ path: p, level, name: path.basename(p) }));
+	return cliRootState().roots.map(({ path: p, level }) => ({ path: p, level, name: path.basename(p) }));
 }
 
 interface ScopeDirs {
@@ -282,16 +300,17 @@ async function isDirectory(p: string): Promise<boolean> {
  */
 export async function listOmpExtensionRoots(ctx: LoadContext): Promise<OmpExtensionRoot[]> {
 	const scopedRoots = invocationRootScope.getStore();
+	const cli = cliRootState();
 	// Explicit lane, in precedence order: caller-provided reload value, then the
-	// construction-time invocation scope, then process-level CLI injection.
+	// construction-time invocation scope, then CLI injection for this project scope.
 	const explicitSeed: InjectedRoot[] = ctx.extensionRoots
 		? ctx.extensionRoots.explicit.map(raw => ({ path: resolveAgainst(raw, ctx), level: "user" }))
 		: scopedRoots
 			? scopedRoots.paths.map(raw => ({ path: resolveAgainst(raw, ctx), level: "user" }))
-			: injectedCliRoots.map(root =>
-					root.relativePath ? { ...root, path: path.resolve(ctx.cwd, root.relativePath) } : root,
-				);
-	const rootMode: OmpExtensionRootMode = ctx.extensionRoots?.mode ?? scopedRoots?.mode ?? injectedCliRootMode;
+			: cli.roots.map(root =>
+				root.relativePath ? { ...root, path: path.resolve(ctx.cwd, root.relativePath) } : root,
+			);
+	const rootMode: OmpExtensionRootMode = ctx.extensionRoots?.mode ?? scopedRoots?.mode ?? cli.mode;
 	let candidates: InjectedRoot[] = explicitSeed;
 	if (rootMode === "merge") {
 		const installedPlugins = await listInstalledPluginRoots(ctx);
@@ -306,9 +325,9 @@ export async function listOmpExtensionRoots(ctx: LoadContext): Promise<OmpExtens
 		const configured =
 			configuredEntries !== undefined
 				? {
-						entries: [...configuredEntries],
-						level: ctx.extensionRoots?.configuredLevel ?? scopedRoots?.configuredLevel ?? ("user" as const),
-					}
+					entries: [...configuredEntries],
+					level: ctx.extensionRoots?.configuredLevel ?? scopedRoots?.configuredLevel ?? ("user" as const),
+				}
 				: await readConfiguredExtensions(ctx);
 		candidates = [
 			...candidates,

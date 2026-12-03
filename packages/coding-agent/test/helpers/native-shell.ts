@@ -135,6 +135,11 @@ export async function nativeShell(
 		node,
 		surface,
 		page,
+		/** Scroll operations received by the active native surface. */
+		scrolls() {
+			flush();
+			return surfaces()[0]?.[1].scrolls ?? [];
+		},
 		get,
 		tree,
 		children,

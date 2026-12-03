@@ -5,9 +5,12 @@
  * - Hidden activity paints nothing (handled by the paint cache).
  * - An extension presenter's compact line (`term.compact`): the status glyph
  *   and the label, then the presenter's rows; a bare one says what runs.
+ * - A concise row (`display.toolActivity: concise`): the Agent Hub's
+ *   recent-activity row (clock, status, tool, intent) and the elapsed time.
  * - A viewport allocation (the transcript paints the block at a fixed
- *   height): 2 rows open a frame edge with the title, 1 row is the status
- *   line, 0 rows nothing.
+ *   height): 3 or more rows keep the look's head (through its title row)
+ *   above its newest rows, 2 rows open a frame edge with the title, 1 row is
+ *   the status line, 0 rows nothing.
  * - Otherwise the tool's look, set off by a blank row above and below when
  *   the look is framed.
  * - Under the look, the result's images where the terminal draws images
@@ -15,11 +18,17 @@
  *   placeholders out.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { anchoredRise } from "@oh-my-pi/pi-tui/driver/images/anchor";
+import { coveredCells, hasGraphics } from "@oh-my-pi/pi-tui/driver/output/ansi";
+import { type Block, defineRolePainter, EMPTY_BLOCK, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
-import { truncate } from "@oh-my-pi/pi-tui/text/width";
-import { spinnerFrame } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { imageLabel } from "@oh-my-pi/pi-tui/term/painters/image";
+import { spinnerFrame } from "@oh-my-pi/pi-tui/term/painters/spinner";
+import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { formatDuration } from "@oh-my-pi/pi-utils";
+import { bodySpans, paintPresenterRows } from "../figures/presented";
+import { type HubRecentLine, recentActivityRow } from "../pickers/agent-hub";
+import { terminalPaddingX } from "../terminal-padding";
 import { tint, tintRow } from "./default";
 import { imageLink, paintTranscriptImage, resultPictures } from "./file-common";
 import { lookFor, type ToolProps, toolProps } from "./look";
@@ -31,6 +40,7 @@ function withContext(
 		readonly width?: number;
 		readonly height?: number;
 		readonly reduceMotion?: boolean;
+		readonly spinnerInterval?: number;
 	},
 ): PaintContext {
 	const descriptors: PropertyDescriptorMap = {};
@@ -83,7 +93,7 @@ function compactGlyph(node: UiNode, props: ToolProps, cx: PaintContext, allocate
 	const spins = allocated
 		? props.term?.running === true
 		: (props.term?.spinning ?? (props.term?.running === true && look.animated === true));
-	if (!spins || cx.reduceMotion || (look.spinAfterExecutionStarts && props.status === "pending"))
+	if (!spins || cx.reduceMotion || cx.spinnerInterval <= 0 || (look.spinAfterExecutionStarts && props.status === "pending"))
 		return theme.fg("dim", "•");
 	return theme.fg("muted", spinnerFrame(cx) || "•");
 }
@@ -98,9 +108,11 @@ function paintAllocated(node: UiNode, cx: PaintContext, rows: number): Block {
 	const viewport = lookFor(node).viewport?.(node, cx);
 	if (viewport && viewport.rows.length > 0 && viewport.rows.length <= rows)
 		return linkImagePlaceholders(node, cx, viewport);
-	// The look's own rows when they fit (margins dropped), else the compact rows.
+	// Try the whole look, then its heading over the newest rows, then the compact view.
 	const own = paintLook(node, withContext(cx, { height: undefined }));
 	if (own.rows.length > 0 && own.rows.length <= rows) return own;
+	const cut = rows >= 3 ? headAndTail(own, rows) : undefined;
+	if (cut) return cut;
 	const props = toolProps(node);
 	const theme = cx.theme;
 	const text = compactText(props, cx);
@@ -113,23 +125,91 @@ function paintAllocated(node: UiNode, cx: PaintContext, rows: number): Block {
 	};
 }
 
+/**
+ * A concise row: the recent-activity row, then how long the call has run (whole seconds, ticking)
+ * or ran, when the transcript saw it run.
+ */
+function paintConcise(props: ToolProps, line: HubRecentLine, cx: PaintContext): Block {
+	const term = props.term;
+	const elapsed =
+		term?.running && term.startedAt !== undefined
+			? `${Math.max(0, Math.floor((cx.now() - term.startedAt) / 1000))}s`
+			: props.took !== undefined
+				? formatDuration(props.took)
+				: undefined;
+	const tail = elapsed ? cx.theme.fg("dim", ` ${elapsed}`) : "";
+	const row = recentActivityRow(cx.theme, line, Math.max(1, cx.width - visibleWidth(tail)));
+	return { rows: cx.height === 0 ? [] : [truncate(`${row}${tail}`, cx.width)] };
+}
+
+/**
+ * `block` cut to `rows` rows: its heading (the look's `heading` rows, else
+ * through its first non-blank row: a framed look's titled edge) over the
+ * newest rows that fit. An image is kept whole or dropped: its draw rides on
+ * its last row and moves up over the reserved rows above it (`anchoredRise`,
+ * which a look's tint or indent does not hide), so a cut image would paint
+ * over the rows above it; older rows fill the room a dropped image leaves.
+ * Rows that draw nothing (blank rows, a pending or demoted image's reserved
+ * rows, tinted or not, the separator above a dropped image) spend no room,
+ * but a row under a scaled (OSC 66) glyph above it is that glyph's and stays.
+ * Hits are clipped to the rows kept; a cursor in a dropped row goes.
+ * Undefined when the heading leaves no room or no row fits.
+ */
+function headAndTail(block: Block, rows: number): Block | undefined {
+	const total = block.rows.length;
+	const head = block.heading ?? block.rows.findIndex(row => Bun.stripANSI(row).trim().length > 0) + 1;
+	if (head <= 0 || head >= rows) return undefined;
+	// Newest first, one row or one whole image at a time.
+	const tail: number[] = [];
+	let room = rows - head;
+	for (let end = total; end > head && room > 0;) {
+		const row = block.rows[end - 1]!;
+		const start = end - 1 - anchoredRise(row);
+		const drawsNothing =
+			!hasGraphics(row) && Bun.stripANSI(row).trim().length === 0 && coveredCells(block.rows, end - 1) === 0;
+		if (!drawsNothing && start >= head && end - start <= room) {
+			for (let source = end - 1; source >= start; source--) tail.push(source);
+			room -= end - start;
+		}
+		end = start;
+	}
+	if (tail.length === 0) return undefined;
+	tail.reverse();
+	// Where each source row lands; -1 when dropped.
+	const to = new Int32Array(total).fill(-1);
+	for (let source = 0; source < head; source++) to[source] = source;
+	tail.forEach((source, at) => {
+		to[source] = head + at;
+	});
+	const hits = block.hits?.flatMap(hit => {
+		const kept: Hit[] = [];
+		for (let source = hit.row; source < hit.row + hit.height; source++) {
+			const row = to[source] ?? -1;
+			if (row < 0) continue;
+			const last = kept.at(-1);
+			if (last && last.row + last.height === row) kept[kept.length - 1] = { ...last, height: last.height + 1 };
+			else kept.push({ ...hit, row, height: 1 });
+		}
+		return kept;
+	});
+	const cursorRow = block.cursor ? (to[block.cursor.row] ?? -1) : -1;
+	return {
+		rows: [...block.rows.slice(0, head), ...tail.map(source => block.rows[source]!)],
+		...(hits && hits.length > 0 ? { hits } : {}),
+		...(block.cursor && cursorRow >= 0 ? { cursor: { row: cursorRow, col: block.cursor.col } } : {}),
+	};
+}
+
 /** An extension presenter's compact presentation: glyph and label (or the summary), then its rows. */
 function paintCompact(node: UiNode, cx: PaintContext): Block {
 	const props = toolProps(node);
-	const theme = cx.theme;
+	const line = props.term?.activityLine;
+	if (props.term?.compact === "concise" && line) return paintConcise(props, line, cx);
 	const glyph = compactGlyph(node, props, cx);
 	const withLabel = props.term?.compact === "label";
-	const shown = withLabel ? styledText(theme, props.target) : compactText(props, cx);
+	const shown = withLabel ? styledText(cx.theme, props.target) : compactText(props, cx);
 	const rows = [truncate(`${glyph} ${shown}`, cx.width)];
-	const text = withLabel ? node.children()[0] : undefined;
-	if (text) {
-		const spans = (text.props() as { spans?: readonly { t: string }[] }).spans ?? [];
-		for (const line of spans
-			.map(span => span.t)
-			.join("")
-			.split("\n"))
-			rows.push(truncate(`  ${line}`, cx.width));
-	}
+	if (withLabel) rows.push(...paintPresenterRows(bodySpans(node), cx));
 	const limit = cx.height;
 	return {
 		rows: limit === undefined ? rows : rows.slice(0, Math.max(0, limit)),
@@ -185,13 +265,24 @@ function paintLook(node: UiNode, cx: PaintContext): Block {
 function paintLookRows(node: UiNode, cx: PaintContext): Block {
 	const look = lookFor(node);
 	// A look that does not animate draws its still frame in the transcript (its spinner never ticks there).
-	const still = look.animated || look.clocked ? cx : withContext(cx, { reduceMotion: true });
+	const still = look.animated || look.clocked ? cx : withContext(cx, { reduceMotion: true, spinnerInterval: 0 });
 	if (look.boxed) {
 		const inner = look.paint(node, withContext(still, { width: Math.max(1, cx.width - 2) }));
 		if (inner.rows.length === 0) return EMPTY_BLOCK;
 		const key = tint(toolProps(node));
 		const rows = ["", ...inner.rows.map(row => ` ${row}`), ""].map(row => tintRow(cx.theme, key, row, cx.width));
-		return { rows };
+		return { rows, ...(inner.heading === undefined ? {} : { heading: inner.heading + 1 }) };
+	}
+	const paddingX = look.inset ? terminalPaddingX() : 0;
+	if (paddingX > 0) {
+		const pad = " ".repeat(paddingX);
+		const inner = look.paint(node, withContext(still, { width: Math.max(1, cx.width - paddingX) }));
+		return {
+			...inner,
+			rows: inner.rows.map(row => (row === "" ? row : pad + row)),
+			...(inner.hits ? { hits: inner.hits.map(hit => ({ ...hit, col: hit.col + paddingX })) } : {}),
+			...(inner.cursor ? { cursor: { row: inner.cursor.row, col: inner.cursor.col + paddingX } } : {}),
+		};
 	}
 	return look.paint(node, still);
 }

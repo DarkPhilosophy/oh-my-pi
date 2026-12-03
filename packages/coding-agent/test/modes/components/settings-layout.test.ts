@@ -1,26 +1,21 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { afterAll, describe, expect, it } from "bun:test";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { all } from "@oh-my-pi/pi-coding-agent/config/registry";
 
 import { getSettingsForTab, SETTING_TABS, TAB_GROUPS } from "@oh-my-pi/pi-coding-agent/config/settings-defs";
 import { createSettingsHost } from "@oh-my-pi/pi-coding-agent/config/settings-ui";
-import { mountSettingsWindow, settingsScreen } from "../../helpers/settings-window";
+import { settingsScreen, setupSettingsWindow } from "../../helpers/settings-window";
 import { cfgRetryUsageAwareFallback } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
+import { nativeRendering, setNativeRenderingForTest } from "@oh-my-pi/pi-tui";
+import "../../../src/ui/styles/overlays/composer-shape-preview";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
 const restoreTheme = currentTheme();
 afterAll(() => setCurrentTheme(restoreTheme));
 
 describe("settings layout", () => {
-	beforeEach(async () => {
-		resetSettingsForTest();
-		await Settings.init({ inMemory: true });
-	});
-
-	afterEach(() => {
-		resetSettingsForTest();
-	});
+	const mountSettingsWindow = setupSettingsWindow();
 
 	it("every UI setting declares a group registered in TAB_GROUPS for its tab", () => {
 		const violations: string[] = [];
@@ -58,40 +53,22 @@ describe("settings layout", () => {
 		}
 	});
 
-	it("hides advisor dependent settings when advisor is disabled", () => {
-		const advisorDependentPaths = ["advisor.syncBacklog", "advisor.immuneTurns"];
-		const advisorDependentPathSet = new Set<string>(advisorDependentPaths);
+	it.each([
+		["advisor dependents behind advisor.enabled", ["advisor.syncBacklog", "advisor.immuneTurns"], cfgAdvisorEnabled],
+		// Usage-aware fallback is an opt-in advanced policy: its tuning shows once it is on.
+		[
+			"usage reserve tuning behind retry.usageAwareFallback",
+			["retry.usageReservePct", "retry.usageReservePolicy"],
+			cfgRetryUsageAwareFallback,
+		],
+	] as const)("gates %s", (_, paths, gate) => {
 		const defs = getSettingsForTab(createSettingsHost().entries, "model").filter(def =>
-			advisorDependentPathSet.has(def.path),
+			paths.includes(def.path as never),
 		);
-
-		expect(defs.map(def => def.path)).toEqual(advisorDependentPaths);
-		for (const def of defs) {
-			expect(def.condition?.()).toBe(false);
-		}
-
-		cfgAdvisorEnabled.set(Settings.instance, true);
-
-		for (const def of defs) {
-			expect(def.condition?.()).toBe(true);
-		}
-	});
-
-	it("exposes usage-aware fallback as an opt-in advanced policy", () => {
-		const defs = getSettingsForTab(createSettingsHost().entries, "model").filter(def =>
-			def.path.startsWith("retry.usage"),
-		);
-		expect(defs.map(def => def.path)).toEqual([
-			"retry.usageAwareFallback",
-			"retry.usageReservePct",
-			"retry.usageReservePolicy",
-		]);
-		expect(defs[0]).toMatchObject({ type: "boolean", label: "Usage-Aware Fallback" });
-		expect(defs[1]?.condition?.()).toBe(false);
-		expect(defs[2]?.condition?.()).toBe(false);
-		cfgRetryUsageAwareFallback.set(Settings.instance, true);
-		expect(defs[1]?.condition?.()).toBe(true);
-		expect(defs[2]?.condition?.()).toBe(true);
+		expect(defs.map(def => def.path)).toEqual([...paths]);
+		for (const def of defs) expect(def.condition?.()).toBe(false);
+		gate.set(Settings.instance, true);
+		for (const def of defs) expect(def.condition?.()).toBe(true);
 	});
 
 	it("finds Max Retry Delay by settings key and saves the next limit from the menu", () => {
@@ -113,8 +90,10 @@ describe("settings layout", () => {
 	});
 
 	it("offers the composer shapes and redraws the preview as the highlighted option changes", () => {
-		const term = mountSettingsWindow();
+		const previousProjection = nativeRendering();
+		setNativeRenderingForTest(false);
 		try {
+			const term = mountSettingsWindow();
 			term.type("composer shape");
 			term.press("enter");
 			const rendered = settingsScreen(term);
@@ -129,7 +108,7 @@ describe("settings layout", () => {
 			expect(next).toContain("Ask anything");
 			expect(next).not.toEqual(first);
 		} finally {
-			term.dispose();
+			setNativeRenderingForTest(previousProjection);
 		}
 	});
 });

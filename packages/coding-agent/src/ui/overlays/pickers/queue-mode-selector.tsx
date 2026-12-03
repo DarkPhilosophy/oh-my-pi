@@ -31,7 +31,6 @@ export function QueueModeSelector(props: QueueModeSelectorProps): JSXNode {
 					detail: "Merge rapid consecutive messages into one pending entry",
 				},
 			]}
-			initial={props.current}
 			current={[props.current]}
 			// The terminal list shows the setting's values; the sheet names them for people.
 			term={{

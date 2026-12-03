@@ -17,6 +17,7 @@ export type RelayBrowser = "chromium" | "firefox";
 export interface RelayKind {
 	kind: "relay";
 	cdpUrl: string;
+	windowsInstance?: string;
 }
 
 /** Browser kind selecting a Firefox-family WebDriver BiDi endpoint. */
@@ -56,11 +57,11 @@ export interface ResolveRelayKindOptions {
 }
 
 /**
- * Resolve the relay browser kind, or null when relay mode is disabled.
+ * Select the relay without probing the filesystem, or return null when disabled.
  * Mirrors `resolveCmuxKind`: the setting opts in, the env var is the final
  * override in both directions.
  */
-export function resolveRelayKind(
+export function selectRelayKind(
 	options?: ResolveRelayKindOptions | null,
 	env: Record<string, string | undefined> = process.env,
 ): RelayKind | FirefoxRelayKind | null {
@@ -69,10 +70,21 @@ export function resolveRelayKind(
 	}
 	const url = options?.url?.trim();
 	if (!isRelayOnly(env) && options?.browser === "firefox") {
-		return {
-			kind: "firefox-relay",
-			webSocketUrl: validateFirefoxWebSocketUrl(url || DEFAULT_FIREFOX_BIDI_URL),
-		};
+		return { kind: "firefox-relay", webSocketUrl: validateFirefoxWebSocketUrl(url || DEFAULT_FIREFOX_BIDI_URL) };
 	}
-	return { kind: "relay", cdpUrl: (url || discoverRelayEndpoints()[0] || "").replace(/\/+$/, "") };
+	return { kind: "relay", cdpUrl: url ?? "" };
+}
+
+/** Resolve a selected Chromium relay's endpoint when an operation needs it. */
+export async function resolveRelayEndpoint(kind: RelayKind): Promise<RelayKind> {
+	const url = kind.cdpUrl || (await discoverRelayEndpoints())[0] || "";
+	return { ...kind, cdpUrl: url.replace(/\/+$/, "") };
+}
+
+export async function resolveRelayKind(
+	options?: ResolveRelayKindOptions | null,
+	env: Record<string, string | undefined> = process.env,
+): Promise<RelayKind | FirefoxRelayKind | null> {
+	const kind = selectRelayKind(options, env);
+	return kind?.kind === "relay" ? resolveRelayEndpoint(kind) : kind;
 }

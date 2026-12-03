@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test";
 import {
+	applyTerminalCapabilities,
 	enableAutoTheme,
 	endThemePreview,
 	followTerminal,
@@ -21,10 +22,18 @@ import {
 	type ThemeChange,
 } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { createTerminalDriver } from "@oh-my-pi/pi-tui/driver/index";
+import { CONSERVATIVE_EMOJI } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { HostedTerminal } from "../../../src/session-daemon/terminal-bridge";
 
-const DARK_TRUECOLOR = { truecolor: true, colors: 16_777_216, dark: true } as const;
+const DARK_TRUECOLOR = {
+	truecolor: true,
+	colors: 16_777_216,
+	dark: true,
+	emoji: CONSERVATIVE_EMOJI,
+	styledUnderlines: false,
+	italics: true,
+} as const;
 
 let changes: ThemeChange[];
 let unsubscribe: () => void;
@@ -54,14 +63,10 @@ afterAll(() => {
 describe("theme service", () => {
 	it("starts in auto mode on the slot the terminal's appearance picks", () => {
 		expect(isAutoTheme()).toBe(true);
-		expect(getCurrentThemeName()).toBe("dark");
-		expect(currentTheme().dark).toBe(true);
-		expect(currentTheme().depth).toBe("truecolor");
+		expect([getCurrentThemeName(), currentTheme().dark, currentTheme().depth]).toEqual(["dark", true, "truecolor"]);
 
-		initTheme({ capabilities: { truecolor: false, colors: 256, dark: false } });
-		expect(getCurrentThemeName()).toBe("light");
-		expect(currentTheme().dark).toBe(false);
-		expect(currentTheme().depth).toBe("256");
+		initTheme({ capabilities: { ...DARK_TRUECOLOR, truecolor: false, colors: 256, dark: false } });
+		expect([getCurrentThemeName(), currentTheme().dark, currentTheme().depth]).toEqual(["light", false, "256"]);
 	});
 
 	it("starts and reattaches with the hosted client's color depth and initial appearance", async () => {
@@ -104,6 +109,13 @@ describe("theme service", () => {
 				expect(driver.capabilities.dark).toBe(dark);
 				expect(getTerminalAppearance()).toBe(dark ? "dark" : "light");
 				expect(driver.capabilities.truecolor).toBe(depth === "truecolor");
+				expect((await follow.settled())?.dark).toBe(dark);
+				const report = "\x1b[?2027;1$y";
+				terminal.input(report);
+				const published = follow.settled();
+				terminal.input(report);
+				expect(await follow.settled()).toBe(await published);
+				expect((await published)?.symbols.symbol("tool.irc")).toBe("✉\uFE0F");
 			} finally {
 				follow.stop();
 				await driver.stop();
@@ -121,10 +133,19 @@ describe("theme service", () => {
 		expect(changes).toHaveLength(1);
 	});
 
+	it("re-resolves emoji glyph forms when the terminal's emoji support changes", async () => {
+		expect(currentTheme().symbols.symbol("status.success")).toBe("✓");
+		expect(await applyTerminalCapabilities({ ...DARK_TRUECOLOR, emoji: { vs16Wide: true, bareFits: true } })).toBe(
+			true,
+		);
+		expect(currentTheme().symbols.symbol("status.success")).toBe("✔");
+		expect(currentTheme().symbols.symbol("tool.irc")).toBe("✉\uFE0F");
+		expect(changes).toEqual([{ cause: "terminal", ephemeral: true }]);
+	});
+
 	it("changes a slot's theme live in auto mode", async () => {
 		await setThemeSlot("dark", "titanium");
-		expect(getCurrentThemeName()).toBe("titanium");
-		expect(currentTheme().name).toBe("titanium");
+		expect([getCurrentThemeName(), currentTheme().name]).toEqual(["titanium", "titanium"]);
 		expect(changes).toEqual([{ cause: "settings", ephemeral: false }]);
 	});
 
@@ -183,9 +204,11 @@ describe("theme service", () => {
 
 describe("theme queries", () => {
 	it("classifies themes by their status-line background", () => {
-		expect(isLightTheme("light")).toBe(true);
-		expect(isLightTheme("dark")).toBe(false);
-		expect(isLightTheme("no-such-theme-for-tests")).toBe(false);
+		expect(["light", "dark", "no-such-theme-for-tests"].map(name => isLightTheme(name))).toEqual([
+			true,
+			false,
+			false,
+		]);
 	});
 
 	it("lists built-ins without a file", async () => {

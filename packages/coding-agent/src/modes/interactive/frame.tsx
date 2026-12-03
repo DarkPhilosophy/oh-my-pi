@@ -10,22 +10,31 @@
  * while the session loads; the interactive mode adopts it. Otherwise the mode
  * builds its own.
  */
-import { type Accessor, computed, type JSXNode, type Signal, signal, type UiNode } from "@oh-my-pi/pi-tui";
+import {
+	type Accessor,
+	computed,
+	type JSXNode,
+	nativeRendering,
+	nativeSupports,
+	type Signal,
+	signal,
+	type UiNode,
+} from "@oh-my-pi/pi-tui";
 import type { ResizeScrollback, TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
-import { nativeRendering, nativeSupports } from "@oh-my-pi/pi-tui/host";
-import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import type { ScreenMode, SelectionMotion, TranscriptScroll } from "@oh-my-pi/pi-tui/term/backend";
+import { DEFAULT_SPINNER_INTERVAL_MS, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { setSymbolPreset } from "../../ui/theme/service";
 import type { Keybinding } from "../../config/keybindings/app-keybindings";
 import { getKeybindings } from "../../config/keybindings/keybindings";
-import { DEFAULT_SPINNER_INTERVAL_MS } from "../../config/spinner-interval";
-import { sanitizeDisplayLine } from "../../extensibility/inventory/display-text";
-import { MAIN_AGENT_ID } from "../../registry/agent-registry";
+import { configuredProviderIcon, PROVIDER_ICON_SIDE, ternLogo } from "../../config/provider-icons";
 import { formatDaemonWelcomeStatus } from "../../session-daemon/status";
 import { Composer, ComposerChips } from "../../ui/composer";
 import {
 	DeferredCommand,
+	DeferredCommandModel,
+	deferredMaxRows,
 	EditorGap,
 	HookWidgets,
 	HookWidgetsModel,
@@ -47,7 +56,7 @@ import {
 	Tray,
 	TrayModel,
 } from "../../ui/dock";
-import { actionKey, actionKeyId, activeKeyStyle, formatTooltipKey } from "../../ui/keys/hints";
+import { actionKey, activeKeyStyle, formatTooltipKey } from "../../ui/keys/hints";
 import { holdSettle, type Shell, Shell as ShellClass, type TranscriptBlock, ViewList } from "../../ui/shell";
 import { type ComposerBarAction, type ComposerBarRoutes, composerFacts } from "../../ui/status/composer-facts";
 import { createStatusLine, shapePlacement } from "../../ui/status/status-line";
@@ -55,6 +64,30 @@ import { composerShape, type StatusAttachment } from "../../ui/styles/composer/s
 import { welcomeTip } from "../../ui/welcome/tips";
 import { Welcome, WelcomeModel } from "../../ui/welcome/welcome";
 import type { DockModels, StatusLineView } from "../types";
+
+/** Fullscreen transcript scroll actions and the scroll each asks for. */
+const TRANSCRIPT_SCROLL_KEYS: readonly (readonly [Keybinding, TranscriptScroll])[] = [
+	["app.transcript.pageUp", "page-up"],
+	["app.transcript.pageDown", "page-down"],
+	["app.transcript.halfPageUp", "half-up"],
+	["app.transcript.halfPageDown", "half-down"],
+	["app.transcript.previousPrompt", "previous-prompt"],
+	["app.transcript.nextPrompt", "next-prompt"],
+	["app.transcript.lineUp", "line-up"],
+	["app.transcript.lineDown", "line-down"],
+	["app.transcript.top", "start"],
+	["app.transcript.bottom", "end"],
+];
+
+const TRANSCRIPT_SELECTION_KEYS: readonly (readonly [Keybinding, SelectionMotion])[] = [
+	["app.transcript.selectLeft", "left"],
+	["app.transcript.selectRight", "right"],
+	["app.transcript.selectUp", "up"],
+	["app.transcript.selectDown", "down"],
+	["app.transcript.selectLineStart", "line-start"],
+	["app.transcript.selectLineEnd", "line-end"],
+	["app.transcript.clearSelection", "clear"],
+];
 
 /** How the frame starts. */
 export interface AppFrameOptions {
@@ -72,6 +105,8 @@ export interface AppFrameOptions {
 	readonly autocompleteMaxVisible?: number;
 	/** `showHardwareCursor`: the terminal's cursor marks the caret (else the composer draws one). */
 	readonly hardwareCursor?: boolean;
+	/** `tui.imeSafeCursor`: move the box bottom border to its own row at the end of input. */
+	readonly imeSafeCursor?: boolean;
 	/**
 	 * The terminal the frame starts on, whoever starts it (headless hosts and tests hand the
 	 * interactive mode an unstarted frame on in-memory streams); {@link AppFrameStartOptions} add to it.
@@ -96,9 +131,6 @@ export interface AppFrameStartOptions {
 	/** Render natively when the terminal speaks TSP (default true; headless renders pass false). */
 	readonly native?: boolean;
 }
-
-/** Native composer action prefix for the viewing header's navigation. */
-export const COMPOSER_FOCUS_ACTION = "focus:";
 
 /** Filled steps of the fallback native effort meter; unresolved Auto has no known value. */
 const EFFORT_STEPS: Readonly<Partial<Record<string, number>>> = {
@@ -127,12 +159,21 @@ export class AppFrame {
 	#barRoutes: ReadonlyMap<string, (value?: string) => void> | undefined;
 	/** Shortest gap between terminal frames, ms (`1000 / tui.maxFps`). */
 	readonly frameInterval: Signal<number> = signal(16);
-	/** Effective spinner interval for the attached terminal. */
+	/** Milliseconds per terminal spinner frame (`tui.motion` / `tui.spinnerInterval`); 0 draws them still. */
 	readonly spinnerInterval: Signal<number> = signal(DEFAULT_SPINNER_INTERVAL_MS);
+	/** Decorative motion off in the terminal renderer (`tui.motion` reduced or none). */
+	readonly reduceMotion: Signal<boolean> = signal(false);
 	/** `tui.hyperlinks` as an override of the terminal's capability (`undefined` under `auto`). */
 	readonly hyperlinks: Signal<boolean | undefined> = signal(undefined);
 	/** `tui.textSizing`: sized headings where the terminal supports them. */
 	readonly textSizing: Signal<boolean> = signal(false);
+	/** `tui.screen`: where the terminal renderer draws the session. */
+	readonly screen: Signal<ScreenMode> = signal<ScreenMode>("inline");
+	readonly copyOnSelect: Signal<boolean> = signal(true);
+	readonly wheelLines: Signal<number> = signal(0);
+	readonly scrollbar: Signal<boolean> = signal(true);
+	readonly exitTranscript: Signal<boolean> = signal(true);
+	readonly fullscreenMouse: Signal<boolean> = signal(true);
 	readonly #shape: Signal<string>;
 	readonly #quiet: Signal<boolean>;
 	/** Tip rolls, latched when the frame is built so the tip stays put for the session. */
@@ -149,6 +190,7 @@ export class AppFrame {
 			shape: options.shape,
 			vim: options.vim === true,
 			caret: options.hardwareCursor === false ? "drawn" : "terminal",
+			imeSafeCursor: options.imeSafeCursor === true,
 			dictating: () => {
 				const state = this.dictation();
 				return state === "recording" || state === "transcribing";
@@ -165,6 +207,24 @@ export class AppFrame {
 			route(value);
 			return true;
 		});
+		// The fullscreen transcript's scroll keys go ahead of the editor's page keys (the completion
+		// popup keeps its paging; inline no transcript window takes them), and a submitted prompt
+		// brings the transcript back to its live end.
+		this.composer.addKeyHandler(key => {
+			if (key.kind === "release" || this.composer.completing()) return false;
+			if (this.screen.peek() !== "fullscreen" || !this.shell.host?.terminalRows) return false;
+			const bindings = getKeybindings();
+			if (bindings.matches(key, "tui.input.submit")) {
+				this.shell.scrollTranscript("end");
+				return false;
+			}
+			if (bindings.matches(key, "app.transcript.search")) return this.shell.host?.openSearch() ?? false;
+			if (bindings.matches(key, "app.transcript.copySelection")) return this.shell.host?.copySelection() ?? false;
+			const by = TRANSCRIPT_SCROLL_KEYS.find(([action]) => bindings.matches(key, action))?.[1];
+			if (by !== undefined) return this.shell.scrollTranscript(by);
+			const motion = TRANSCRIPT_SELECTION_KEYS.find(([action]) => bindings.matches(key, action))?.[1];
+			return motion !== undefined && (this.shell.host?.extendSelection(motion) ?? false);
+		});
 		this.welcome = new WelcomeModel(options.version, { intro: options.intro === true });
 		const todo = new TodoHudModel();
 		const status = new StatusHudModel(todo);
@@ -176,7 +236,7 @@ export class AppFrame {
 			modelCycle: new ModelCycleModel(),
 			widgets: new HookWidgetsModel(),
 			progress: new ProgressHudModel(status.background, () => status.row() !== undefined),
-			deferredCommands: signal(0),
+			deferred: new DeferredCommandModel(() => deferredMaxRows(this.shell.size().rows)),
 			pills: new HudPillsModel(),
 			tray: new TrayModel(),
 		};
@@ -186,7 +246,8 @@ export class AppFrame {
 
 	/**
 	 * Start rendering on the process terminal, focus resting on the composer; `clearHistory`
-	 * clears the terminal's scrollback first (a fresh screen for the session).
+	 * erases the terminal's screen and scrollback with the first frame (a fresh screen for an
+	 * inline session).
 	 */
 	async start(options: AppFrameStartOptions): Promise<void> {
 		// Before the host starts: keys typed while it probes the terminal are delivered to the focused node.
@@ -203,11 +264,19 @@ export class AppFrame {
 				: { native: options.native ?? this.#terminal?.native }),
 			frameInterval: this.frameInterval,
 			spinnerInterval: this.spinnerInterval,
+			reduceMotion: this.reduceMotion,
 			hyperlinks: this.hyperlinks,
 			textSizing: this.textSizing,
+			screen: this.screen,
+			copyOnSelect: this.copyOnSelect,
+			wheelLines: this.wheelLines,
+			scrollbar: this.scrollbar,
+			exitTranscript: this.exitTranscript,
+			fullscreenMouse: this.fullscreenMouse,
 			...(this.#terminal?.clock ? { clock: this.#terminal.clock } : {}),
+			// A fresh screen is an inline concern: the fullscreen session leaves the shell's scrollback alone.
+			...(options.clearHistory && this.screen.peek() === "inline" ? { clear: true } : {}),
 		});
-		if (options.clearHistory) this.shell.host?.replayHistory();
 		// Tern draws omp's icons with its own Nerd Font: a native surface always uses those symbols.
 		if (this.shell.native()) await setSymbolPreset("nerd");
 	}
@@ -218,13 +287,24 @@ export class AppFrame {
 		this.composer.setShape(id);
 	}
 
+	/** `tui.imeSafeCursor`: move the box bottom border to its own row at the end of input. */
+	setImeSafeCursor(enabled: boolean): void {
+		this.composer.setImeSafeCursor(enabled);
+	}
+
+	/** `tui.resizeScrollback` changed: resizes that settle from now on follow `mode` (start takes the initial one). */
+	setResizeScrollback(mode: ResizeScrollback): void {
+		this.shell.host?.driver.setResizeScrollback(mode);
+	}
+
 	/** Draw the bar. A startup prediction has no session routes, so it advertises no click actions. */
 	setStatusLine(
 		statusLine: StatusLineView | undefined,
 		live: {
 			readonly actions: ComposerBarRoutes;
 			readonly rate?: Accessor<number | undefined>;
-			readonly viewing?: Accessor<readonly string[] | undefined>;
+			/** `composer.providerIcon`: lead the model name with the provider's configured icon. */
+			readonly providerIcon?: Accessor<boolean>;
 		} | null,
 	): void {
 		this.#barRoutes = statusLine && live ? new Map(Object.entries(live.actions)) : undefined;
@@ -234,9 +314,8 @@ export class AppFrame {
 			this.composer.setSlots({});
 			return;
 		}
-		const nerd = () => currentTheme().symbols.preset === "nerd";
 		const placement = computed(() => shapePlacement(composerShape(this.#shape()), this.composer.completing()));
-		const line = createStatusLine({ settings: statusLine.settings, facts: statusLine.facts, placement, nerd });
+		const line = createStatusLine({ settings: statusLine.settings, facts: statusLine.facts, placement });
 		this.composer.setStatus(line.chrome.composerStatus);
 		this.#statusPreview = line.preview;
 		this.#statusPanel.set(line.panel);
@@ -244,11 +323,31 @@ export class AppFrame {
 		const facts = composerFacts({ settings: statusLine.settings, facts: statusLine.facts, click });
 		const effortGlyph = () => !nativeRendering() || nativeSupports("effort");
 		const compactEffort = () => statusLine.settings().compactThinkingLevel && effortGlyph();
+		// Facts change every token; the chip rebuilds only when the mark itself does.
+		const providerIcon = computed(
+			(): { provider: string; icon?: string; blob?: string } | undefined => {
+				const provider = statusLine.facts().model?.provider;
+				if (!live?.providerIcon?.() || !provider) return undefined;
+				const logo = ternLogo(provider);
+				const mark = configuredProviderIcon(provider) ?? (logo ? { icon: logo } : undefined);
+				return mark && { provider, ...mark };
+			},
+			{
+				equals: (a, b) => a?.provider === b?.provider && a?.blob === b?.blob && a?.icon === b?.icon,
+			},
+		);
 		this.composer.setSlots({
-			context: [() => (nativeRendering() ? viewingHeader(live?.viewing?.()) : undefined), facts.context],
-			chips: <ComposerChips composer={this.composer} />,
+			context: facts.context,
+			chips: (
+				<ComposerChips
+					composer={this.composer}
+					annotate={() => this.shell.native() && this.shell.host?.feature("annotate") === true}
+				/>
+			),
 			// The model chip. With `statusLine.compactThinkingLevel` the effort ring stands in for its icon
-			// (it keeps its own tooltip and click); otherwise the level gets a chip of its own.
+			// (it keeps its own tooltip and click); otherwise the level gets a chip of its own. With
+			// `composer.providerIcon`, the provider's icon (its configured one, else Tern's logo, else none) takes
+			// the model glyph's place.
 			model: (
 				<row
 					key="model"
@@ -269,8 +368,25 @@ export class AppFrame {
 								title={keyedTitle(`Thinking effort: ${level}`, "app.thinking.cycle")}
 								actions={click("thinking.cycle")}
 							/>
-						) : (
+						) : live?.providerIcon?.() ? undefined : (
 							<icon key="icon" name="model" />
+						);
+					}}
+					{() => {
+						const mark = providerIcon();
+						if (!mark) return undefined;
+						return mark.blob ? (
+							<image
+								key="provider"
+								role="omp.composer.model.provider"
+								blob={mark.blob}
+								alt={mark.provider}
+								w={PROVIDER_ICON_SIDE}
+								h={PROVIDER_ICON_SIDE}
+								max={{ w: "2ch", h: "1lines" }}
+							/>
+						) : (
+							<icon key="provider" name={mark.icon ?? "model"} />
 						);
 					}}
 					<text key="name" spans={facts.model} wrap="none" />
@@ -323,11 +439,31 @@ export class AppFrame {
 						actions={canToggleDictation(state) ? click("dictation.toggle") : undefined}
 					>
 						{busy ? (
-							<spinner key="pending" label={state === "starting" ? "Starting…" : "Transcribing…"} />
+							<spinner
+								key="pending"
+								style="orbit"
+								label={state === "starting" ? "Starting…" : "Transcribing…"}
+							/>
 						) : (
 							[
 								<icon key="icon" name={state === "recording" ? "stop" : "mic"} />,
-								state === "recording" && <text key="label" text="Recording · Stop" wrap="none" />,
+								state === "recording" &&
+								(nativeRendering() ? (
+									// Natively the voice as a wave and the time recorded say "recording".
+									[
+										<meter
+											key="wave"
+											role="omp.composer.dictation.wave"
+											value={() => this.dictationLevel()}
+											style="wave"
+											size="sm"
+											tone="error"
+										/>,
+										<elapsed key="time" age={0} format="clock" />,
+									]
+								) : (
+									<text key="label" text="Recording · Stop" wrap="none" />
+								)),
 							]
 						)}
 					</row>
@@ -342,6 +478,8 @@ export class AppFrame {
 	 * control). The interactive mode follows its speech-to-text state here.
 	 */
 	readonly dictation: Signal<DictationState | undefined> = signal(undefined);
+	/** The microphone's loudness while dictation records, as the wave meter's value (0–1, in its steps). */
+	readonly dictationLevel: Signal<number> = signal(0);
 	/** The prepaint's emergency key handler, held from adoption until the mode's own keys exist. */
 	#startupKeys: (() => void) | undefined;
 
@@ -441,7 +579,7 @@ export class AppFrame {
 		dock.slot("todo").set(() => <TodoHud model={hud.todo} />);
 		dock.slot("subagents").set(() => <SubagentHud model={hud.subagents} />);
 		dock.slot("modelCycle").set(() => <ModelCycleTrack model={hud.modelCycle} />);
-		dock.slot("deferredCommand").set(() => <DeferredCommand count={hud.deferredCommands} />);
+		dock.slot("deferredCommand").set(() => <DeferredCommand model={hud.deferred} />);
 		dock.slot("progress").set(() => <ProgressHud model={hud.progress} />);
 		dock.slot("daemonStatus").set(() => () => {
 			const daemon = this.welcome.daemon();
@@ -474,51 +612,6 @@ export class AppFrame {
 		dock.slot("pills").set(() => <HudPills model={hud.pills} />);
 		dock.slot("tray").set(() => <Tray model={hud.tray} />);
 	}
-}
-
-/** Above the native draft: where messages go and how to return to an ancestor or Main. */
-function viewingHeader(lineage: readonly string[] | undefined): JSXNode {
-	const id = lineage?.at(-1);
-	if (lineage === undefined || id === undefined) return undefined;
-	const name = sanitizeDisplayLine(id);
-	const key = actionKeyId("app.interrupt", "escape");
-	return (
-		<row
-			key="focus"
-			role="omp.composer.focus"
-			gap="xs"
-			align="center"
-			title={`Viewing subagent ${name}: what you send goes to it`}
-		>
-			<icon key="icon" name="eye" />
-			<text key="label" text="Viewing" wrap="none" />
-			{lineage.slice(0, -1).map(ancestor => {
-				const label = sanitizeDisplayLine(ancestor);
-				return (
-					<text
-						key={`crumb:${ancestor}`}
-						role="omp.composer.crumb"
-						text={label}
-						wrap="none"
-						title={`View ${label}`}
-						actions={{ click: `${COMPOSER_FOCUS_ACTION}${ancestor}` }}
-					/>
-				);
-			})}
-			<text key="agent" role="omp.composer.agent" text={name} wrap="none" />
-			<row
-				key="exit"
-				role="omp.composer.exit"
-				gap="xs"
-				align="center"
-				title={`Back to the main session  ${formatTooltipKey(key)}`}
-				actions={{ click: `${COMPOSER_FOCUS_ACTION}${MAIN_AGENT_ID}` }}
-			>
-				<kbd key="key" keys={[key]} />
-				<text key="label" text="main" wrap="none" />
-			</row>
-		</row>
-	);
 }
 
 /** `label`, then the key bound to `action` after two spaces (the hover title of a control). */

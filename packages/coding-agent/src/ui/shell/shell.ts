@@ -23,6 +23,7 @@ import {
 	createSurface,
 	effect,
 	type Host,
+	type HostOptions,
 	type KeyEvent,
 	resolveChildren,
 	type Reactive,
@@ -37,6 +38,7 @@ import type { InputEvent, TerminalCapabilities, TerminalDriverOptions } from "@o
 import { DEFAULT_CELL } from "@oh-my-pi/pi-tui/driver/images/fit";
 import type { MouseTracking } from "@oh-my-pi/pi-tui/driver/io";
 import type { RightPanelOverlay } from "@oh-my-pi/pi-tui/right-panel";
+import type { TranscriptScroll } from "@oh-my-pi/pi-tui/term/backend";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
 
@@ -52,12 +54,23 @@ function ensureTerminalStylesLoaded(): void {
 	require("../styles");
 }
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { copyToClipboard, isClipboardTerminalLocal } from "../../utils/clipboard";
 import { Dock, type DockSlot, NATIVE_DOCK, NATIVE_TAIL, TERMINAL_DOCK } from "./dock";
 import { Overlays, within } from "./overlays";
 import { Transcript } from "./transcript";
 
 /** Configuration of {@link Shell.start}. */
-export interface ShellStartOptions {
+export interface ShellStartOptions extends Pick<
+	HostOptions,
+	| "screen"
+	| "copyOnSelect"
+	| "wheelLines"
+	| "scrollbar"
+	| "exitTranscript"
+	| "spinnerInterval"
+	| "reduceMotion"
+	| "clear"
+> {
 	readonly theme: Accessor<Theme>;
 	readonly title?: string;
 	/** The native surface's role (Tern treats `omp.session` as omp's chat session). */
@@ -78,6 +91,7 @@ export interface ShellStartOptions {
 	readonly textSizing?: Accessor<boolean>;
 	/** The terminal clock painters read (scripted replays); default the wall clock. */
 	readonly clock?: Accessor<number>;
+	readonly fullscreenMouse?: Accessor<boolean>;
 }
 
 /**
@@ -174,6 +188,31 @@ export class Shell {
 		this.#rightPanel.set(panel);
 	}
 
+	/**
+	 * Resolves once the terminal renderer presents its next frame, which it schedules; at once when
+	 * nothing draws to a terminal.
+	 */
+	nextFrame(): Promise<void> {
+		const host = this.#host;
+		if (!host?.terminalRows) return Promise.resolve();
+		const { promise, resolve } = Promise.withResolvers<void>();
+		const stop = host.onFrame(() => {
+			stop();
+			resolve();
+		});
+		// A change only schedules a frame when the last one read it: ask, whatever is on screen.
+		host.requestFrame();
+		return promise;
+	}
+
+	/**
+	 * Scroll the fullscreen transcript (a page, a line, its start or end); its end follows the tail
+	 * again. False when none is on screen (inline mode, a page up, Tern, not started).
+	 */
+	scrollTranscript(by: TranscriptScroll): boolean {
+		return this.#host?.scroll(by) ?? false;
+	}
+
 	/** Set inline mouse reporting; a modal screen's override lasts until it closes. */
 	setInlineMouse(tracking: MouseTracking): void {
 		this.#inlineMouse.set(tracking);
@@ -197,16 +236,38 @@ export class Shell {
 			...(options.native === undefined ? {} : { native: options.native }),
 			...(options.driver ? { driver: options.driver } : {}),
 			...(options.frameInterval !== undefined ? { frameInterval: options.frameInterval } : {}),
-			...(options.spinnerInterval ? { spinnerInterval: options.spinnerInterval } : {}),
 			...(options.hyperlinks ? { hyperlinks: options.hyperlinks } : {}),
 			...(options.textSizing ? { textSizing: options.textSizing } : {}),
 			...(options.clock ? { clock: options.clock } : {}),
 			rightPanel: this.#rightPanel,
+			...(options.spinnerInterval !== undefined ? { spinnerInterval: options.spinnerInterval } : {}),
+			...(options.reduceMotion ? { reduceMotion: options.reduceMotion } : {}),
+			...(options.screen ? { screen: options.screen } : {}),
+			copySelection: text =>
+				void copyToClipboard(text, { terminalOnly: !isClipboardTerminalLocal(), passthrough: true }),
+			isPrompt: node => this.transcript.blockOf(node)?.prompt === true,
+			...(options.copyOnSelect ? { copyOnSelect: options.copyOnSelect } : {}),
+			...(options.wheelLines ? { wheelLines: options.wheelLines } : {}),
+			...(options.scrollbar ? { scrollbar: options.scrollbar } : {}),
+			...(options.exitTranscript ? { exitTranscript: options.exitTranscript } : {}),
+			...(options.clear ? { clear: true } : {}),
 			beforeTerminalRenderer: ensureTerminalStylesLoaded,
 		});
 		this.#host = host;
 		this.#unwatchMouse = createRoot(dispose => {
-			effect(() => host.setMouse(this.overlays.mouse() ?? this.#inlineMouse()));
+			effect(() => {
+				const inline = this.#inlineMouse();
+				// Fullscreen owns button drags; native surfaces keep their existing mouse mode.
+				const fullscreen = host.terminalRows && options.screen?.() === "fullscreen";
+				const tracking = !fullscreen
+					? inline
+					: options.fullscreenMouse?.() === false
+						? "off"
+						: inline === "any"
+							? "any"
+							: "drag";
+				host.setMouse(this.overlays.mouse() ?? tracking);
+			});
 			return dispose;
 		});
 		this.#theme = options.theme;

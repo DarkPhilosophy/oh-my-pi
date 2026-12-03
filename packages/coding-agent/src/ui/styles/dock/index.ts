@@ -1,6 +1,7 @@
 /** Terminal looks of the dock HUDs (registers every role painter). */
 import "./covering";
 import "./working";
+import "./deferred";
 import "./status";
 import "./todo";
 import "./subagents";

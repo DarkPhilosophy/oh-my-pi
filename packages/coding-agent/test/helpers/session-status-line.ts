@@ -35,10 +35,12 @@ export function statusSession(overrides: StatusSessionStub = {}): AgentViewSessi
 			cost: 0,
 			subagentCost: 0,
 		}),
+		getForkBaseline: () => undefined,
+		getCompactionCount: () => 0,
 		...(overrides.sessionManager as object | undefined),
 	};
 	return {
-		subscribe: () => () => {},
+		subscribe: () => () => { },
 		state: { messages: [], model: undefined, thinkingLevel: undefined },
 		messages: [],
 		model: undefined,
@@ -64,7 +66,7 @@ const openLines: SessionStatusLine[] = [];
 
 /** A status line over `session` showing `settings` (on top of the saved ones); disposed by {@link disposeStatusLines}. */
 export function statusLine(session: AgentViewSession, settings?: Partial<StatusLineSettings>): SessionStatusLine {
-	const line = new SessionStatusLine(session, Settings.instance);
+	const line = new SessionStatusLine(session, { settings: session.settings ?? Settings.instance });
 	if (settings) line.previewSettings(settings);
 	openLines.push(line);
 	return line;

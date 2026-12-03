@@ -607,12 +607,16 @@ export async function* readSseEvents(
  * region is skipped up to the next newline and parsing continues.
  *
  * @param options.onMalformedRecord Called once for every skipped JSONL record.
+ * @param options.recoverAdjacentObjects Continue at a complete record's closing brace when another object starts immediately.
  * @example
  * ```ts
  * const entries = parseJsonlLenient<MyType>(fileContents);
  * ```
  */
-export function parseJsonlLenient<T>(buffer: string, options: { onMalformedRecord?: () => void } = {}): T[] {
+export function parseJsonlLenient<T>(
+	buffer: string,
+	options: { onMalformedRecord?: () => void; recoverAdjacentObjects?: boolean } = {},
+): T[] {
 	let entries: T[] | undefined;
 	let cursor = 0;
 	const len = buffer.length;
@@ -628,6 +632,10 @@ export function parseJsonlLenient<T>(buffer: string, options: { onMalformedRecor
 			}
 		}
 		if (error) {
+			if (options.recoverAdjacentObjects && read > cursor && values.length > 0 && buffer[read] === "{") {
+				cursor = read;
+				continue;
+			}
 			let malformedStart = read;
 			while (malformedStart < len && isWhitespace(buffer.charCodeAt(malformedStart))) {
 				malformedStart++;

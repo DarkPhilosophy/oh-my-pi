@@ -1,6 +1,7 @@
 import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
-import type { OAuthAccountIdentity } from "../../session/auth-storage";
+import { matchesUsageAccount, usageReportMetadataValue } from "@oh-my-pi/pi-ai/auth/usage-report";
 import { type AccountLabel, usageIdentityKey } from "../../modes/view-model/overlays/usage-mask";
+import type { AuthStorage, OAuthAccountIdentity } from "../../session/auth-storage";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 
 /** Codex's orgName is the login-time plan, not a workspace name. */
@@ -68,8 +69,22 @@ export function formatCodexUsageReportLabel(
  */
 export type ActiveAccountIdentity = OAuthAccountIdentity & { credentialId?: number };
 
-function normalizeIdentityValue(value: unknown): string | undefined {
-	return typeof value === "string" && value.trim() ? value.trim().toLowerCase() : undefined;
+/**
+ * The account a session's `provider` requests bill. API-key credentials have no OAuth identity
+ * (resolveCredentialIdentityKey is OAuth-only), so they fall back to the stored row the router
+ * serves the session from; usage reports probed from stored rows carry `metadata.credentialId`
+ * for exactly this match. Without a sticky row (env/runtime key, or a seam that does not expose
+ * it) attribution stays unknown.
+ */
+export function sessionActiveAccount(
+	authStorage: { readonly [K in "oauth" | "sessions"]?: Partial<AuthStorage[K]> } | undefined,
+	provider: string,
+	sessionId: string | undefined,
+): ActiveAccountIdentity | undefined {
+	const oauthIdentity = authStorage?.oauth?.identity?.(provider, sessionId);
+	if (oauthIdentity) return oauthIdentity;
+	const sticky = authStorage?.sessions?.sticky?.(provider, sessionId);
+	return sticky?.credentialId !== undefined ? { credentialId: sticky.credentialId } : undefined;
 }
 
 /**
@@ -100,33 +115,8 @@ export function getActiveAccountLabelParts(identity: OAuthAccountIdentity | unde
 }
 
 /**
- * True when a single usage-limit column belongs to the given OAuth identity.
- *
- * Single definition of the matching rules for both `/usage` renderers:
- * - `orgId`     ↔ report metadata `orgId` — a GATE that QUALIFIES the base
- *   identity, never a replacement for it. Mismatched org presence or
- *   different orgs never match: two subscriptions (orgs) can share one
- *   email, so an org-scoped identity matches only its own org's reports and
- *   an org-less legacy identity never claims an org-attributed report via
- *   the shared email. A SHARED org still requires the base-identity match
- *   below — Anthropic Team seats have per-user pools yet share the org id
- *   in report metadata. Only an org-only identity (no base identifiers
- *   recovered at all) matches on the org alone. When neither side carries
- *   an org, the base fallback applies unchanged (providers without orgs
- *   keep their former behavior).
- * - `email`     ↔ report metadata `email` — decisive when both sides carry
- *   one: Codex Team seats share an account id and Antigravity accounts share
- *   one Google project, so only the email tells their reports apart
- * - `accountId` ↔ report metadata `accountId`/`account_id` or `limit.scope.accountId`
- * - `projectId` ↔ report metadata `projectId` or `limit.scope.projectId`
- *   (Google-style providers key usage on the GCP project, not an account id)
- *
- * A credential-scoped identity (`credentialId` set, no OAuth identifiers — an
- * API-key account) matches only the report probed from that stored row
- * (`metadata.credentialId`). Decisive: reports without a row tag (env keys,
- * broker aggregates) can never be attributed to a pinned stored row, and
- * letting them match would merge sibling API-key accounts into one pool —
- * the exact wrong-account display this rule prevents.
+ * True when a usage column belongs to the active account. OAuth uses shared report attribution;
+ * pinned API keys require a durable row ID, including IDs carried by merged same-account reports.
  */
 function matchesActiveAccount(
 	report: UsageReport,
@@ -141,49 +131,12 @@ function matchesActiveAccount(
 		if (Array.isArray(mergedIds)) return mergedIds.includes(identity.credentialId);
 		return metadata.credentialId === identity.credentialId;
 	}
-	const activeAccountId = normalizeIdentityValue(identity.accountId);
-	const activeEmail = normalizeIdentityValue(identity.email);
-	const activeProjectId = normalizeIdentityValue(identity.projectId);
 	const codex = report.provider === "openai-codex";
-	const activeOrgId = normalizeIdentityValue(
-		identity.orgId ?? (codex && metadata.orgId ? identity.accountId : undefined),
-	);
-	const reportOrgId = normalizeIdentityValue(metadata.orgId);
-	// Org gate (see doc comment above): different/mismatched-presence orgs
-	// never match; a shared org falls through to the base checks unless the
-	// identity is org-only.
-	if (activeOrgId || reportOrgId) {
-		if (activeOrgId !== reportOrgId) return false;
-		if (!activeAccountId && !activeEmail && !activeProjectId) return true;
-	} else if (!codex) {
-		// Names qualify the identity only when neither side provides an org ID.
-		const activeOrgName = normalizeIdentityValue(identity.orgName);
-		const reportOrgName = normalizeIdentityValue(metadata.orgName);
-		if (activeOrgName || reportOrgName) {
-			if (activeOrgName !== reportOrgName) return false;
-			if (!activeAccountId && !activeEmail && !activeProjectId) return true;
-		}
-	}
-	// Two different emails are different accounts even when they share a project or Team id;
-	// the same email does not decide on its own, so stable ids can still tell siblings apart.
-	const reportEmail = normalizeIdentityValue(metadata.email);
-	if (activeEmail && reportEmail && activeEmail !== reportEmail) return false;
-	const reportAccountId =
-		normalizeIdentityValue(limit?.scope.accountId) ??
-		normalizeIdentityValue(metadata.accountId) ??
-		normalizeIdentityValue(metadata.account_id);
-	const reportProjectId = normalizeIdentityValue(limit?.scope.projectId) ?? normalizeIdentityValue(metadata.projectId);
-	let matchedStableId = false;
-	if (activeAccountId && reportAccountId) {
-		if (activeAccountId !== reportAccountId) return false;
-		matchedStableId = true;
-	}
-	if (activeProjectId && reportProjectId) {
-		if (activeProjectId !== reportProjectId) return false;
-		matchedStableId = true;
-	}
-	// Stable IDs decide first, so accounts sharing an email stay distinct; email is only the last resort.
-	return matchedStableId || (activeEmail !== undefined && reportEmail === activeEmail);
+	// Older Codex identities stored the workspace ID in accountId.
+	const account = codex && !identity.orgId && usageReportMetadataValue(report, "orgId")
+		? { ...identity, orgId: identity.accountId }
+		: identity;
+	return matchesUsageAccount(report, account, { limit, allowOrgOnly: true, allowOrgName: !codex });
 }
 
 /** True when a single usage-limit column belongs to the given active identity. */

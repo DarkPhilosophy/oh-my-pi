@@ -1,12 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
-import {
-	beginStartupComposer,
-	stopPendingStartupComposer,
-	takeStartupComposerLease,
-} from "@oh-my-pi/pi-coding-agent/modes/startup-composer";
-import * as vcs from "@oh-my-pi/pi-natives/vcs";
+import { beginStartupComposer } from "@oh-my-pi/pi-coding-agent/modes/startup-composer";
+import { stopPendingStartupComposer, takeStartupComposerLease } from "@oh-my-pi/pi-coding-agent/modes/startup-frame";
 import type { StartupPreferences } from "../src/modes/interactive/startup-cache";
 import { initTheme } from "../src/ui/theme/service";
 import { createModeTerminal } from "./helpers/mode-terminal";
@@ -17,6 +13,7 @@ import {
 	cfgComposerShape,
 	cfgStartupQuiet,
 	cfgTuiResizeScrollback,
+	cfgTuiScreen,
 	cfgTuiVimMode,
 } from "@oh-my-pi/pi-coding-agent/modes/settings";
 
@@ -51,6 +48,7 @@ describe("issue #9597 — cold-launch welcome duplication", () => {
 			resizeScrollback: cfgTuiResizeScrollback.get(settings),
 			autocompleteMaxVisible: cfgAutocompleteMaxVisible.get(settings),
 			vim: cfgTuiVimMode.get(settings),
+			screen: cfgTuiScreen.get(settings),
 		};
 	});
 
@@ -95,7 +93,6 @@ describe("issue #9597 — cold-launch welcome duplication", () => {
 			lease!.frame,
 		);
 		lease!.adopt();
-		vi.spyOn(vcs, "watch").mockImplementation(() => () => {});
 		try {
 			await mode.init({ suppressWelcomeIntro: resuming, clearInitialTerminalHistory: true });
 			await mode.renderInitialMessages({ preserveExistingChat: true });

@@ -205,6 +205,14 @@ interface ToolSchemaTokenCache {
  */
 const TOOL_SCHEMA_TOKEN_CACHE = new WeakMap<ToolSchemaSource, ToolSchemaTokenCache>();
 
+// A metadata revision requires re-reading live getters, not re-tokenizing identical wire bytes.
+// Keep only the last wire snapshot per tokenizer; a replacement roster can reuse it too.
+const LAST_TOOL_SCHEMA_ESTIMATE = Symbol("last-tool-schema-estimate");
+
+interface SchemaTokenizer extends Tokenizer {
+	[LAST_TOOL_SCHEMA_ESTIMATE]?: { fragments: string[]; tokens: number };
+}
+
 function toolSchemaTokenCache(tools: ToolSchemaSource): ToolSchemaTokenCache {
 	let cache = TOOL_SCHEMA_TOKEN_CACHE.get(tools);
 	if (!cache) {
@@ -332,7 +340,19 @@ export function estimateToolSchemaTokens(
 		return cached.tokens;
 
 	const fragments = tools.flatMap(tool => toolSchemaFragments(tool, { pruneDescriptions }).fragments);
-	const tokens = tokenizer.countTokens(fragments);
+	const counter: SchemaTokenizer = tokenizer;
+	const previous = counter[LAST_TOOL_SCHEMA_ESTIMATE];
+	let tokens: number;
+	if (
+		previous &&
+		fragments.length === previous.fragments.length &&
+		fragments.every((text, index) => text === previous.fragments[index])
+	) {
+		tokens = previous.tokens;
+	} else {
+		tokens = tokenizer.countTokens(fragments);
+		if (Object.isExtensible(counter)) counter[LAST_TOOL_SCHEMA_ESTIMATE] = { fragments, tokens };
+	}
 	cache.byTokenizer.set(tokenizer, { revision: cache.revision, sourceRevision, pruneDescriptions, tokens });
 	return tokens;
 }
@@ -403,7 +423,6 @@ function nonMessageTokenCacheEntry(
 	const toolSchemasInContext = session.model?.toolSchemasInContext !== false;
 	const pruneToolDescriptions = session.agent?.prunesToolDescriptions?.(session.model) === true;
 	const toolsRevision = getToolSchemaMetadataRevision(toolsRef);
-	const promptSourcesRef = session.systemPromptSources;
 	let entry = cachedSession[NON_MESSAGE_TOKEN_CACHE];
 	if (
 		entry &&
@@ -413,14 +432,13 @@ function nonMessageTokenCacheEntry(
 		entry.pruneToolDescriptions === pruneToolDescriptions &&
 		entry.toolsRevision === toolsRevision &&
 		entry.sourceRevision === sourceRevision &&
-		entry.promptSourcesRef === promptSourcesRef &&
 		entry.tokenizerRef === tokenizer
 	) {
 		return entry;
 	}
 	entry = {
 		systemPromptRef,
-		promptSourcesRef,
+		promptSourcesRef: undefined,
 		toolsRef,
 		toolSchemasInContext,
 		pruneToolDescriptions,
@@ -465,14 +483,16 @@ export function computeNonMessageBreakdown(
 	sourceRevision = 0,
 ): NonMessageBreakdown {
 	const entry = nonMessageTokenCacheEntry(session, tokenizer, sourceRevision);
-	if (entry.breakdown) return entry.breakdown;
+	const promptSourcesRef = session.systemPromptSources;
+	if (entry.breakdown && entry.promptSourcesRef === promptSourcesRef) return entry.breakdown;
+	entry.promptSourcesRef = promptSourcesRef;
 	const tools = session.agent?.state?.tools ?? EMPTY_TOOLS;
 	const toolsTokens = estimateContextToolSchemaTokens(tools, tokenizer, session.model, {
 		sourceRevision,
 		pruneDescriptions: entry.pruneToolDescriptions,
 	});
 	const systemPromptParts = session.systemPrompt ?? EMPTY_STRING_PARTS;
-	const { byBlock } = claimPromptSources(systemPromptParts, session.systemPromptSources);
+	const { byBlock } = claimPromptSources(systemPromptParts, promptSourcesRef);
 	let skillsTokens = 0;
 	let instructionFilesTokens = 0;
 	let systemContextTokens = 0;

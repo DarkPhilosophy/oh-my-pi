@@ -15,11 +15,13 @@ import { renderMarkdown } from "@oh-my-pi/pi-tui/text/markdown/index";
 import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { formatDuration, formatNumber, sanitizeText } from "@oh-my-pi/pi-utils";
-import { type EvalStatusEvent, splitEvalOutput } from "../../../tools/details/eval";
+import { splitAroundViews } from "@oh-my-pi/pi-utils/view-split";
+import type { EvalStatusEvent } from "../../../tools/details/eval";
 import { formatEvalCodeForDisplay } from "../../../tools/eval-format";
 import { formatArtifactErrorNotice, formatTruncationMetaNotice } from "../../../tools/output-meta-format";
 import { renderCopyChip } from "../../../utils/copy-chip";
 import { FEED_MODEL_BADGE_WIDTH, isFeedModelBadgeEnabled, shortenPath } from "../../../utils/render-utils";
+import { expandKeyLabel } from "../../keys/hints";
 import { feedModel } from "../../tools/agent-common";
 import { type EvalTerm, type EvalTermCell, formatMcpProgress, highlightLanguage, mcpProgress } from "../../tools/eval";
 import type { RunState } from "../../tools/run";
@@ -279,7 +281,7 @@ function cellOutputRows(
 	const inner = frameInner(width);
 	const style = (line: string): string =>
 		theme.fg(cell.status === "error" ? "error" : "toolOutput", replaceTabs(line));
-	const parts = splitEvalOutput(
+	const parts = splitAroundViews(
 		output,
 		cell.views?.filter(entry => entry.view.kind !== "table"),
 	);
@@ -353,17 +355,17 @@ function agentRows(cx: PaintContext, events: readonly EvalStatusEvent[], width: 
 		// The agent's resolved model leads its id (`task.showResolvedModelBadge`), in the room the id leaves.
 		const model = isFeedModelBadgeEnabled()
 			? feedModel(
-					event.resolvedModelIdentity ?? event.model ?? event.resolvedModel,
-					event.resolvedThinkingLevel,
-					event.advisor,
-				)
+				event.resolvedModelIdentity ?? event.model ?? event.resolvedModel,
+				event.resolvedThinkingLevel,
+				event.advisor,
+			)
 			: undefined;
 		const modelBadge = model
 			? styledModelBadge(
-					theme,
-					model,
-					Math.min(FEED_MODEL_BADGE_WIDTH, width - visibleWidth(`${lead}${id}${badge}`) - 1),
-				)
+				theme,
+				model,
+				Math.min(FEED_MODEL_BADGE_WIDTH, width - visibleWidth(`${lead}${id}${badge}`) - 1),
+			)
 			: "";
 		let line = `${lead}${modelBadge ? `${modelBadge} ` : ""}${theme.fg("accent", `\x1b[1m${id}\x1b[22m`)}${badge}`;
 		const tool = text("currentTool");
@@ -446,6 +448,7 @@ function paintEval(node: UiNode, cx: PaintContext): Block {
 	const expanded = term.cellsExpanded ?? isExpanded(props);
 	const cells = term.cells;
 	const live = props.status === "running";
+	const previewLines = Math.min(term.previewLines ?? 10, PREVIEW_WINDOW_ROWS);
 	const published = evalFrames.get(node)?.source;
 	if (term.phase === "call" && cells.length === 0)
 		return { rows: wrap(theme.fg("toolTitle", `\x1b[1m${theme.fg("accent", ">>>")} …\x1b[22m`), width) };
@@ -456,7 +459,6 @@ function paintEval(node: UiNode, cx: PaintContext): Block {
 		const sameLayout = previous?.columns === width && previous.expanded === expanded;
 		const widths = sameLayout ? previous.cells : [];
 		const rows: string[] = [];
-		const previewLines = Math.min(term.previewLines ?? 10, PREVIEW_WINDOW_ROWS);
 		const detached = term.jobId !== undefined;
 		let stable = 0;
 		let offered: EvalSourceFrame | undefined;
@@ -510,7 +512,7 @@ function paintEval(node: UiNode, cx: PaintContext): Block {
 				);
 				lines.push(...preview.rows);
 				if (!expanded && preview.hidden > 0)
-					lines.push(theme.fg("dim", `… ${preview.hidden} more lines (⌃O to expand)`));
+					lines.push(theme.fg("dim", `… ${preview.hidden} more lines (${expandKeyLabel(theme)} to expand)`));
 				if (status.length > 0) {
 					if (lines.length > 0) lines.push(theme.fg("dim", "Status"));
 					lines.push(...status);
@@ -562,7 +564,6 @@ function paintEval(node: UiNode, cx: PaintContext): Block {
 				: {}),
 		};
 	}
-	const previewLines = Math.min(term.previewLines ?? 10, PREVIEW_WINDOW_ROWS);
 	const notes = callNotes(theme, term);
 	const output = withoutDrawnPlaceholders(
 		term.output ?? "",
@@ -584,7 +585,7 @@ function paintEval(node: UiNode, cx: PaintContext): Block {
 	if (tail.skipped > 0) {
 		rows.push(
 			"",
-			truncate(theme.fg("dim", `${formatEarlierLines(tail.skipped, tail.rows.length)} (⌃O to expand)`), width),
+			truncate(theme.fg("dim", `${formatEarlierLines(tail.skipped, tail.rows.length)} (${expandKeyLabel(theme)} to expand)`), width),
 		);
 	}
 	rows.push(...tail.rows);

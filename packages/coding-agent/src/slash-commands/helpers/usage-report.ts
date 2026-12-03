@@ -9,11 +9,18 @@ import {
 import { cfgUsageMaskAccountLabels, cfgUsageMaskOrganizationNames } from "../../commands/settings";
 import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
-import type { OAuthAccountIdentity } from "../../session/auth-storage";
+import { type AiuTotals, formatAiuCredits } from "../../session/aiu-billing";
 import { collapseSharedUsageReports, summarizeUsageResetCredits } from "../../session/usage-display";
 import type { SlashCommandRuntime } from "../types";
-import { formatCodexUsageReportLabel, reportMatchesActiveAccount } from "./active-oauth-account";
+import {
+	type ActiveAccountIdentity,
+	formatCodexUsageReportLabel,
+	limitMatchesActiveAccount,
+	sessionActiveAccount,
+} from "./active-oauth-account";
 import { formatCoarseDuration, formatProviderName, renderAsciiBar } from "../../modes/view-model/chrome/format";
+import { formatRemainingOnlyTotal } from "./usage-amounts";
+
 function formatWindowSuffix(label: string, windowLabel: string | undefined): string {
 	if (!windowLabel) return "";
 	const normalizedLabel = label.toLowerCase();
@@ -23,6 +30,8 @@ function formatWindowSuffix(label: string, windowLabel: string | undefined): str
 }
 
 function formatUsageAmount(limit: UsageLimit): string {
+	const balance = formatRemainingOnlyTotal([limit]);
+	if (balance !== undefined) return balance;
 	const amount = limit.amount;
 	const used = amount.used ?? (amount.usedFraction !== undefined ? amount.usedFraction * 100 : undefined);
 	const remainingFraction =
@@ -34,73 +43,87 @@ function formatUsageAmount(limit: UsageLimit): string {
 	return `${usedText}${remainingText}`;
 }
 
+/** A non-empty string metadata field of `report`. */
+function metadataString(report: UsageReport, key: string): string | undefined {
+	const value = report.metadata?.[key];
+	return typeof value === "string" && value ? value : undefined;
+}
+
 function formatUsageReportAccount(
 	report: UsageReport,
 	limit: UsageLimit | undefined,
 	index: number,
-	peers: readonly UsageReport[] = [],
+	peers: readonly UsageReport[],
 ): AccountLabel {
-	const accountKey = usageIdentityKey(
-		(limit?.scope ?? report.limits[0]?.scope)?.accountId || report.metadata?.accountId,
-		(limit?.scope ?? report.limits[0]?.scope)?.projectId || report.metadata?.projectId,
-		limit?.scope ?? report.limits[0]?.scope,
-		report.metadata?.orgId,
-	);
-	const metaOrgName = report.metadata?.orgName;
-	const metaOrgId = report.metadata?.orgId;
-	const org = typeof metaOrgName === "string" && metaOrgName ? metaOrgName : metaOrgId;
-	const qualifier = (identity: string) =>
-		report.provider === "openai-codex"
-			? formatCodexUsageReportLabel(
-					report,
-					peers.filter(peer => peer.provider === report.provider),
-					identity,
-				).slice(identity.length)
-			: org && org !== identity
-				? ` (${org})`
+	const scope = limit?.scope ?? report.limits[0]?.scope;
+	const accountId = scope?.accountId || metadataString(report, "accountId");
+	const projectId = scope?.projectId || metadataString(report, "projectId");
+	const organizationId = metadataString(report, "orgId");
+	const codex = report.provider === "openai-codex";
+	const organizationName = codex ? undefined : metadataString(report, "orgName");
+	const organization = organizationName ?? organizationId;
+	const member = metadataString(report, "email") ?? accountId;
+	const identity = member || projectId || (limit ? `account ${index + 1}` : "account");
+	const qualifier = !member
+		? undefined
+		: codex
+			? formatCodexUsageReportLabel(report, peers, identity).slice(identity.length)
+			: organization && organization !== identity
+				? ` (${organization})`
 				: undefined;
-	const email = report.metadata?.email;
-	if (typeof email === "string" && email)
-		return {
-			identity: email,
-			qualifier: qualifier(email),
-			organizationName:
-				report.provider !== "openai-codex" && typeof metaOrgName === "string" ? metaOrgName : undefined,
-			organizationId: typeof metaOrgId === "string" ? metaOrgId : undefined,
-			accountKey,
-			provider: report.provider,
-		};
-	// Guard metadata values for truthiness before using, then fall back to scope.
-	// ?? won't help here: empty string is not null/undefined, so it would suppress
-	// a valid scoped fallback (e.g. metadata.accountId="" hides limit.scope.accountId).
-	const metaAccountId = report.metadata?.accountId;
-	const accountId = typeof metaAccountId === "string" && metaAccountId ? metaAccountId : limit?.scope.accountId;
-	if (typeof accountId === "string" && accountId) {
-		return {
-			identity: accountId,
-			qualifier: qualifier(accountId),
-			organizationName:
-				report.provider !== "openai-codex" && typeof metaOrgName === "string" ? metaOrgName : undefined,
-			organizationId: typeof metaOrgId === "string" ? metaOrgId : undefined,
-			accountKey,
-			provider: report.provider,
-		};
+	return {
+		identity,
+		qualifier,
+		organizationName,
+		organizationId,
+		accountKey: usageIdentityKey(accountId, projectId, scope, organizationId),
+		placeholder: !member && !projectId,
+		provider: report.provider,
+	};
+}
+
+function oneLineNote(note: string): string {
+	return sanitizeText(note.replace(/[\r\n]+/g, " ").replace(/\t/g, "  "));
+}
+
+/** Present reset credits with the same masked account label as the limit rows. */
+function formatResetLines(report: UsageReport, label: string, nowMs: number): string[] {
+	const resets = summarizeUsageResetCredits(report.resetCredits, nowMs);
+	if (!resets || resets.bankedCount === 0) return [];
+	const availability =
+		resets.redeemableCount === resets.bankedCount ? "available" : `${resets.redeemableCount} usable now`;
+	const lines = [
+		`- ${label}: ${resets.bankedCount} saved rate-limit reset${resets.bankedCount === 1 ? "" : "s"} — ${availability} — /usage reset to spend`,
+	];
+	const expiryLine = (expiry: string, soonest = false) => {
+		const remaining = Date.parse(expiry) - nowMs;
+		if (!Number.isFinite(remaining)) return;
+		const day = expiry.slice(0, 10);
+		lines.push(
+			remaining > 0
+				? `  ${soonest ? "soonest " : ""}expires in ${formatCoarseDuration(remaining)} (${day})`
+				: `  expired (${day})`,
+		);
+	};
+	if (resets.soonestExpiry) expiryLine(resets.soonestExpiry, true);
+	if (resets.redeemableCount === 0 && resets.unavailableReason) {
+		lines.push(`  unavailable: ${oneLineNote(resets.unavailableReason)}`);
 	}
-	const metaProjectId = report.metadata?.projectId;
-	const projectId = typeof metaProjectId === "string" && metaProjectId ? metaProjectId : limit?.scope.projectId;
-	if (typeof projectId === "string" && projectId)
-		return { identity: projectId, accountKey, provider: report.provider };
-	return { identity: limit ? `account ${index + 1}` : "account", placeholder: true, provider: report.provider };
+	for (const { expiresAt } of report.resetCredits?.credits ?? []) {
+		if (expiresAt && expiresAt !== resets.soonestExpiry) expiryLine(expiresAt);
+	}
+	return lines;
 }
 
 function renderUsageReports(
 	reports: UsageReport[],
 	nowMs: number,
-	resolveActiveAccount?: (provider: string) => OAuthAccountIdentity | undefined,
+	resolveActiveAccount?: (provider: string) => ActiveAccountIdentity | undefined,
 	usageModelSelectors: readonly string[] = [],
 	maskAccountLabels = false,
 	maskOrganizationNames = false,
 ): string {
+	const grouped = Map.groupBy(collapseSharedUsageReports(reports), report => report.provider);
 	const identityMask = createUsageTextMasker(reports, maskAccountLabels);
 	const maskText = createUsageTextMasker(reports, maskAccountLabels, [], undefined, { maskOrganizationNames });
 	const normalize = (label: AccountLabel): AccountLabel => ({
@@ -112,112 +135,54 @@ function renderUsageReports(
 				: undefined,
 	});
 	const accountMasker = createAccountMasker(
-		reports
-			.flatMap(report => [
-				formatUsageReportAccount(report, undefined, 0, reports),
-				...report.limits.map((limit, index) => formatUsageReportAccount(report, limit, index, reports)),
-			])
-			.map(normalize),
+		Array.from(grouped.values()).flatMap(peers =>
+			peers.flatMap((report, index) => [
+				formatUsageReportAccount(report, undefined, index, peers),
+				...report.limits.map(limit => formatUsageReportAccount(report, limit, index, peers)),
+			]),
+		).map(normalize),
 		maskAccountLabels,
 		maskOrganizationNames,
 	);
 	const displayAccount: AccountMasker = label => accountMasker(normalize(label));
 	const latestFetchedAt = Math.max(...reports.map(report => report.fetchedAt ?? 0));
 	const lines = [`Usage${latestFetchedAt ? ` (${formatCoarseDuration(nowMs - latestFetchedAt)} ago)` : ""}`];
-	const grouped = new Map<string, UsageReport[]>();
-	for (const report of collapseSharedUsageReports(reports)) {
-		const providerReports = grouped.get(report.provider) ?? [];
-		providerReports.push(report);
-		grouped.set(report.provider, providerReports);
-	}
-	for (const [provider, providerReports] of [...grouped.entries()].sort(([left], [right]) =>
-		left.localeCompare(right),
-	)) {
+	for (const provider of [...grouped.keys()].sort((left, right) => left.localeCompare(right))) {
+		const providerReports = grouped.get(provider)!;
 		lines.push("", formatProviderName(provider));
 		const reportingModels = usageModelSelectors.filter(selector => selector.startsWith(`${provider}/`));
 		if (reportingModels.length > 0) {
-			lines.push("  Models with usage data");
-			for (const selector of reportingModels) lines.push(`    ${sanitizeText(selector)}`);
+			lines.push("  Models with usage data", ...reportingModels.map(selector => `    ${sanitizeText(selector)}`));
 		}
 		const activeAccount = resolveActiveAccount?.(provider);
 		// Provider-wide disclaimers render once per provider, not per limit.
-		const providerNotes = [...new Set(providerReports.flatMap(report => report.notes ?? []))];
-		for (const note of providerNotes)
-			lines.push(
-				`  ${sanitizeText(
-					maskText(note)
-						.replace(/[\r\n]+/g, " ")
-						.replace(/\t/g, "  "),
-				)}`,
-			);
-		for (const report of providerReports) {
-			const inUse = reportMatchesActiveAccount(report, activeAccount);
-			const resets = summarizeUsageResetCredits(report.resetCredits, nowMs);
-			if (resets && resets.bankedCount > 0) {
-				const resetLabel = displayAccount(formatUsageReportAccount(report, undefined, 0, reports));
-				const availability =
-					resets.redeemableCount === resets.bankedCount ? "available" : `${resets.redeemableCount} usable now`;
-				lines.push(
-					`- ${resetLabel}: ${resets.bankedCount} saved rate-limit reset${resets.bankedCount === 1 ? "" : "s"} — ${availability} — /usage reset to spend`,
-				);
-				if (resets.soonestExpiry) {
-					const remaining = Date.parse(resets.soonestExpiry) - nowMs;
-					const date = resets.soonestExpiry.slice(0, 10);
-					lines.push(
-						remaining > 0
-							? `  soonest expires in ${formatCoarseDuration(remaining)} (${date})`
-							: `  expired (${date})`,
-					);
-				}
-				if (resets.redeemableCount === 0 && resets.unavailableReason) {
-					lines.push(
-						`  unavailable: ${sanitizeText(maskText(resets.unavailableReason).replace(/[\r\n\t]+/g, " "))}`,
-					);
-				}
-				const credits = report.resetCredits?.credits;
-				if (credits) {
-					for (const credit of credits) {
-						if (credit.expiresAt) {
-							const expiryMs = Date.parse(credit.expiresAt);
-							if (!Number.isNaN(expiryMs)) {
-								const remaining = expiryMs - nowMs;
-								if (remaining > 0) {
-									lines.push(
-										`  expires in ${formatCoarseDuration(remaining)} (${credit.expiresAt.slice(0, 10)})`,
-									);
-								} else {
-									lines.push(`  expired (${credit.expiresAt.slice(0, 10)})`);
-								}
-							}
-						}
-					}
-				}
-			}
+		for (const note of new Set(providerReports.flatMap(report => report.notes ?? []))) {
+			lines.push(`  ${oneLineNote(note)}`);
+		}
+		for (const [index, report] of providerReports.entries()) {
+			const reportLabel = displayAccount(formatUsageReportAccount(report, undefined, index, providerReports));
+			lines.push(...formatResetLines(report, reportLabel, nowMs));
 			if (report.limits.length === 0) {
-				const account = formatUsageReportAccount(report, undefined, 0, reports);
-				lines.push(`- ${displayAccount(account)}: no limits reported`);
+				lines.push(`- ${reportLabel}: no limits reported`);
 				continue;
 			}
-			for (let index = 0; index < report.limits.length; index++) {
-				const limit = report.limits[index]!;
+			for (const limit of report.limits) {
 				const window = limit.window?.label ?? limit.scope.windowId;
 				const tier =
 					limit.scope.tier && !limit.label.toLowerCase().includes(limit.scope.tier.toLowerCase())
 						? ` (${limit.scope.tier})`
 						: "";
-				lines.push(`- ${limit.label}${tier}${formatWindowSuffix(limit.label, window)}`);
 				lines.push(
-					`  ${displayAccount(formatUsageReportAccount(report, limit, index, reports))}: ${formatUsageAmount(limit)}${inUse ? "  ← in use by this session" : ""}`,
+					`- ${oneLineNote(limit.label + tier + formatWindowSuffix(limit.label, window))}`,
+					`  ${displayAccount(formatUsageReportAccount(report, limit, index, providerReports))}: ${formatUsageAmount(limit)}${limitMatchesActiveAccount(report, limit, activeAccount) ? "  ← in use by this session" : ""}`,
+					`  ${renderAsciiBar(limit.amount.usedFraction)}`,
 				);
-				lines.push(`  ${renderAsciiBar(limit.amount.usedFraction)}`);
-				if (limit.window?.resetsAt && limit.window.resetsAt > nowMs)
+				if (limit.window?.resetsAt && limit.window.resetsAt > nowMs) {
 					lines.push(
-						`  ${limit.window.resetLabel ?? "resets"} in ${formatCoarseDuration(limit.window.resetsAt - nowMs)}`,
+						`  ${oneLineNote(limit.window.resetLabel ?? "resets")} in ${formatCoarseDuration(limit.window.resetsAt - nowMs)}`,
 					);
-				if (limit.notes && limit.notes.length > 0)
-					lines.push(
-						`  ${limit.notes.map(n => sanitizeText(n.replace(/[\r\n]+/g, " ").replace(/\t/g, "  "))).join(" • ")}`,
-					);
+				}
+				if (limit.notes?.length) lines.push(`  ${limit.notes.map(oneLineNote).join(" • ")}`);
 			}
 		}
 	}
@@ -230,6 +195,7 @@ function renderUsageReports(
  * session-manager tallies.
  */
 export async function buildUsageReportText(runtime: SlashCommandRuntime): Promise<string> {
+	const sessionAiuLines = formatSessionAiuLines(runtime.session.getSessionStats().aiu);
 	const provider = runtime.session as SlashCommandRuntime["session"] & {
 		fetchUsageReports?: () => Promise<UsageReport[] | null>;
 		getUsageReportingModelSelectors?: (reports: readonly UsageReport[]) => string[];
@@ -239,10 +205,10 @@ export async function buildUsageReportText(runtime: SlashCommandRuntime): Promis
 		if (reports && reports.length > 0) {
 			const currentProvider = runtime.session.model?.provider;
 			const activeAccount = currentProvider
-				? runtime.session.modelRegistry.authStorage.oauth.identity(currentProvider, runtime.session.sessionId)
+				? sessionActiveAccount(runtime.session.modelRegistry.authStorage, currentProvider, runtime.session.sessionId)
 				: undefined;
 			const usageModelSelectors = provider.getUsageReportingModelSelectors?.(reports) ?? [];
-			return renderUsageReports(
+			const report = renderUsageReports(
 				reports,
 				Date.now(),
 				providerId => (providerId === currentProvider ? activeAccount : undefined),
@@ -250,6 +216,7 @@ export async function buildUsageReportText(runtime: SlashCommandRuntime): Promis
 				cfgUsageMaskAccountLabels.get(runtime.settings),
 				cfgUsageMaskOrganizationNames.get(runtime.settings),
 			);
+			return sessionAiuLines.length > 0 ? `${report}\n\nSession spend\n${sessionAiuLines.join("\n")}` : report;
 		}
 	}
 
@@ -264,6 +231,16 @@ export async function buildUsageReportText(runtime: SlashCommandRuntime): Promis
 		`Total tokens: ${stats.totalTokens}`,
 		...(orchestrationTokens > 0 ? [`Orchestration tokens: ${orchestrationTokens}`] : []),
 		`Premium requests: ${stats.premiumRequests}`,
+		...sessionAiuLines,
 		`Cost: $${stats.cost.toFixed(6)}`,
 	].join("\n");
+}
+
+/** The session's AI credits (own calls plus subagent tree), when any call reported or missed a charge. */
+function formatSessionAiuLines(aiu: AiuTotals | undefined): string[] {
+	if (!aiu) return [];
+	return [
+		`AI credits (reported): ${formatAiuCredits(aiu, 4)}`,
+		...(aiu.unknownCalls > 0 ? [`Calls without billing frame: ${aiu.unknownCalls.toLocaleString()}`] : []),
+	];
 }

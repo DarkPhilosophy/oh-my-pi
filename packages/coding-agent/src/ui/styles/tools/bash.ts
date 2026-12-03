@@ -20,9 +20,8 @@ import { renderCopyChip } from "../../../utils/copy-chip";
 import type { BashStat, BashTerm } from "../../tools/bash";
 import { resultPictures, withoutDrawnPlaceholders, wrapLines } from "./file-common";
 import {
+	bracketed,
 	capCommandLines,
-	expandHint,
-	formatEarlierLines,
 	frameInner,
 	type FrameSpec,
 	outputStageLabel,
@@ -32,6 +31,7 @@ import {
 	type StageWidths,
 	type StatusLine,
 	statusLine,
+	statusIcon,
 	tailRows,
 	viewportPreviewRows,
 } from "./frame";
@@ -73,7 +73,7 @@ export function commandLines(theme: Theme, command: string, prefix: string, lang
 
 function statText(theme: Theme, stat: BashStat): string {
 	const icon = stat.icon ? (stat.icon.includes(".") ? theme.symbols.symbol(stat.icon) : stat.icon) : "";
-	const text = icon ? `${icon} ${stat.text}` : stat.text;
+	const text = icon ? `${icon}${stat.iconSeparator ?? " "}${stat.text}` : stat.text;
 	return theme.fg(stat.color ?? "dim", text);
 }
 
@@ -120,7 +120,11 @@ function bashFrame(node: UiNode, cx: PaintContext, height?: number): Block | und
 	const title = typeof props.title === "string" ? props.title : "";
 	let header: string | undefined;
 	if (term.header) {
-		const glyph = theme.fg("accent", theme.symbols.symbol("tool.bash"));
+		const glyph =
+			stage === "failed" ? statusIcon(cx, "error")
+				: stage === "timed-out" ? statusIcon(cx, "warning")
+					: stage === "cancelled" ? statusIcon(cx, "aborted")
+						: theme.fg("accent", theme.symbols.symbol("tool.bash"));
 		const line: StatusLine = { glyph, title, ...(term.intent ? { description: term.intent } : {}) };
 		header = statusLine(theme, line);
 	} else if (term.intent) header = statusLine(theme, { title: term.intent, titleColor: "muted" });
@@ -140,12 +144,13 @@ function bashFrame(node: UiNode, cx: PaintContext, height?: number): Block | und
 	// Keep the command and result on the same neutral fill. Only the result's
 	// rails carry the upstream outcome colors; never recolor the command.
 	const bg = "toolSuccessBg";
-	const border = stage === "failed" ? "error"
-		: stage === "timed-out" ? "warning"
-			: stage === "running" || stage === "cancelled" ? "accent"
-				: "dim";
+	const border =
+		stage === "failed" ? "error"
+			: stage === "timed-out" ? "warning"
+				: stage === "running" || stage === "background" || stage === "cancelled" ? "accent"
+					: "dim";
 	const tone = { border, bg };
-	const warning = term.warning ? theme.fg("warning", `⟦${term.warning}⟧`) : undefined;
+	const warning = term.warning ? theme.fg("warning", bracketed(theme, term.warning)) : undefined;
 	// Allocate raw source and output once; existing styled marker rows are never parsed and clipped again.
 	const render = (spec: FrameSpec, output?: readonly string[], compactStage = true): Block | undefined => {
 		const previous = shellFrameWidths.get(node);
@@ -155,13 +160,20 @@ function bashFrame(node: UiNode, cx: PaintContext, height?: number): Block | und
 		// paint against the whole available width and stay on that separate path.
 		const stageWidths = compactStage && term.copyInput !== undefined ? widths ?? {} : undefined;
 		const framed = { ...spec, bg, stage: stageWidths };
+		const paint = (frame: FrameSpec): Block & { sourceWidth: number; liveWidth: number } => {
+			const tags: (string | undefined)[] | undefined = header === undefined ? [] : undefined;
+			const sections = tags
+				? frame.sections.map((section, index) =>
+					index === 0 ? { ...section, tags: section.lines.map(() => "command") } : section,
+				)
+				: frame.sections;
+			const { rows, sourceWidth, liveWidth } = paintFrame(theme, width, { ...frame, sections }, tags);
+			return { rows, heading: tags ? Math.max(1, tags.lastIndexOf("command") + 1) : 1, sourceWidth, liveWidth };
+		};
 		if (height === undefined) {
-			const painted = paintFrame(theme, width, framed);
-			if (stageWidths) {
-				const { sourceWidth, liveWidth } = painted;
-				shellFrameWidths.set(node, { columns: width, expanded, widths: { sourceWidth, liveWidth } });
-			}
-			return { rows: painted.rows };
+			const { sourceWidth, liveWidth, ...painted } = paint(framed);
+			if (stageWidths) shellFrameWidths.set(node, { columns: width, expanded, widths: { sourceWidth, liveWidth } });
+			return painted;
 		}
 		const chrome = paintFrame(theme, width, {
 			...framed,
@@ -183,20 +195,15 @@ function bashFrame(node: UiNode, cx: PaintContext, height?: number): Block | und
 					? source.slice(-1)
 					: capCommandLines(theme, source, inputLimit, sourceInner);
 		const available = room - input.length;
-		let shown = visual;
-		if (visual.length > available) {
-			const limit = available > 1 ? available - 1 : 1;
-			shown = visual.slice(-limit);
-			if (available > 1) {
-				const marker = theme.fg("dim", formatEarlierLines(visual.length - limit, limit));
-				shown.unshift(truncate(`${marker} ${expandHint(theme)}`, inner));
-			}
-		}
+		const shown =
+			visual.length <= available ? visual
+				: available > 1 ? tailRows(theme, visual, available - 1, inner)
+					: visual.slice(-1);
 		const sections = spec.sections.map((section, index) => ({
 			...section,
 			lines: index === 0 ? input : [...shown, ...notes],
 		}));
-		return { rows: paintFrame(theme, width, { ...framed, sections }).rows };
+		return paint({ ...framed, sections });
 	};
 	if (!term.result) {
 		// Once execution starts, the divider exists even before there is output.
@@ -212,6 +219,7 @@ function bashFrame(node: UiNode, cx: PaintContext, height?: number): Block | und
 	}
 
 	const run = node.children()[0];
+	// Tool commands the run invoked lead the output.
 	const cards: string[] = [];
 	for (const child of run?.children() ?? []) {
 		if ((child.props() as { role?: string }).role !== "omp.tool.bash.command-tool") continue;
@@ -233,6 +241,7 @@ function bashFrame(node: UiNode, cx: PaintContext, height?: number): Block | und
 		term.copyOutput && stage !== "running" && stage !== "background"
 			? renderCopyChip(term.copyOutput, cx, "output")
 			: undefined;
+	const showOutput = outputRows.length > 0 || copyInput !== undefined || !(term.sole || pictures > 0);
 	const stats = (term.stats ?? []).map(stat => statText(theme, stat));
 	if (clock) stats.unshift(clock);
 	return render(
@@ -241,7 +250,7 @@ function bashFrame(node: UiNode, cx: PaintContext, height?: number): Block | und
 			sections: [
 				{ lines: inputRows },
 				...(cards.length > 0 ? [{ lines: cards, tone }] : []),
-				{ label: outputLabel, lines: outputRows, action: copyInput, tone },
+				...(showOutput ? [{ label: outputLabel, lines: outputRows, action: copyInput, tone }] : []),
 			],
 			foot: stats.length > 0 ? stats.join(theme.fg("dim", theme.symbols.symbol("sep.dot"))) : undefined,
 			footAction: copyOutput,

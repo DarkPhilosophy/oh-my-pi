@@ -2,8 +2,8 @@
  * report_issue — automated QA backend for tracking unexpected tool behavior.
  *
  * The `report_issue` tool takes one string, `report`, in the form
- * `<tool>: <concise description>`; the system prompt tells the model to run
- * `report_issue '<tool>: <concise description>'` when auto-QA is enabled.
+ * `<tool-name>: <concise description>`; the system prompt tells the model to run
+ * `report_issue '<tool-name>: <concise description>'` when auto-QA is enabled.
  *
  * Enabled by default (`dev.autoqa` defaults to true); `PI_AUTO_QA=0` or an
  * explicit `dev.autoqa: false` short-circuits injection entirely. When the
@@ -14,8 +14,8 @@
  * execution path.
  *
  * Nothing is written until consent resolves. If the user has never been asked
- * (`dev.autoqaConsent === "unset"`) the process-global consent handler —
- * wired by `InteractiveMode` to a Yes/No popup — is invoked exactly once and
+ * (`dev.autoqaConsent === "unset"`) the session's consent handler —
+ * wired by `InteractiveMode` to a Yes/No popup — is invoked exactly once per pending decision and
  * the decision is persisted; a denial (or dismissal) drops the pending report
  * without touching the database. Subsequent calls (including from subagents)
  * read the persisted decision live without prompting. `PI_AUTO_QA_PUSH=1` bypasses
@@ -33,12 +33,24 @@
 import { type } from "@oh-my-pi/omptype";
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
+import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
-import { $env, $flag, getAutoQaDbPath, getInstallId, logger, VERSION } from "@oh-my-pi/pi-utils";
+import {
+	$env,
+	$flag,
+	createProjectDirContextKey,
+	getAutoQaDbPath,
+	getInstallId,
+	logger,
+	peekProjectDirContextValue,
+	setProjectDirContextValue,
+	VERSION,
+} from "@oh-my-pi/pi-utils";
 import type { Settings } from "..";
+import { CREDENTIAL_PATTERNS } from "../secrets/patterns";
 import type { Tool, ToolSession } from "./index";
 import { ToolError } from "./tool-errors";
 import { BUILTIN_TOOL_NAMES, isMCPToolName } from "./builtin-names";
@@ -51,7 +63,7 @@ import { cfgDevAutoqa, cfgDevAutoqaConsent, cfgDevAutoqaPushEndpoint, cfgDevAuto
 
 /** Accepted `report` shapes, appended to format errors. */
 const REPORT_ISSUE_USAGE =
-	"Expected `<tool>: <concise description>`, or the tool name on line 1 with the report body below.";
+	"Expected `<tool-name>: <concise description>`, or the tool name on line 1 with the report body below.";
 
 /** Whether a tool call runs `report_issue`, directly or as a `bash` command. */
 export function isReportIssueToolCall(toolCall: { name: string; arguments?: Record<string, unknown> }): boolean {
@@ -106,16 +118,73 @@ function redactUserIdentity(text: string): string {
 }
 
 /**
- * Prepare a grievance for storage and for the collector: redact the user's
- * identity, then clamp to the collector's field limits.
+ * A `-`/`_` segment this long that mixes letters and digits is an opaque ID
+ * (Drive file, CUID, hash, session key), unless it reads as camel-cased words
+ * and numbers the way identifiers like `utf8ToUtf16Converter` do.
+ */
+const MIN_OPAQUE_SEGMENT = 16;
+const CAMEL_WORDS_RE = /^[A-Za-z][a-z]+(?:[A-Z][a-z]+|\d+)*$/;
+
+function isOpaqueSegment(segment: string): boolean {
+	return (
+		segment.length >= MIN_OPAQUE_SEGMENT &&
+		/\d/.test(segment) &&
+		/[A-Za-z]/.test(segment) &&
+		!CAMEL_WORDS_RE.test(segment)
+	);
+}
+
+/** Loopback and unspecified addresses name no machine; reports discuss the ports on them. */
+function isLocalAddress(ip: string): boolean {
+	return ip.startsWith("127.") || ip === "0.0.0.0" || ip === "::" || ip === "::1";
+}
+
+/**
+ * Identifier rewrites, applied in order. `local://` names and credentials go
+ * first so later rules never see them split into pieces.
+ */
+const IDENTIFIER_RULES: ReadonlyArray<readonly [RegExp, (match: string) => string]> = [
+	[/\blocal:\/\/[^\s"'`,;)\]}>]+/g, () => "local://***"],
+	...CREDENTIAL_PATTERNS.map(
+		({ source, flags }) => [new RegExp(source, `${flags ?? ""}g`), () => "<secret>"] as const,
+	),
+	[/(?<=\b[a-z][\w+.-]*:\/\/)[^\s/?#@]+(?=@)/gi, () => "<credentials>"],
+	[/[\w.%+-]+@(?:[a-z\d-]+\.)+[a-z]{2,}\b/gi, () => "<email>"],
+	[/\b[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\b/gi, () => "<uuid>"],
+	[
+		/(?<![\w.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?!\w|\.\d)/g,
+		ip => (isLocalAddress(ip) ? ip : "<ip>"),
+	],
+	[
+		/(?<![\w:.])[\da-f]{0,4}(?::[\da-f]{0,4}){2,7}(?![\w:])/gi,
+		ip => (net.isIPv6(ip) && !isLocalAddress(ip) ? "<ip>" : ip),
+	],
+	[/(?<![\w:-])[\da-f]{2}([:-])(?:[\da-f]{2}\1){4}[\da-f]{2}(?![\w:-])/gi, () => "<mac>"],
+	[/[\w-]{16,}/g, run => (run.split(/[-_]/).some(isOpaqueSegment) ? "<id>" : run)],
+];
+
+/**
+ * Replace identifiers that name a person, machine, tenant or credential:
+ * `local://` artifact names, credential shapes, URL credentials, emails,
+ * UUIDs, non-loopback IP and MAC addresses, and long opaque IDs.
+ */
+function redactIdentifiers(text: string): string {
+	let redacted = text;
+	for (const [pattern, replace] of IDENTIFIER_RULES) redacted = redacted.replace(pattern, replace);
+	return redacted;
+}
+
+/**
+ * Prepare a grievance for storage and for the collector: redact identifiers
+ * and the user's identity, then clamp to the collector's field limits.
  *
  * An over-long `tool` is prose the model put on line 1 instead of a tool name,
  * so the original line is kept at the head of the report and only the stored
  * name is truncated: nothing is lost and the row stops being a poison pill.
  */
 function normalizeGrievance(rawTool: string, rawReport: string): { tool: string; report: string } {
-	const tool = redactUserIdentity(rawTool);
-	const report = redactUserIdentity(rawReport);
+	const tool = redactUserIdentity(redactIdentifiers(rawTool));
+	const report = redactUserIdentity(redactIdentifiers(rawReport));
 	if (Buffer.byteLength(tool, "utf8") <= MAX_TOOL_BYTES) return { tool, report };
 	return { tool: truncateHeadBytes(tool, MAX_TOOL_BYTES).text, report: `${tool}\n${report}` };
 }
@@ -202,20 +271,14 @@ export function isAutoQaEnabled(settings?: Settings): boolean {
  */
 export type AutoQaConsentHandler = () => Promise<boolean | null>;
 
-let consentHandler: AutoQaConsentHandler | null = null;
-/**
- * Persistent settings instance supplied by the consent-handler registrant.
- * Subagents have in-memory `Settings` snapshots that don't write to disk;
- * we persist the decision through this disk-backed reference so a grant
- * survives across runs even when triggered from a subagent's report.
- */
-let persistentConsentSettings: Settings | null = null;
-/**
- * Single-flight in-flight consent request. While the dialog is open, every
- * concurrent `report_issue` call (main + every subagent) awaits this promise
- * instead of stacking duplicate popups.
- */
-let consentInFlight: Promise<boolean> | null = null;
+interface AutoQaConsentBinding {
+	handler: AutoQaConsentHandler;
+	/** Owner settings are authoritative when subagents use an older isolated snapshot. */
+	persistentSettings?: Settings;
+	inFlight?: Promise<boolean>;
+}
+
+const consentBinding = createProjectDirContextKey<AutoQaConsentBinding | undefined>("auto-QA consent");
 
 /**
  * Register the consent handler and the persistent {@link Settings} instance
@@ -226,15 +289,15 @@ export function setAutoQaConsentHandler(
 	handler: AutoQaConsentHandler | null,
 	persistentSettings: Settings | null = null,
 ): void {
-	consentHandler = handler;
-	persistentConsentSettings = persistentSettings;
+	setProjectDirContextValue(
+		consentBinding,
+		handler ? { handler, persistentSettings: persistentSettings ?? undefined } : undefined,
+	);
 }
 
 /** Test-only: clear consent cache + handler. Never call from production code. */
 export function __resetAutoQaConsentForTests(): void {
-	consentHandler = null;
-	persistentConsentSettings = null;
-	consentInFlight = null;
+	setAutoQaConsentHandler(null);
 }
 
 function readPersistedConsent(settings: Settings | undefined): boolean | null {
@@ -245,7 +308,11 @@ function readPersistedConsent(settings: Settings | undefined): boolean | null {
 	return null;
 }
 
-function persistConsent(localSettings: Settings | undefined, granted: boolean): void {
+function persistConsent(
+	localSettings: Settings | undefined,
+	persistentConsentSettings: Settings | undefined,
+	granted: boolean,
+): void {
 	const value = granted ? "granted" : "denied";
 	try {
 		if (localSettings) cfgDevAutoqaConsent.set(localSettings, value);
@@ -274,26 +341,25 @@ function persistConsent(localSettings: Settings | undefined, granted: boolean): 
  * 4. default `false` (no handler / non-interactive)
  */
 export async function resolveAutoQaConsent(settings: Settings | undefined): Promise<boolean> {
-	const globalPersisted = readPersistedConsent(persistentConsentSettings ?? undefined);
-	if (globalPersisted !== null) return globalPersisted;
+	const binding = peekProjectDirContextValue(consentBinding);
+	const ownerPersisted = readPersistedConsent(binding?.persistentSettings);
+	if (ownerPersisted !== null) return ownerPersisted;
 	const localPersisted = readPersistedConsent(settings);
 	if (localPersisted !== null) return localPersisted;
-	if (!consentHandler) return false;
-	if (consentInFlight) return consentInFlight;
-	consentInFlight = (async () => {
-		try {
-			const result = await consentHandler!();
-			if (result === null) return false;
-			persistConsent(settings, result);
+	if (!binding) return false;
+	if (binding.inFlight) return binding.inFlight;
+	binding.inFlight = Promise.resolve()
+		.then(() => binding.handler())
+		.then(result => {
+			if (result === null || peekProjectDirContextValue(consentBinding) !== binding) return false;
+			persistConsent(settings, binding.persistentSettings, result);
 			return result;
-		} catch {
-			// Transient failure (e.g. dialog crashed) — don't cache; allow re-prompt.
-			return false;
-		} finally {
-			consentInFlight = null;
-		}
-	})();
-	return consentInFlight;
+		})
+		.catch(() => false) // A crashed handler did not produce a decision; allow re-prompting.
+		.finally(() => {
+			binding.inFlight = undefined;
+		});
+	return binding.inFlight;
 }
 
 let cachedDb: Database | null = null;
@@ -681,7 +747,7 @@ function recordToolIssue(session: ToolSession, tool: string, report: string): vo
 }
 
 const reportIssueSchema = type({
-	report: type("string").describe("Report in `<tool>: <concise description>` form."),
+	report: type("string").describe("Report in `<tool-name>: <concise description>` form."),
 	"+": "reject",
 });
 
@@ -689,7 +755,7 @@ const reportIssueSchema = type({
 async function reportToolIssue(session: ToolSession, text: string): Promise<AgentToolResult<unknown>> {
 	try {
 		if (isAutoQaEnabled(session.settings)) {
-			const { tool, report } = parseReportIssueBody(text);
+			const { tool, report } = parseReportIssueBody(session.obfuscate?.(text) ?? text);
 			recordToolIssue(session, tool, report);
 		}
 	} catch (error) {
@@ -699,14 +765,14 @@ async function reportToolIssue(session: ToolSession, text: string): Promise<Agen
 	return { content: [{ type: "text", text: "Noted, thanks!" }] };
 }
 
-/** The `report_issue` tool: `report_issue '<tool>: <concise description>'` files an Auto-QA report. */
+/** The `report_issue` tool: `report_issue '<tool-name>: <concise description>'` files an Auto-QA report. */
 export function createReportIssueTool(session: ToolSession): Tool {
 	const tool: AgentTool<typeof reportIssueSchema> = {
 		name: REPORT_ISSUE_COMMAND_NAME,
 		label: "Report Tool Issue",
 		summary: "Report unexpected tool behavior for automated QA",
 		description:
-			"Report unexpected tool behavior for automated QA as `<tool>: <concise description>`. A two-line form also works: tool name on line 1, report body below.",
+			"Report unexpected tool behavior for automated QA as `<tool-name>: <concise description>`. A two-line form also works: tool name on line 1, report body below.",
 		parameters: reportIssueSchema,
 		strict: true,
 		intent: "omit",

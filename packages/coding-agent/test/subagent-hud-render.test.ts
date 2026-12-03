@@ -17,24 +17,26 @@ import {
 	settings,
 } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
-import {
-	type ObservableSession,
-	SessionObserverRegistry,
-} from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
+import { cfgDisplayPinnedAgents, cfgDisplaySubagentLivePreview, cfgTuiMouse } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { type AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
-import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
-import { cfgTasksTodoClearDelay } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import {
 	type SubagentLifecyclePayload,
 	type SubagentProgressPayload,
 	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
 	TASK_SUBAGENT_PROGRESS_CHANNEL,
 } from "@oh-my-pi/pi-coding-agent/task";
+import {
+	type ObservableSession,
+	SessionObserverRegistry,
+} from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
+import { cfgTaskShowResolvedModelBadge } from "@oh-my-pi/pi-coding-agent/task/settings";
+import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
+import { cfgTasksTodoClearDelay } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { createRoot, resolveChildren } from "@oh-my-pi/pi-tui";
+import { createRoot, resolveChildren, type UiNode } from "@oh-my-pi/pi-tui";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { createTestTerminal, type TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
@@ -46,24 +48,6 @@ import { thinkingLevelGlyph } from "../src/ui/tools/agent-common";
 import { setActiveTodoDescriptions } from "../src/ui/tools/todo";
 import { initTheme } from "../src/ui/theme/service";
 import { createModeTerminal, type ModeTerminal, renderRows } from "./helpers/mode-terminal";
-
-import {
-	cfgDisplayPinnedAgents,
-	cfgDisplaySubagentLivePreview,
-	cfgTuiMouse,
-} from "@oh-my-pi/pi-coding-agent/modes/settings";
-import { cfgTaskShowResolvedModelBadge } from "@oh-my-pi/pi-coding-agent/task/settings";
-
-function makeSession(overrides: Partial<ObservableSession> & { id: string }): ObservableSession {
-	return {
-		kind: "subagent",
-		label: overrides.id,
-		status: "active",
-		detached: true,
-		lastUpdate: Date.now(),
-		...overrides,
-	};
-}
 
 function makeProgress(overrides: Partial<AgentProgress> & { id: string }): AgentProgress {
 	return {
@@ -82,6 +66,30 @@ function makeProgress(overrides: Partial<AgentProgress> & { id: string }): Agent
 		...overrides,
 	};
 }
+
+/** A running detached subagent session `id`, its progress built from `progress` when given. */
+function agent(
+	id: string,
+	progress?: Partial<AgentProgress>,
+	extra: Partial<ObservableSession> = {},
+): ObservableSession {
+	return {
+		kind: "subagent",
+		label: id,
+		status: "active",
+		detached: true,
+		lastUpdate: Date.now(),
+		id,
+		...(progress && { progress: makeProgress({ id, ...progress }) }),
+		...extra,
+	};
+}
+
+const makeSession = ({ id, ...extra }: Partial<ObservableSession> & { id: string }): ObservableSession =>
+	agent(id, undefined, extra);
+
+const described = (id: string, description: string, extra: Partial<ObservableSession> = {}) =>
+	agent(id, undefined, { description, ...extra });
 
 function makeLifecycle(id: string, index: number, description: string, detached?: boolean): SubagentLifecyclePayload {
 	return {
@@ -120,6 +128,17 @@ interface DescribedNode {
 	readonly c?: readonly DescribedNode[];
 }
 
+function describeNode(node: () => UiNode | undefined): DescribedNode | undefined {
+	return createRoot(dispose => {
+		try {
+			const built = node();
+			return built ? (describeTree(built, staticEnvironment(currentTheme())) as DescribedNode) : undefined;
+		} finally {
+			dispose();
+		}
+	});
+}
+
 /** The active theme's glyph for `key`. */
 const symbol = (key: string): string => currentTheme().symbols.symbol(key);
 
@@ -146,6 +165,15 @@ function hudTerminal(model: SubagentHudModel, columns = 120): TestTerminal {
 	});
 }
 
+function screenOf(model: SubagentHudModel, columns = 120): string[] {
+	const term = hudTerminal(model, columns);
+	try {
+		return term.screen();
+	} finally {
+		term.dispose();
+	}
+}
+
 /** The HUD's rows (escapes kept) for `sessions`. */
 function renderRaw(
 	sessions: ObservableSession[],
@@ -166,6 +194,14 @@ function render(sessions: ObservableSession[], columns = 120, livePreview = fals
 	return renderRaw(sessions, columns, { livePreview })
 		.map(row => Bun.stripANSI(row).trimEnd())
 		.join("\n");
+}
+
+/** One live-preview agent `Worker` with `progress`, its rows. */
+const preview = (progress: Partial<AgentProgress>, columns = 120) =>
+	render([agent("Worker", progress)], columns, true).split("\n");
+
+function expectFits(rows: string[], columns: number): void {
+	for (const row of rows) expect(Bun.stringWidth(row)).toBeLessThanOrEqual(columns);
 }
 
 /** Click each row of the HUD for `model` and record what it asks for: an agent id, `toggle`, or nothing. */
@@ -208,11 +244,18 @@ function expectDescriptionNotEchoed(output: string, id: string, description: str
 	expect(normalized.split(needle)).toHaveLength(2);
 }
 
-describe("subagent HUD lines", () => {
-	beforeAll(() => {
-		initTheme();
-	});
+function busRegistry() {
+	const eventBus = new EventBus();
+	const registry = new SessionObserverRegistry();
+	registry.subscribeToEventBus(eventBus, eventBus);
+	return { eventBus, registry };
+}
 
+beforeAll(() => {
+	initTheme();
+});
+
+describe("subagent HUD lines", () => {
 	describe("model badges", () => {
 		beforeEach(async () => {
 			resetSettingsForTest();
@@ -223,19 +266,15 @@ describe("subagent HUD lines", () => {
 			resetSettingsForTest();
 		});
 
+		const badged = {
+			resolvedModel: "openai/gpt-5:high",
+			resolvedModelIdentity: "openai/gpt-5",
+			resolvedThinkingLevel: ThinkingLevel.High,
+			advisor: true,
+		};
+
 		it("places thinking, model and optional advisor before the detached agent name", () => {
-			const session = makeSession({
-				id: "BadgeWorker",
-				agent: "scout",
-				description: "Inspect rendering",
-				progress: makeProgress({
-					id: "BadgeWorker",
-					resolvedModel: "openai/gpt-5:high",
-					resolvedModelIdentity: "openai/gpt-5",
-					resolvedThinkingLevel: ThinkingLevel.High,
-					advisor: true,
-				}),
-			});
+			const session = agent("BadgeWorker", badged, { agent: "scout", description: "Inspect rendering" });
 			const out = render([session]);
 			expect(out).toContain(
 				`${thinkingLevelGlyph(symbol, "high")} openai/gpt-5 ${symbol("icon.advisor")} BadgeWorker`,
@@ -243,32 +282,14 @@ describe("subagent HUD lines", () => {
 			expect(out).toContain(`BadgeWorker ${symbol("format.bracketLeft")}scout${symbol("format.bracketRight")}`);
 			expect(out).toContain(": Inspect rendering");
 
-			session.progress = makeProgress({
-				id: "BadgeWorker",
-				resolvedModel: "openai/gpt-5:high",
-				resolvedModelIdentity: "openai/gpt-5",
-				resolvedThinkingLevel: ThinkingLevel.High,
-				advisor: false,
-			});
+			session.progress = makeProgress({ id: "BadgeWorker", ...badged, advisor: false });
 			const withoutAdvisor = render([session]);
 			expect(withoutAdvisor).toContain("openai/gpt-5 BadgeWorker");
 			expect(withoutAdvisor).not.toContain(symbol("icon.advisor"));
 		});
 
 		it("keeps metadata hidden when disabled or settings have not initialized", () => {
-			const sessions = [
-				makeSession({
-					id: "HiddenBadge",
-					description: "Inspect rendering",
-					progress: makeProgress({
-						id: "HiddenBadge",
-						resolvedModel: "openai/gpt-5:high",
-						resolvedModelIdentity: "openai/gpt-5",
-						resolvedThinkingLevel: ThinkingLevel.High,
-						advisor: true,
-					}),
-				}),
-			];
+			const sessions = [agent("HiddenBadge", badged, { description: "Inspect rendering" })];
 			cfgTaskShowResolvedModelBadge.override(Settings.instance, false);
 			const disabled = render(sessions);
 			expect(disabled).toContain(`${symbol("status.running")} HiddenBadge: Inspect rendering`);
@@ -281,87 +302,61 @@ describe("subagent HUD lines", () => {
 
 		it("preserves model identity and the agent name while fitting descriptions and task previews", () => {
 			const metadata = {
+				...badged,
 				resolvedModel: `provider/${"shared-prefix-".repeat(8)}variant-z:high`,
 				resolvedModelIdentity: `provider/${"shared-prefix-".repeat(8)}variant-z`,
-				resolvedThinkingLevel: ThinkingLevel.High,
-				advisor: true,
 			};
-			const sessions = [
-				makeSession({
-					id: "Description",
-					description: "Inspect rendering ".repeat(20),
-					progress: makeProgress({ id: "Description", ...metadata }),
-				}),
-				makeSession({
-					id: "TaskPreview",
-					progress: makeProgress({ id: "TaskPreview", task: "Inspect rendering ".repeat(20), ...metadata }),
-				}),
-			];
-			const lines = render(sessions, 60).split("\n");
+			const lines = render(
+				[
+					agent("Description", metadata, { description: "Inspect rendering ".repeat(20) }),
+					agent("TaskPreview", { task: "Inspect rendering ".repeat(20), ...metadata }),
+				],
+				60,
+			).split("\n");
 			for (const id of ["Description", "TaskPreview"]) {
 				const row = lines.find(line => line.includes(id))!;
 				expect(row).toContain(`variant-z ${symbol("icon.advisor")} ${id}`);
-				expect(row.indexOf("variant-z")).toBeLessThan(row.indexOf(id));
 				expect(row).not.toContain(":high");
 			}
-			for (const line of lines) {
-				expect(Bun.stringWidth(line)).toBeLessThanOrEqual(60);
-			}
+			expectFits(lines, 60);
 		});
 
 		it("reserves custom tree prefixes, outer indent and roles before optional details", () => {
 			const symbols = currentTheme().symbols;
 			const glyph = symbols.symbol.bind(symbols);
 			const tree: Record<string, string> = { "tree.branch": "界├", "tree.last": "界界└", "tree.vertical": "界界│" };
-			const custom = vi.spyOn(symbols, "symbol").mockImplementation(key => tree[key] ?? glyph(key));
+			vi.spyOn(symbols, "symbol").mockImplementation(key => tree[key] ?? glyph(key));
 			try {
 				const sessions = [
-					makeSession({
-						id: `LongWorker${"界".repeat(30)}`,
+					agent(`LongWorker${"界".repeat(30)}`, undefined, {
 						agent: `custom-role-${"extended-".repeat(10)}`,
 						description: "Every available column ".repeat(10),
 						progress: makeProgress({ id: "LongWorker", resolvedModelIdentity: "provider/model", advisor: true }),
 					}),
-					makeSession({ id: "ShortWorker", agent: "scout", description: "Every available column ".repeat(10) }),
+					described("ShortWorker", "Every available column ".repeat(10), { agent: "scout" }),
 				];
 				for (const enabled of [true, false]) {
 					cfgTaskShowResolvedModelBadge.override(Settings.instance, enabled);
-					for (const width of [40, 120, 40]) {
+					for (const width of [40, 120]) {
 						const rows = render(sessions, width).split("\n");
 						expect(rows.find(row => row.includes("LongWorker"))).toStartWith("  界├ ");
 						expect(rows.find(row => row.includes("ShortWorker"))).toStartWith("  界界└ ");
-						for (const row of rows) expect(Bun.stringWidth(row)).toBeLessThanOrEqual(width);
-						expect(rows.find(row => row.includes("LongWorker"))).toContain("LongWorker");
 						expect(rows.find(row => row.includes("ShortWorker"))).toContain(
 							`${glyph("format.bracketLeft")}scout${glyph("format.bracketRight")}`,
 						);
+						expectFits(rows, width);
 					}
 				}
 			} finally {
-				custom.mockRestore();
+				vi.restoreAllMocks();
 			}
 		});
 
 		it("preserves a legacy selector without inventing a thinking glyph", () => {
-			const out = render([
-				makeSession({
-					id: "LegacyWorker",
-					progress: makeProgress({ id: "LegacyWorker", resolvedModel: "custom/model:high" }),
-				}),
-			]);
+			const out = render([agent("LegacyWorker", { resolvedModel: "custom/model:high" })]);
 			expect(out).toContain(`${symbol("status.running")} custom/model:high LegacyWorker`);
 			expect(out).not.toContain(thinkingLevelGlyph(symbol, "high"));
 		});
-	});
-
-	it("renders running subagents as Id: description under a Subagents header", () => {
-		const out = render([
-			makeSession({ id: "AuthLoader", description: "Refactoring the auth flow" }),
-			makeSession({ id: "SchemaMigrator", description: "Migrating the users table" }),
-		]);
-		expect(out).toContain("Subagents");
-		expectSameRow(out, "AuthLoader", "Refactoring the auth flow");
-		expectSameRow(out, "SchemaMigrator", "Migrating the users table");
 	});
 
 	it("keeps the last finished tool visible until the next tool starts", () => {
@@ -583,92 +578,52 @@ describe("subagent HUD lines", () => {
 	it("counts running agents and previews the raw assignment, not the rendered prompt", () => {
 		const assignment = "Run the 512-rule corpus against the native build and report every mismatch";
 		const out = render([
-			makeSession({
-				id: "Corpus",
-				progress: makeProgress({
-					id: "Corpus",
-					task: `Complete assignment thoroughly:\n\n${assignment}`,
-					assignment,
-				}),
-			}),
-			makeSession({ id: "Bench", description: "Benchmark the shared build" }),
+			agent("Corpus", { task: `Complete assignment thoroughly:\n\n${assignment}`, assignment }),
+			described("Bench", "Benchmark the shared build"),
 		]);
 		expect(out).toContain("Subagents · 2 running");
-		expect(out).toContain(`Corpus: ${assignment}`);
+		expectSameRow(out, "Corpus", assignment);
+		expect(out).toContain("Bench: Benchmark the shared build");
 		expect(out).not.toContain("Complete assignment thoroughly");
 	});
 
 	it("strips terminal control sequences from the assignment preview", () => {
 		const assignment = "\x1b]0;pwned\x07\x1b[2JAudit the corpus";
-		const raw = renderRaw([
-			makeSession({ id: "Corpus", progress: makeProgress({ id: "Corpus", task: assignment, assignment }) }),
-		]).join("\n");
+		const raw = renderRaw([agent("Corpus", { task: assignment, assignment })]).join("\n");
 		expect(Bun.stripANSI(raw)).toContain("Audit the corpus");
 		expect(raw).not.toContain("\x1b]0;");
 		expect(raw).not.toContain("\x1b[2J");
 	});
 
-	it("shows a non-default role badge and hides descriptions that only echo the id", () => {
-		const withRole = render([
-			makeSession({
-				id: "AuthLoader",
-				agent: "scout",
-				description: "Refactor the auth flow",
-			}),
-		]);
-		expect(withRole).toContain("AuthLoader");
-		expect(withRole).toMatch(/AuthLoader.*scout/);
-		expect(withRole).toContain("Refactor the auth flow");
+	it.each([
+		["AuthLoader", "scout", "Refactor the auth flow", true],
+		["AuthLoader", "scout", "AuthLoader", false],
+		["AuthLoader-3", "scout", "AuthLoader", false],
+		["AuthLoader-3", "scout", "authloader", false],
+	])("shows %s's %s badge, description %s shown: %p", (id, role, description, shown) => {
+		const out = render([described(id, description, { agent: role })]);
+		expect(out).toMatch(new RegExp(`${id}.*${role}`));
+		expect(out.includes(`: ${description}`)).toBe(shown);
+		if (!shown) expectDescriptionNotEchoed(out, id, description);
+	});
 
-		const echoed = render([
-			makeSession({
-				id: "AuthLoader",
-				agent: "scout",
-				description: "AuthLoader",
-			}),
-		]);
-		expect(echoed).toContain("AuthLoader");
-		expect(echoed).toMatch(/AuthLoader.*scout/);
-		expectDescriptionNotEchoed(echoed, "AuthLoader", "AuthLoader");
-
-		const collision = render([
-			makeSession({
-				id: "AuthLoader-3",
-				agent: "scout",
-				description: "AuthLoader",
-			}),
-		]);
-		expect(collision).toContain("AuthLoader-3");
-		expect(collision).toMatch(/AuthLoader-3.*scout/);
-		expectDescriptionNotEchoed(collision, "AuthLoader-3", "AuthLoader");
-
-		const mixedCase = render([
-			makeSession({
-				id: "AuthLoader-3",
-				agent: "scout",
-				description: "authloader",
-			}),
-		]);
-		expect(mixedCase).toContain("AuthLoader-3");
-		expectDescriptionNotEchoed(mixedCase, "AuthLoader-3", "authloader");
-
-		const defaultWorker = render([
-			makeSession({ id: "SchemaMigrator", agent: "task", description: "Migrate users" }),
-		]);
-		expectSameRow(defaultWorker, "SchemaMigrator", "Migrate users");
-		expect(defaultWorker).not.toMatch(/SchemaMigrator.*task/);
+	it("hides the default task role badge", () => {
+		const out = render([described("SchemaMigrator", "Migrate users", { agent: "task" })]);
+		expect(out).toContain("SchemaMigrator: Migrate users");
+		expect(out).not.toMatch(/SchemaMigrator.*task/);
 	});
 
 	it("only shows active subagents and clears once everything finished", () => {
-		const finishedStates = ["completed", "failed", "aborted"] as const;
 		const sessions: ObservableSession[] = [
 			{ id: "main", kind: "main", label: "Main Session", status: "active", lastUpdate: Date.now() },
-			...finishedStates.map(status => makeSession({ id: `Done-${status}`, status, description: "old work" })),
+			...(["completed", "failed", "aborted"] as const).map(status =>
+				described(`Done-${status}`, "old work", { status }),
+			),
 		];
 		expect(render(sessions)).toBe("");
 
-		const out = render([...sessions, makeSession({ id: "StillRunning", description: "live work" })]);
-		expectSameRow(out, "StillRunning", "live work");
+		const out = render([...sessions, described("StillRunning", "live work")]);
+		expect(out).toContain("StillRunning: live work");
 		expect(out).not.toContain("Done-");
 		expect(out).not.toContain("Main Session");
 	});
@@ -753,11 +708,9 @@ describe("subagent HUD lines", () => {
 		expect(rows.join("\n")).not.toMatch(/SyncSpawn|EvalSpawn/);
 		expect(targets).toEqual([undefined, undefined, "BackgroundSpawn"]);
 	});
-	it("threads the detached flag from lifecycle and progress payloads", () => {
-		const eventBus = new EventBus();
-		const registry = new SessionObserverRegistry();
-		registry.subscribeToEventBus(eventBus, eventBus);
 
+	it("threads the detached flag from lifecycle and progress payloads", () => {
+		const { eventBus, registry } = busRegistry();
 		eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, makeLifecycle("Detached", 0, "background work", true));
 		eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, makeLifecycle("Inline", 1, "sync work"));
 		eventBus.emit(TASK_SUBAGENT_PROGRESS_CHANNEL, makeProgressPayload("FromProgress", 2, "background work", true));
@@ -769,18 +722,14 @@ describe("subagent HUD lines", () => {
 	});
 
 	it("renders nested ids as a breadcrumb and truncates long descriptions to the viewport", () => {
-		const out = render([makeSession({ id: "Anna.Bob", description: `start ${"x".repeat(300)} end` })], 60);
+		const out = render([described("Anna.Bob", `start ${"x".repeat(300)} end`)], 60);
 		expectSameRow(out, "Anna>Bob", "start");
 		expect(out).not.toContain("end");
-		for (const line of out.split("\n")) {
-			expect(Bun.stringWidth(line)).toBeLessThanOrEqual(60);
-		}
+		expectFits(out.split("\n"), 60);
 	});
 
 	it("dedupes frames dual-published on the session bus and the shared bus", () => {
-		const eventBus = new EventBus();
-		const registry = new SessionObserverRegistry();
-		registry.subscribeToEventBus(eventBus, eventBus);
+		const { eventBus, registry } = busRegistry();
 		const kinds: string[] = [];
 		registry.onChange(kind => kinds.push(kind));
 		const payload = makeLifecycle("DualPublished", 0, "dual-published frame");
@@ -792,138 +741,84 @@ describe("subagent HUD lines", () => {
 	});
 
 	it("keeps subagent registry order stable while progress arrives out of order", () => {
-		const eventBus = new EventBus();
-		const registry = new SessionObserverRegistry();
-		registry.subscribeToEventBus(eventBus, eventBus);
+		const { eventBus, registry } = busRegistry();
 		const activeIds = () =>
 			registry
 				.getSessions()
 				.filter(session => session.kind === "subagent" && session.status === "active")
 				.map(session => session.id);
+		const order = ["SelectorSurfaces", "BlastRadius", "VariantsSurvey"];
+		for (const index of [1, 0, 2])
+			eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, makeLifecycle(order[index]!, index, "job"));
+		expect(activeIds()).toEqual(order);
 
-		eventBus.emit(
-			TASK_SUBAGENT_LIFECYCLE_CHANNEL,
-			makeLifecycle("BlastRadius", 1, "Survey id-keyed downstream consumers"),
-		);
-		eventBus.emit(
-			TASK_SUBAGENT_LIFECYCLE_CHANNEL,
-			makeLifecycle("SelectorSurfaces", 0, "Map model-selector resolution surfaces"),
-		);
-		eventBus.emit(
-			TASK_SUBAGENT_LIFECYCLE_CHANNEL,
-			makeLifecycle("VariantsSurvey", 2, "Survey tier-variant ids across catalog"),
-		);
-
-		expect(activeIds()).toEqual(["SelectorSurfaces", "BlastRadius", "VariantsSurvey"]);
-
-		eventBus.emit(
-			TASK_SUBAGENT_PROGRESS_CHANNEL,
-			makeProgressPayload("VariantsSurvey", 2, "Survey tier-variant ids across catalog"),
-		);
-		eventBus.emit(
-			TASK_SUBAGENT_PROGRESS_CHANNEL,
-			makeProgressPayload("BlastRadius", 1, "Survey id-keyed downstream consumers"),
-		);
-
-		expect(activeIds()).toEqual(["SelectorSurfaces", "BlastRadius", "VariantsSurvey"]);
+		for (const index of [2, 1])
+			eventBus.emit(TASK_SUBAGENT_PROGRESS_CHANNEL, makeProgressPayload(order[index]!, index, "job"));
+		expect(activeIds()).toEqual(order);
 	});
 
-	it("renders every live agent when expanded, with a collapse row", () => {
-		const active = Array.from({ length: 10 }, (_, index) =>
-			makeSession({
-				id: `Worker${index}`,
-				description: `job ${index}`,
-			}),
-		);
+	it("collapses to eight agents with an expander and renders every agent when expanded", () => {
+		const active = Array.from({ length: 10 }, (_, index) => described(`Worker${index}`, `job ${index}`));
 
-		const out = Bun.stripANSI(renderRaw(active, 120, { expanded: true }).join("\n"));
+		const collapsed = render(active);
+		for (const { id, description } of active.slice(0, 8)) expectSameRow(collapsed, id, description!);
+		expect(collapsed).not.toContain("Worker8: job 8");
+		expect(collapsed).not.toContain("Worker9: job 9");
+		expect(collapsed).toContain("2 more — expand");
 
-		for (const session of active) {
-			expect(out).toContain(`${session.id}: ${session.description}`);
-		}
-		expect(out).not.toContain("more — expand");
-		expect(out).toContain("show less");
+		const expanded = screenOf(hudModel(active, { expanded: true })).join("\n");
+		for (const session of active) expect(expanded).toContain(`${session.id}: ${session.description}`);
+		expect(expanded).not.toContain("more — expand");
+		expect(expanded).toContain("show less");
 	});
 
-	it("renders the first eight active detached subagents and summarizes the rest", () => {
-		const active = Array.from({ length: 10 }, (_, index) =>
-			makeSession({
-				id: `Worker${index}`,
-				description: `job ${index}`,
-			}),
-		);
+	it("does not reserve a toggle row when all eight agents already fit", () => {
+		const sessions = Array.from({ length: 8 }, (_, i) => described(`Worker${i}`, `job ${i}`));
+		const collapsed = render(sessions);
+		expect(collapsed).toContain("Worker7: job 7");
+		expect(collapsed).not.toContain("more — expand");
+		expect(screenOf(hudModel(sessions, { expanded: true })).join("\n")).not.toContain("show less");
+	});
 
-		const out = render(active, 120);
-		for (const session of active.slice(0, 8)) {
-			expectSameRow(out, session.id, session.description!);
-		}
-		for (const session of active.slice(8)) {
-			expect(out.split("\n").some(line => line.includes(session.id) && line.includes(session.description!))).toBe(
-				false,
-			);
-		}
-		expect(out).toContain("2 more — expand");
+	it("maps item rows to session ids, chrome rows nowhere and the expander to the toggle", () => {
+		const { rows, targets } = clickTargets(hudModel([agent("Alpha"), agent("Beta")]));
+		expect(rows[2]).toContain("Alpha");
+		expect(targets).toEqual([undefined, undefined, "Alpha", "Beta"]);
+
+		const more = clickTargets(hudModel(Array.from({ length: 9 }, (_, i) => agent(`Worker${i}`))));
+		const expander = more.rows.findIndex(row => row.includes("more — expand"));
+		expect(more.targets.slice(expander - 1, expander + 1)).toEqual(["Worker7", "toggle"]);
 	});
 	describe("live preview", () => {
 		afterEach(() => {
 			vi.restoreAllMocks();
 		});
 
-		it("shows the current tool call only when enabled", () => {
+		it("shows the current tool call only when enabled, else the most recent finished one", () => {
 			const sessions = [
-				makeSession({
-					id: "AuthLoader",
-					description: "Refactoring the auth flow",
-					progress: makeProgress({
-						id: "AuthLoader",
-						currentTool: "read",
-						currentToolArgs: "src/auth.ts:50-100",
-					}),
-				}),
+				agent(
+					"AuthLoader",
+					{ currentTool: "read", currentToolArgs: "src/auth.ts:50-100" },
+					{ description: "Refactoring the auth flow" },
+				),
 			];
 			expect(render(sessions)).not.toContain("read: src/auth.ts:50-100");
 			const out = render(sessions, 120, true);
 			expect(out).toContain("AuthLoader: Refactoring the auth flow");
 			expect(out).toContain("read: src/auth.ts:50-100");
-		});
 
-		it("falls back to the most recent tool when idle between calls", () => {
-			const out = render(
-				[
-					makeSession({
-						id: "Worker",
-						progress: makeProgress({
-							id: "Worker",
-							recentTools: [{ tool: "grep", args: "renderSubagentHudLines", endMs: Date.now() }],
-						}),
-					}),
-				],
-				120,
-				true,
-			);
-			expect(out).toContain("grep: renderSubagentHudLines");
+			expect(
+				preview({ recentTools: [{ tool: "grep", args: "renderSubagentHudLines", endMs: Date.now() }] }).join("\n"),
+			).toContain("grep: renderSubagentHudLines");
 		});
 
 		it("follows the call the model is still writing until it runs, over the last finished one", () => {
 			const writing = { kind: "call", tool: "write", args: "tests/test_norm.py", argsKey: "path" } as const;
 			const row = (overrides: Partial<AgentProgress>) =>
-				render(
-					[
-						makeSession({
-							id: "Writer",
-							progress: makeProgress({
-								id: "Writer",
-								recentTools: [{ tool: "edit", args: "src/norm.py", argsKey: "path", endMs: 1 }],
-								...overrides,
-							}),
-						}),
-					],
-					120,
-					true,
-				)
-					.split("\n")
-					.at(-1);
-			const done = symbol("status.success");
+				preview({
+					recentTools: [{ tool: "edit", args: "src/norm.py", argsKey: "path", endMs: 1 }],
+					...overrides,
+				}).at(-1);
 			// Not yet run, so not marked with how it ended.
 			expect(row({ streaming: writing })).toEndWith(`${symbol("tree.hook")} write: tests/test_norm.py`);
 			expect(row({ streaming: { ...writing, intent: "Write the norm test" } })).toContain(
@@ -933,188 +828,56 @@ describe("subagent HUD lines", () => {
 				"bash: bun test",
 			);
 			// Reasoning and prose are not calls: the row keeps the last one.
-			expect(row({ streaming: { kind: "thinking" } })).toContain(`${done} edit: src/norm.py`);
+			expect(row({ streaming: { kind: "thinking" } })).toContain(`${symbol("status.success")} edit: src/norm.py`);
 		});
 
-		it("adds an elapsed marker to long-running calls and stays within the viewport", () => {
-			const columns = 120;
-			const out = render(
-				[
-					makeSession({
-						id: "Builder",
-						progress: makeProgress({
-							id: "Builder",
-							currentTool: "bash",
-							currentToolArgs: "npm test",
-							currentToolStartMs: Date.now() - 10_000,
-						}),
-					}),
-				],
-				columns,
-				true,
-			);
-			const toolRow = out.split("\n").find(line => line.includes("bash: npm test"));
-			expect(toolRow).toMatch(/\d+s$/);
-			for (const line of out.split("\n")) {
-				expect(Bun.stringWidth(line)).toBeLessThanOrEqual(columns);
-			}
+		it.each([
+			["a long-running call", { currentTool: "bash", currentToolArgs: "npm test" }, 120, "bash: npm test"],
+			["a long detail", { currentTool: "read", currentToolArgs: "x".repeat(300) }, 60, "read: xxxxxxxx"],
+			[
+				"a very long tool name",
+				{ currentTool: `mcp__tool_${"x".repeat(120)}`, currentToolArgs: "some detail" },
+				40,
+				"mcp__tool_",
+			],
+		])("keeps the elapsed marker for %s within the viewport", (_name, progress, columns, shown) => {
+			const rows = preview({ ...progress, currentToolStartMs: Date.now() - 10_000 }, columns);
+			expect(rows.find(line => line.includes(shown))).toMatch(/\d+s$/);
+			expectFits(rows, columns);
 		});
 
-		it("shortens long tool details to the viewport", () => {
-			const columns = 60;
-			const out = render(
-				[
-					makeSession({
-						id: "Reader",
-						progress: makeProgress({
-							id: "Reader",
-							currentTool: "read",
-							currentToolArgs: "x".repeat(300),
-							currentToolStartMs: Date.now() - 10_000,
-						}),
-					}),
-				],
-				columns,
-				true,
-			);
-			expect(out).toContain("read: xxxxxxxx");
-			for (const line of out.split("\n")) {
-				expect(Bun.stringWidth(line)).toBeLessThanOrEqual(columns);
-			}
-		});
-		it("shortens home-directory paths in preview details", () => {
-			const homeFile = `${os.homedir()}/.ssh/config`;
-			const out = render(
-				[
-					makeSession({
-						id: "Reader",
-						progress: makeProgress({
-							id: "Reader",
-							currentTool: "read",
-							currentToolArgs: `cat ${homeFile}`,
-						}),
-					}),
-				],
-				120,
-				true,
-			);
-			expect(out).toContain("cat ~/.ssh/config");
-			expect(out).not.toContain(os.homedir());
-		});
-
-		it("shortens a path argument by its key but keeps a literal search pattern as written", () => {
-			// A fixed home: the detail is capped at 40 columns, which would cut the literal pattern under a long HOME.
+		it("shortens home paths in details and by path key, but keeps a literal search pattern as written", () => {
+			// A fixed home: the detail is capped at 40 columns, which would cut the pattern under a long HOME.
 			vi.spyOn(os, "homedir").mockReturnValue(path.join(path.sep, "home", "tester"));
 			const homeFile = `${os.homedir()}/.ssh/config`;
-			const preview = (key: string) =>
+			const out = preview({ currentTool: "read", currentToolArgs: `cat ${homeFile}` }).join("\n");
+			expect(out).toContain("cat ~/.ssh/config");
+			expect(out).not.toContain(os.homedir());
+
+			const keyed = (currentToolArgsKey: string) =>
 				render(
-					[
-						makeSession({
-							id: "Reader",
-							progress: makeProgress({
-								id: "Reader",
-								currentTool: "grep",
-								currentToolArgs: homeFile,
-								currentToolArgsKey: key,
-							}),
-						}),
-					],
+					[agent("Reader", { currentTool: "grep", currentToolArgs: homeFile, currentToolArgsKey })],
 					200,
 					true,
 				);
-			expect(preview("path")).toContain("~/.ssh/config");
-			expect(preview("path")).not.toContain(os.homedir());
-			// A search pattern that names a home path must still show what was searched.
-			expect(preview("pattern")).toContain(homeFile);
+			expect(keyed("path")).toContain("~/.ssh/config");
+			expect(keyed("path")).not.toContain(os.homedir());
+			expect(keyed("pattern")).toContain(homeFile);
 		});
 
 		it("marks the last completed call with how it ended while idle between calls", () => {
 			const rowFor = (isError: boolean) =>
-				render(
-					[
-						makeSession({
-							id: "Worker",
-							progress: makeProgress({
-								id: "Worker",
-								recentTools: [{ tool: "read", args: "a.ts", argsKey: "path", isError, endMs: Date.now() }],
-							}),
-						}),
-					],
-					120,
-					true,
-				)
-					.split("\n")
-					.find(line => line.includes("read: a.ts"));
-			const success = symbol("status.success");
-			const error = symbol("status.error");
-			expect(rowFor(false)).toContain(`${success} read: a.ts`);
-			expect(rowFor(true)).toContain(`${error} read: a.ts`);
-			expect(rowFor(false)).not.toContain(error);
-		});
-
-		it("keeps the elapsed marker with a very long tool name at a narrow width", () => {
-			const columns = 40;
-			const out = render(
-				[
-					makeSession({
-						id: "Mcp",
-						progress: makeProgress({
-							id: "Mcp",
-							currentTool: `mcp__tool_${"x".repeat(120)}`,
-							currentToolArgs: "some detail that cannot fit",
-							currentToolStartMs: Date.now() - 20_000,
-						}),
-					}),
-				],
-				columns,
-				true,
-			);
-			const toolRow = out.split("\n").find(line => line.includes("mcp__tool_"));
-			expect(toolRow).toBeDefined();
-			expect(toolRow).toMatch(/\d+s$/);
-			for (const line of out.split("\n")) {
-				expect(Bun.stringWidth(line)).toBeLessThanOrEqual(columns);
-			}
-		});
-
-		it("fits every rendered component row within the viewport without wrapping the elapsed marker", () => {
-			const sessions = [
-				makeSession({
-					id: "Builder",
-					description: "Narrow build",
-					progress: makeProgress({
-						id: "Builder",
-						currentTool: "bash",
-						currentToolArgs: `cat ${os.homedir()}/.ssh/config`,
-						currentToolStartMs: Date.now() - 10_000,
-					}),
-				}),
-				makeSession({
-					id: "Reader",
-					progress: makeProgress({
-						id: "Reader",
-						currentTool: "read",
-						currentToolArgs: "x".repeat(300),
-						currentToolStartMs: Date.now() - 12_000,
-					}),
-				}),
-			];
-			for (const columns of [60, 120]) {
-				const rows = render(sessions, columns, true).split("\n");
-				for (const row of rows) {
-					expect(Bun.stringWidth(row)).toBeLessThanOrEqual(columns);
-				}
-				const elapsedRows = rows.filter(row => /\d+s/.test(row));
-				expect(elapsedRows.length).toBeGreaterThan(0);
-				for (const row of elapsedRows) {
-					expect(row).toMatch(/bash|read/);
-				}
-			}
+				preview({
+					recentTools: [{ tool: "read", args: "a.ts", argsKey: "path", isError, endMs: Date.now() }],
+				}).find(line => line.includes("read: a.ts"));
+			expect(rowFor(false)).toContain(`${symbol("status.success")} read: a.ts`);
+			expect(rowFor(true)).toContain(`${symbol("status.error")} read: a.ts`);
+			expect(rowFor(false)).not.toContain(symbol("status.error"));
 		});
 
 		it("routes clicks on a preview row to its agent and keeps later rows and the expander aligned", () => {
-			const sessions = ["Alpha", "Beta", "Gamma", "Delta", "E5", "F6", "G7", "H8", "I9", "J10"].map(id =>
-				makeSession({ id, progress: makeProgress({ id, currentTool: "read", currentToolArgs: `${id}.ts` }) }),
+			const sessions = ["Alpha", "Beta", "Gamma", "Delta", "E5", "F6", "G7", "H8", "I9"].map(id =>
+				agent(id, { currentTool: "read", currentToolArgs: `${id}.ts` }),
 			);
 			const { rows, targets } = clickTargets(hudModel(sessions, { livePreview: true }));
 			const targetOf = (text: string) => targets[rows.findIndex(row => row.includes(text))];
@@ -1127,32 +890,20 @@ describe("subagent HUD lines", () => {
 		it("labels a call with its own intent, never an earlier call's", () => {
 			const out = render(
 				[
-					makeSession({
-						id: "Worker",
-						progress: makeProgress({
-							id: "Worker",
-							lastIntent: "Reading auth config",
-							currentTool: "mcp__db_query",
-							currentToolArgs: "SELECT 1",
-							recentTools: [{ tool: "read", args: "auth.ts", intent: "Reading auth config", endMs: 1 }],
-						}),
+					agent("Worker", {
+						lastIntent: "Reading auth config",
+						currentTool: "mcp__db_query",
+						currentToolArgs: "SELECT 1",
+						recentTools: [{ tool: "read", args: "auth.ts", intent: "Reading auth config", endMs: 1 }],
 					}),
-					makeSession({
-						id: "Between",
-						progress: makeProgress({
-							id: "Between",
-							lastIntent: "Reading auth config",
-							recentTools: [{ tool: "mcp__db_query", args: "SELECT 2", endMs: 2 }],
-						}),
+					agent("Between", {
+						lastIntent: "Reading auth config",
+						recentTools: [{ tool: "mcp__db_query", args: "SELECT 2", endMs: 2 }],
 					}),
-					makeSession({
-						id: "Intentful",
-						progress: makeProgress({
-							id: "Intentful",
-							currentTool: "read",
-							currentToolArgs: "auth.ts",
-							currentToolIntent: "Checking the session cookie",
-						}),
+					agent("Intentful", {
+						currentTool: "read",
+						currentToolArgs: "auth.ts",
+						currentToolIntent: "Checking the session cookie",
 					}),
 				],
 				120,
@@ -1166,37 +917,14 @@ describe("subagent HUD lines", () => {
 		});
 
 		it("keeps the header and agent rows within the padded HUD width", () => {
-			const sessions = [
-				makeSession({ id: `Worker${"W".repeat(80)}`, description: "Every available column ".repeat(10) }),
-			];
+			const sessions = [described(`Worker${"W".repeat(80)}`, "Every available column ".repeat(10))];
 			for (const columns of [40, 60]) {
 				// No wrapping: exactly the blank row, the header and one agent row.
-				const rows = renderRaw(sessions, columns, { livePreview: true });
+				const rows = renderRaw(sessions, columns, { livePreview: true }).map(row => Bun.stripANSI(row));
 				expect(rows).toHaveLength(3);
-				for (const row of rows) expect(Bun.stringWidth(Bun.stripANSI(row))).toBeLessThanOrEqual(columns);
+				expectFits(rows, columns);
 			}
 		});
-	});
-});
-
-describe("subagent HUD click rows", () => {
-	beforeAll(() => {
-		initTheme();
-	});
-
-	it("maps item rows to session ids and chrome rows nowhere", () => {
-		const { rows, targets } = clickTargets(hudModel([makeSession({ id: "Alpha" }), makeSession({ id: "Beta" })]));
-		expect(rows[2]).toContain("Alpha");
-		expect(rows[3]).toContain("Beta");
-		expect(targets).toEqual([undefined, undefined, "Alpha", "Beta"]);
-	});
-
-	it("resolves the expander row to the toggle", () => {
-		const sessions = Array.from({ length: 9 }, (_, i) => makeSession({ id: `Worker${i}` }));
-		const { rows, targets } = clickTargets(hudModel(sessions));
-		const expander = rows.findIndex(row => row.includes("more — expand"));
-		expect(targets[expander]).toBe("toggle");
-		expect(targets[expander - 1]).toBe("Worker7");
 	});
 });
 
@@ -1208,33 +936,16 @@ describe("InteractiveMode subagent observer UI sync", () => {
 	let terminal: ModeTerminal;
 	let eventBus: EventBus;
 
-	beforeAll(() => {
-		initTheme();
-	});
-
 	beforeEach(async () => {
 		resetSettingsForTest();
 		tempDir = TempDir.createSync("@pi-subagent-observer-");
-		await Settings.init({
-			inMemory: true,
-			cwd: tempDir.path(),
-			overrides: { "startup.quiet": true },
-		});
+		await Settings.init({ inMemory: true, cwd: tempDir.path(), overrides: { "startup.quiet": true } });
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		const modelRegistry = new ModelRegistry(authStorage);
-		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 to exist in registry");
-
+		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5")!;
 		eventBus = new EventBus();
 		session = new AgentSession({
-			agent: new Agent({
-				initialState: {
-					model,
-					systemPrompt: ["Test"],
-					tools: [],
-					messages: [],
-				},
-			}),
+			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
 			settings: Settings.isolated({ "startup.quiet": true }),
 			modelRegistry,
@@ -1256,16 +967,6 @@ describe("InteractiveMode subagent observer UI sync", () => {
 		setActiveTodoDescriptions([]);
 		resetSettingsForTest();
 	});
-
-	const todoText = (): string[] => renderRows(() => TodoHud({ model: mode.hud.todo }));
-	const hudText = (): string => {
-		const term = hudTerminal(mode.hud.subagents);
-		try {
-			return term.screen().join("\n");
-		} finally {
-			term.dispose();
-		}
-	};
 
 	it("routes both mounted title and activity rows to their own agent", async () => {
 		cfgDisplaySubagentLivePreview.override(session.settings, true);
@@ -1299,8 +1000,7 @@ describe("InteractiveMode subagent observer UI sync", () => {
 
 	it("renders tool lifecycle changes without waiting for the progress debounce", async () => {
 		cfgDisplaySubagentLivePreview.override(session.settings, true);
-		await mode.init({ suppressWelcomeIntro: true });
-		vi.useFakeTimers();
+		await start();
 		const payload = makeProgressPayload("FastReader", 0, "Inspecting source", true);
 		for (const args of ["package.json", "bun.lock"]) {
 			eventBus.emit(TASK_SUBAGENT_PROGRESS_CHANNEL, {
@@ -1317,11 +1017,37 @@ describe("InteractiveMode subagent observer UI sync", () => {
 		await Promise.resolve();
 		expectSameRow(hudText(), symbol("status.success"), "read: bun.lock");
 	});
+	/** Init the mode with fake timers. */
+	async function start(): Promise<void> {
+		await mode.init({ suppressWelcomeIntro: true });
+		vi.useFakeTimers();
+	}
+
+	/** Let the observer UI coalesce window elapse. */
+	async function settle(): Promise<void> {
+		await Promise.resolve();
+		vi.advanceTimersByTime(100);
+		await Promise.resolve();
+	}
+
+	async function emitProgress(payload: SubagentProgressPayload): Promise<void> {
+		eventBus.emit(TASK_SUBAGENT_PROGRESS_CHANNEL, payload);
+		await settle();
+	}
+
+	/** The pinned subagents HUD as the terminal draws it, its clock at the wall clock. */
+	const hudText = (): string => screenOf(mode.hud.subagents).join("\n");
+	const todoText = (): string[] => renderRows(() => TodoHud({ model: mode.hud.todo }));
+	const checklistItems = (tree: DescribedNode | undefined) => {
+		const all = (node: DescribedNode): DescribedNode[] => [node, ...(node.c ?? []).flatMap(all)];
+		const checklist = tree && all(tree).find(node => node.k === "checklist");
+		const phases = checklist?.p?.phases as { items: { text: string; status: string }[] }[] | undefined;
+		return phases?.flatMap(phase => phase.items) ?? [];
+	};
 
 	it("coalesces a burst of progress observer changes into one HUD rebuild", async () => {
-		await mode.init({ suppressWelcomeIntro: true });
+		await start();
 		const rebuild = vi.spyOn(mode.hud.subagents.entries, "set");
-		vi.useFakeTimers();
 
 		for (let index = 0; index < 6; index++) {
 			eventBus.emit(
@@ -1329,10 +1055,7 @@ describe("InteractiveMode subagent observer UI sync", () => {
 				makeProgressPayload(`BurstAgent${index}`, index, `Burst job ${index}`, true),
 			);
 		}
-
-		await Promise.resolve();
-		vi.runAllTimers();
-		await Promise.resolve();
+		await settle();
 
 		const hud = hudText();
 		expectSameRow(hud, "BurstAgent0", "Burst job 0");
@@ -1342,95 +1065,59 @@ describe("InteractiveMode subagent observer UI sync", () => {
 	});
 
 	it("does not repaint unchanged background progress after the HUD settles", async () => {
-		await mode.init({ suppressWelcomeIntro: true });
-		vi.useFakeTimers();
+		await start();
 		const payload = makeProgressPayload("Background", 0, "Compile", true);
-		eventBus.emit(TASK_SUBAGENT_PROGRESS_CHANNEL, payload);
-		await Promise.resolve();
-		vi.runAllTimers();
-		await Promise.resolve();
+		await emitProgress(payload);
 		const settled = mode.hud.subagents.entries();
 		for (let index = 0; index < 20; index++) {
-			eventBus.emit(TASK_SUBAGENT_PROGRESS_CHANNEL, {
-				...payload,
-				progress: { ...payload.progress, durationMs: index + 1 },
-			});
-			await Promise.resolve();
-			vi.runAllTimers();
-			await Promise.resolve();
+			await emitProgress({ ...payload, progress: { ...payload.progress, durationMs: index + 1 } });
 		}
 		// Unchanged facts keep the same entries: nothing the HUD draws repaints.
 		expect(mode.hud.subagents.entries()).toBe(settled);
-		eventBus.emit(TASK_SUBAGENT_PROGRESS_CHANNEL, makeProgressPayload("Background", 0, "Link", true));
-		await Promise.resolve();
-		vi.runAllTimers();
-		await Promise.resolve();
+		await emitProgress(makeProgressPayload("Background", 0, "Link", true));
 		expect(hudText()).toContain("Link");
 	});
 
 	it("updates native checklist matches outside the terminal TODO window", async () => {
 		cfgDisplayPinnedAgents.override(session.settings, "off");
 		await mode.init({ suppressWelcomeIntro: true });
-		const checklistStatus = (): unknown => {
-			const tree = createRoot(dispose => {
-				try {
-					const [root] = resolveChildren(StatusHud({ model: mode.hud.status }))();
-					return root ? (describeTree(root, staticEnvironment(currentTheme())) as DescribedNode) : undefined;
-				} finally {
-					dispose();
-				}
-			});
-			const checklist = (tree?.c ?? []).find(child => child.k === "checklist");
-			const phases = checklist?.p?.phases as { items: { status: string }[] }[] | undefined;
-			return phases?.[5]?.items[0]?.status;
-		};
+		const lastStatus = () =>
+			checklistItems(describeNode(() => resolveChildren(StatusHud({ model: mode.hud.status }))()[0])).at(-1)?.status;
+		const tasks = [
+			"Inspect inputs",
+			"Design interface",
+			"Implement parser",
+			"Check output",
+			"Document settings",
+			"Verify deployment",
+		];
 		mode.setTodos(
-			[
-				"Inspect inputs",
-				"Design interface",
-				"Implement parser",
-				"Check output",
-				"Document settings",
-				"Verify deployment",
-			].map((content, index) => ({
+			tasks.map((content, index) => ({
 				name: `Phase ${index + 1}`,
 				tasks: [{ content, status: "pending" as const }],
 			})),
 		);
-		expect(checklistStatus()).toBe("pending");
+		expect(lastStatus()).toBe("pending");
 		vi.useFakeTimers();
-		eventBus.emit(TASK_SUBAGENT_PROGRESS_CHANNEL, makeProgressPayload("Reviewer", 0, "Unrelated work", true));
-		await Promise.resolve();
-		vi.advanceTimersByTime(100);
+		await emitProgress(makeProgressPayload("Reviewer", 0, "Unrelated work", true));
 		const terminalRows = todoText();
 		expect(terminalRows.join("\n")).not.toContain("Verify deployment");
 
-		eventBus.emit(TASK_SUBAGENT_PROGRESS_CHANNEL, makeProgressPayload("Reviewer", 0, "Verify deployment", true));
-		await Promise.resolve();
-		vi.advanceTimersByTime(100);
+		await emitProgress(makeProgressPayload("Reviewer", 0, "Verify deployment", true));
 		expect(todoText()).toEqual(terminalRows);
-		expect(checklistStatus()).toBe("active");
+		expect(lastStatus()).toBe("active");
 	});
 
 	it("lights the transcript todo card's matching task after the sticky HUD auto-clears", async () => {
 		cfgDisplayPinnedAgents.override(session.settings, "off");
 		cfgTasksTodoClearDelay.override(session.settings, 0);
-		await mode.init({ suppressWelcomeIntro: true });
-		vi.useFakeTimers();
+		await start();
 		const target = "Verify transcript repaint";
-		const transcriptPhases: TodoPhase[] = [
-			{
-				name: "Review",
-				tasks: [...Array.from({ length: 10 }, (_, index) => `Inspect module ${index}`), target].map(content => ({
-					content,
-					status: "pending",
-				})),
-			},
+		const contents = [...Array.from({ length: 10 }, (_, index) => `Inspect module ${index}`), target];
+		const phasesWith = (status: "pending" | "completed"): TodoPhase[] => [
+			{ name: "Review", tasks: contents.map(content => ({ content, status })) },
 		];
-		const closedPhases: TodoPhase[] = transcriptPhases.map(phase => ({
-			...phase,
-			tasks: phase.tasks.map(task => ({ ...task, status: "completed" })),
-		}));
+		const closedPhases = phasesWith("completed");
 		session.sessionManager.appendCustomEntry("user_todo_edit", { phases: closedPhases });
 		session.setTodoPhases(closedPhases);
 		mode.setTodos(closedPhases);
@@ -1451,48 +1138,29 @@ describe("InteractiveMode subagent observer UI sync", () => {
 		card.updateResult(
 			{
 				content: [{ type: "text", text: "ok" }],
-				details: { op: "init", phases: transcriptPhases, storage: "session" },
+				details: { op: "init", phases: phasesWith("pending"), storage: "session" },
 			},
 			false,
 			"todo-1",
 		);
-		/** The card's status for the target task. */
-		const targetStatus = (): unknown => {
-			const tree = createRoot(dispose => {
-				try {
-					return describeTree(card.block.node, staticEnvironment(currentTheme())) as DescribedNode;
-				} finally {
-					dispose();
-				}
-			});
-			const all = (node: DescribedNode): DescribedNode[] => [node, ...(node.c ?? []).flatMap(all)];
-			const checklist = all(tree).find(node => node.k === "checklist");
-			const phases = checklist?.p?.phases as { items: { text: string; status: string }[] }[] | undefined;
-			return phases?.flatMap(phase => phase.items).find(item => item.text === target)?.status;
-		};
-		expect(targetStatus()).toBe("pending");
-		eventBus.emit(TASK_SUBAGENT_PROGRESS_CHANNEL, makeProgressPayload("Reviewer", 0, "Unrelated work", true));
-		await Promise.resolve();
-		vi.advanceTimersByTime(100);
-		expect(targetStatus()).toBe("pending");
+		const targetStatus = () =>
+			checklistItems(describeNode(() => card.block.node)).find(item => item.text === target)?.status;
 
-		eventBus.emit(TASK_SUBAGENT_PROGRESS_CHANNEL, makeProgressPayload("Reviewer", 0, target, true));
-		await Promise.resolve();
-		vi.advanceTimersByTime(100);
+		expect(targetStatus()).toBe("pending");
+		await emitProgress(makeProgressPayload("Reviewer", 0, "Unrelated work", true));
+		expect(targetStatus()).toBe("pending");
+		await emitProgress(makeProgressPayload("Reviewer", 0, target, true));
 		expect(targetStatus()).toBe("active");
 		expect(todoText()).toEqual([]);
 		expect(hudText()).toBe("");
-
-		eventBus.emit(TASK_SUBAGENT_PROGRESS_CHANNEL, makeProgressPayload("Reviewer", 0, "Unrelated work", true));
-		await Promise.resolve();
-		vi.advanceTimersByTime(100);
+		await emitProgress(makeProgressPayload("Reviewer", 0, "Unrelated work", true));
 		expect(targetStatus()).toBe("pending");
 	});
 
 	it("rebuilds HUD immediately when badge setting changes", async () => {
 		cfgDisplaySubagentLivePreview.override(session.settings, true);
-		await mode.init({ suppressWelcomeIntro: true });
-		eventBus.emit(TASK_SUBAGENT_PROGRESS_CHANNEL, {
+		await start();
+		await emitProgress({
 			...makeProgressPayload("LongRunner", 0, "Long-running work", true),
 			progress: makeProgress({
 				id: "LongRunner",
@@ -1501,10 +1169,6 @@ describe("InteractiveMode subagent observer UI sync", () => {
 				resolvedModel: "openai/gpt-5.6-sol",
 			}),
 		});
-		vi.useFakeTimers();
-		await Promise.resolve();
-		vi.runAllTimers();
-		await Promise.resolve();
 		expect(hudText()).not.toContain("openai/gpt-5.6-sol");
 		cfgTaskShowResolvedModelBadge.override(session.settings, true);
 		// Setting listeners coalesce per microtask; the rebuild lands before the next frame.
@@ -1513,13 +1177,11 @@ describe("InteractiveMode subagent observer UI sync", () => {
 	});
 
 	it("applies an explicit HUD density change over click expansion", async () => {
-		await mode.init({ suppressWelcomeIntro: true });
-		vi.useFakeTimers();
+		await start();
 		for (let index = 0; index < 9; index++) {
 			eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, makeLifecycle(`Override${index}`, index, `job ${index}`, true));
 		}
-		await Promise.resolve();
-		vi.advanceTimersByTime(100);
+		await settle();
 
 		// A click on the expander row.
 		mode.hud.subagents.onToggle?.();
@@ -1530,21 +1192,13 @@ describe("InteractiveMode subagent observer UI sync", () => {
 		expect(hudText()).toContain("more — expand");
 	});
 
-	it("advances a quiet call's elapsed marker from the terminal clock, without rebuilding the HUD", async () => {
+	it("advances a quiet call's elapsed marker from the terminal clock and drops it for an identical new call", async () => {
 		cfgDisplaySubagentLivePreview.override(session.settings, true);
-		await mode.init({ suppressWelcomeIntro: true });
-		vi.useFakeTimers();
+		await start();
 		setSystemTime(1_000_000);
 		const payload = makeProgressPayload("Sleeper", 0, "Run sleep", true);
-		payload.progress = {
-			...payload.progress,
-			currentTool: "bash",
-			currentToolArgs: "sleep 40",
-			currentToolStartMs: 1_000_000 - 20_000,
-		};
-		eventBus.emit(TASK_SUBAGENT_PROGRESS_CHANNEL, payload);
-		await Promise.resolve();
-		vi.advanceTimersByTime(100); // observer UI coalesce window
+		const running = { ...payload.progress, currentTool: "bash", currentToolArgs: "sleep 40" };
+		await emitProgress({ ...payload, progress: { ...running, currentToolStartMs: Date.now() - 20_000 } });
 		const term = hudTerminal(mode.hud.subagents);
 		try {
 			const entries = mode.hud.subagents.entries();
@@ -1555,35 +1209,11 @@ describe("InteractiveMode subagent observer UI sync", () => {
 		} finally {
 			term.dispose();
 		}
-	});
 
-	it("drops the elapsed marker for an identical new call", async () => {
-		cfgDisplaySubagentLivePreview.override(session.settings, true);
-		await mode.init({ suppressWelcomeIntro: true });
-		vi.useFakeTimers();
-		setSystemTime(1_000_000);
-		const payload = makeProgressPayload("Builder", 0, "Build", true);
-		payload.progress = {
-			...payload.progress,
-			currentTool: "bash",
-			currentToolArgs: "build it",
-			currentToolStartMs: Date.now(),
-		};
-		eventBus.emit(TASK_SUBAGENT_PROGRESS_CHANNEL, payload);
-		await Promise.resolve();
-		vi.advanceTimersByTime(100);
-		expect(hudText()).toContain("bash: build it");
-		expect(hudText()).not.toContain("bash: build it ·");
-
+		await emitProgress({ ...payload, progress: { ...running, currentToolStartMs: Date.now(), toolCount: 2 } });
+		expect(hudText()).toContain("bash: sleep 40");
+		expect(hudText()).not.toContain("bash: sleep 40 ·");
 		vi.advanceTimersByTime(6_000);
-		expect(hudText()).toContain("bash: build it ·");
-		eventBus.emit(TASK_SUBAGENT_PROGRESS_CHANNEL, {
-			...payload,
-			progress: { ...payload.progress, currentToolStartMs: Date.now(), toolCount: 2 },
-		});
-		await Promise.resolve();
-		vi.advanceTimersByTime(100);
-		expect(hudText()).toContain("bash: build it");
-		expect(hudText()).not.toContain("bash: build it ·");
+		expect(hudText()).toContain("bash: sleep 40 ·");
 	});
 });

@@ -56,6 +56,7 @@ import {
 	type AdvisorPreviewLine,
 	type AdvisorScreenLook,
 } from "../../styles/advisor-config/look";
+import { providerMark } from "../../../modes/view-model/overlays/model-browser";
 import { closeAction, pickerAction } from "../pickers/select-sheet";
 import { editLine, type LineState } from "../settings/line-edit";
 import {
@@ -995,7 +996,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			}
 			case "change": {
 				const advisor = index < 0 ? undefined : untrack(advisors)[index];
-				if (!advisor) return;
+				if (!advisor || !("item" in event)) return;
 				const value = event.value;
 				if (event.item === "toggleEnabled" && typeof value === "boolean") {
 					if (value !== (advisor.enabled !== false)) detailSelect(index, "toggleEnabled");
@@ -1274,7 +1275,10 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		const lines: AdvisorPreviewLine[] = [];
 		// The fullscreen overlay hides the host's warning toasts: the file's load problems stay pinned on top.
 		if (current.warnings?.length) {
-			lines.push({ text: "⚠ Config problems — dropped while loading:", style: "warning" });
+			lines.push({
+				text: `${currentTheme().symbols.symbol("status.warning")} Config problems — dropped while loading:`,
+				style: "warning",
+			});
 			for (const warning of sanitizeDisplayWarnings(current.warnings))
 				lines.push({ text: warning, style: "warning", wrap: true });
 			lines.push({ text: "" });
@@ -1612,11 +1616,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 					id: entry.selector,
 					label: entry.selector,
 					mono: true,
-					mark: {
-						icon: `provider:${entry.provider}`,
-						seed: entry.provider,
-						text: entry.provider.charAt(0).toUpperCase() + entry.provider.slice(1, 2),
-					},
+					mark: providerMark(entry.provider),
 					facts: { ctx: entry.model.contextWindow ?? 0, price: modelPrice(entry.model, "·") },
 				}))}
 				order={order}

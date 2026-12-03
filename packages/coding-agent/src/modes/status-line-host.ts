@@ -3,13 +3,14 @@ import type { Settings } from "../config/settings";
 import type { AgentSession } from "../session/agent-session";
 import { getSessionCompactionBoundaries } from "../session/context-usage-runtime";
 import { claimResetExpiryNotice, classifyResetExpiry } from "../session/reset-expiry";
-import { limitMatchesActiveAccount } from "../slash-commands/helpers/active-oauth-account";
+import { limitMatchesActiveAccount, sessionActiveAccount } from "../slash-commands/helpers/active-oauth-account";
 import { resolveActiveRepoContextSync } from "../utils/active-repo-context";
 import { GH_COMMAND_TIMEOUT_MS, github } from "../utils/github";
 import { calculateTokensPerSecond } from "../utils/token-rate";
 
 import {
 	cfgGitEnabled,
+	cfgGitChildRepoDiscovery,
 	cfgStatusLineCompactThinkingLevel,
 	cfgStatusLineContextLine,
 	cfgStatusLineLeftSegments,
@@ -54,17 +55,11 @@ export function createStatusLineHost(source: Settings): StatusLineHost<StatusLin
 		getSessionSettingsIdentity: session => session.settings,
 		getSessionSettingsRevision: session => session.settings?.revision ?? 0,
 		goalStatusInFooter: session => cfgGoalStatusInFooter.get(session.settings ?? source),
-		activeAccount: (session, provider) => {
-			const authStorage = session.modelRegistry?.authStorage;
-			const oauthIdentity = authStorage?.oauth?.identity(provider, session.sessionId);
-			if (oauthIdentity) return oauthIdentity;
-			// Usage reports attribute API-key accounts by the sticky credential row.
-			const sticky = authStorage?.sessions?.sticky?.(provider, session.sessionId);
-			return sticky?.credentialId !== undefined ? { credentialId: sticky.credentialId } : undefined;
-		},
+		activeAccount: (session, provider) =>
+			sessionActiveAccount(session.modelRegistry?.authStorage, provider, session.sessionId),
 		canFetchUsageReports: session => typeof session.fetchUsageReports === "function",
 		fetchUsageReports: (session, signal) => session.fetchUsageReports?.(signal) ?? Promise.resolve(null),
-		resolveActiveRepo: resolveActiveRepoContextSync,
+		resolveActiveRepo: cwd => (cfgGitChildRepoDiscovery.get(source) ? resolveActiveRepoContextSync(cwd) : null),
 		lookupPullRequest: (cwd, signal) =>
 			github.run(
 				cwd,

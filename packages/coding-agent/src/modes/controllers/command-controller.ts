@@ -55,6 +55,9 @@ import type { InteractiveModeContext } from "../../modes/types";
 import { continuesConversation } from "../utils/conversation-position";
 import { computeSessionContextBreakdown } from "../../session/context-usage-runtime";
 import { buildSessionContextView } from "../../session/context-view";
+import { USER_INTERRUPT_LABEL } from "../../session/messages";
+import { announceSessionMove } from "../../session/session-move-notice";
+import { sessionModeRows } from "../../slash-commands/helpers/session-modes";
 import { buildToolsMarkdown } from "../../slash-commands/helpers/tools-markdown";
 import type { AsyncJobSnapshotItem } from "../../session/agent-session";
 import { buildJobTree, jobTreeGuide, jobTreeIndent } from "../view-model/overlays/job-tree";
@@ -85,8 +88,8 @@ import {
 } from "../../slash-commands/helpers/active-oauth-account";
 import { formatProviderName } from "../view-model/chrome/format";
 import { formatCompactQuota } from "../../advisor/advisor-config-types";
-import { resolveTernPane } from "../../tools/browser/tern/kind";
-import { TernError, type TernErrorKind, TernSocketClient } from "../../tools/browser/tern/wire";
+import { resolveTernPane, type TernPane } from "../../tools/browser/tern/kind";
+import { TernError, type TernErrorKind, type TernForked, TernSocketClient } from "../../tools/browser/tern/wire";
 import { outputMeta } from "../../tools/output-meta";
 import { resolveToCwd, stripOuterDoubleQuotes } from "../../tools/path-utils";
 import { replaceTabs, truncateToWidth, wrapTextWithAnsi } from "../../utils/text-width";
@@ -109,6 +112,7 @@ import {
 	formatLimitTitle,
 	summarizeUsageResetCredits,
 } from "../../session/usage-display";
+import { formatAiuCredits } from "../../session/aiu-billing";
 import { formatRemainingOnlyTotal, isUsedOnlyAbsoluteAmount } from "../../slash-commands/helpers/usage-amounts";
 import type { UnavailableUsageAccount } from "../view-model/overlays/usage-dashboard";
 
@@ -277,6 +281,7 @@ export class CommandController {
 		const { focus, ...frame } = options;
 		const sheet = this.ctx.shell.overlays.show(() => reportSheetView(content, frame), {
 			focus: root => focus ?? root,
+			mouse: "off",
 			// Closed from outside the report (the overlay stack was cleared): forget it.
 			onClose: () => {
 				if (this.#report?.sheet !== sheet) return;
@@ -287,41 +292,43 @@ export class CommandController {
 		this.#report = { dispose, sheet };
 	}
 
-	/** Show a focused report without moving or inserting transcript rows. */
+	/** Show a read-only report without changing transcript history: an inline panel, a page, or a native sheet. */
 	showCommandReport(options: { title: string; head?: TspText; body: () => JSXNode }): void {
 		this.#clearReport();
 		this.#closeReportSheet();
 		const native = this.ctx.shell.native();
 		const size = this.ctx.shell.size;
-		/** `measure` sizes the report at its natural height before it is placed. */
-		const placement = signal<"measure" | "page" | "sheet">("measure");
+		const placement = signal<"measure" | "inline" | "page" | "sheet">("measure");
 		const { node, dispose } = createRoot(dispose => ({
 			dispose,
 			node: reportPanelView({
 				title: options.title,
 				body: options.body(),
 				closeKey: actionKey("app.interrupt", this.ctx.keybindings),
-				focused: () => placement() !== "measure",
+				focused: () => placement() === "page" || placement() === "sheet",
 				maxRows: () => {
 					const at = placement();
-					return at === "page"
-						? size().rows
-						: at === "sheet" && !native
-							? Math.floor(size().rows * 0.9)
-							: undefined;
+					return at === "page" ? size().rows : at === "inline" ? this.ctx.commandReportRows() : undefined;
 				},
 				onClose: () => this.#closeReportSheet(),
 			}) as UiNode,
 		}));
+		if (native) {
+			placement.set("sheet");
+			this.#showSheet(node, dispose, { page: false, head: options.head ?? options.title, focus: node });
+			return;
+		}
 		const { columns, rows } = untrack(size);
-		const height = native
-			? 0
-			: renderBlock(node, Math.max(1, Math.round(columns * 0.9)), {
-					env: staticEnvironment(currentTheme()),
-				}).rows.length;
-		const page = !native && height > Math.floor(rows * 0.9);
-		placement.set(page ? "page" : "sheet");
-		this.#showSheet(node, dispose, { page, head: options.head ?? options.title, focus: node });
+		const available = this.ctx.commandReportRows() ?? rows;
+		const height = renderBlock(node, columns, { env: staticEnvironment(currentTheme()) }).rows.length;
+		if (height > available) {
+			placement.set("page");
+			this.#showSheet(node, dispose, { page: true, focus: node });
+			return;
+		}
+		placement.set("inline");
+		this.ctx.shell.dock.slot("report").set(() => node);
+		this.#report = { dispose };
 	}
 
 	/** A titled markdown report; see {@link showCommandReport}. */
@@ -329,8 +336,10 @@ export class CommandController {
 		this.showCommandReport({ title, body: () => markdownView(markdown.trim()) });
 	}
 
+	/** Roll a failed move back, applying each cwd through `applyCwdChange` as a return to where the session was. */
 	async #restoreAfterMoveFailure(
 		previousState: Parameters<InteractiveModeContext["sessionManager"]["rollbackMove"]>[0],
+		applyCwdChange: (cwd: string, restore: boolean) => Promise<boolean>,
 		initialError?: unknown,
 	): Promise<void> {
 		if (initialError !== undefined) {
@@ -345,8 +354,8 @@ export class CommandController {
 			const actual = this.ctx.sessionManager.getCwd();
 			let realigned = false;
 			try {
-				realigned = await this.ctx.applyCwdChange(actual);
-			} catch {}
+				realigned = await applyCwdChange(actual, true);
+			} catch { }
 			if (!realigned) {
 				this.ctx.showError(
 					`Failed to roll back move: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)} (failed to re-align workspace to ${actual})`,
@@ -362,15 +371,15 @@ export class CommandController {
 
 		let sourceRestored = false;
 		try {
-			sourceRestored = await this.ctx.applyCwdChange(previousState.cwd);
-		} catch {}
+			sourceRestored = await applyCwdChange(previousState.cwd, true);
+		} catch { }
 		if (sourceRestored) return;
 
 		const actual = this.ctx.sessionManager.getCwd();
 		let realigned = false;
 		try {
-			realigned = await this.ctx.applyCwdChange(actual);
-		} catch {}
+			realigned = await applyCwdChange(actual, true);
+		} catch { }
 		if (!realigned) {
 			this.ctx.showError(`Failed to restore source workspace after rollback: workspace remains at ${actual}`);
 			await this.ctx.shutdown({ cancellable: false });
@@ -565,7 +574,7 @@ export class CommandController {
 					this.ctx.showError(`Custom share failed: ${err instanceof Error ? err.message : String(err)}`);
 				}
 			} finally {
-				await fs.rm(tmpFile, { force: true }).catch(() => {});
+				await fs.rm(tmpFile, { force: true }).catch(() => { });
 			}
 			return;
 		}
@@ -623,6 +632,10 @@ export class CommandController {
 		}
 		if (!sameRuntimeIdentity(builds[builds.length - 1], running)) {
 			info += `${currentTheme().fg("dim", "Running:")} ${replaceTabs(sanitizeText(formatRuntimeIdentity(running)))}\n`;
+		}
+		info += `\n${bold("Modes")}\n`;
+		for (const [label, value] of sessionModeRows(this.ctx.session)) {
+			info += `${currentTheme().fg("dim", `${label}:`)} ${replaceTabs(sanitizeText(value))}\n`;
 		}
 		info += `\n${bold("Provider")}\n`;
 		const model = this.ctx.session.model;
@@ -699,10 +712,16 @@ export class CommandController {
 			}
 		}
 
-		if (stats.cost > 0 || normalizedPremiumRequests > 0 || stats.credits !== undefined) {
+		if (stats.cost > 0 || normalizedPremiumRequests > 0 || stats.credits !== undefined || stats.aiu !== undefined) {
 			info += `\n${bold("Cost")}\n`;
 			if (stats.cost > 0) {
 				info += `${currentTheme().fg("dim", "Total:")} ${stats.cost.toFixed(4)}\n`;
+			}
+			if (stats.aiu !== undefined) {
+				info += `${currentTheme().fg("dim", "AI Credits (reported):")} ${formatAiuCredits(stats.aiu, 4)}\n`;
+				if (stats.aiu.unknownCalls > 0) {
+					info += `${currentTheme().fg("dim", "Calls without billing frame:")} ${stats.aiu.unknownCalls.toLocaleString()}\n`;
+				}
 			}
 			if (normalizedPremiumRequests > 0) {
 				info += `${currentTheme().fg("dim", "Premium Requests:")} ${normalizedPremiumRequests.toLocaleString()}\n`;
@@ -779,7 +798,7 @@ export class CommandController {
 		const usageReports: UsageReport[] | null = usageProvider.cachedUsageReports ?? null;
 		// Warm the snapshot for the next invocation. The fetch logs its own
 		// failures, and a missing quota line is non-fatal by design.
-		void usageProvider.fetchUsageReports?.().catch(() => {});
+		void usageProvider.fetchUsageReports?.().catch(() => { });
 		// Resolve the active OAuth identity for each advisor's provider so quota
 		// filtering matches the credential actually in use (not sibling accounts).
 		const resolveActiveAdvisorAccount = (provider: string, sessionId?: string): OAuthAccountIdentity | undefined =>
@@ -946,7 +965,9 @@ export class CommandController {
 		if (!usageReports) {
 			const provider = this.ctx.session as { fetchUsageReports?: () => Promise<UsageReport[] | null> };
 			if (!provider.fetchUsageReports) {
-				this.ctx.showWarning("Usage reporting is not configured for this session.");
+				const sessionAiu = this.ctx.session.getSessionStats().aiu;
+				if (sessionAiu) this.ctx.showUsageDashboard([], sessionAiu);
+				else this.ctx.showWarning("Usage reporting is not configured for this session.");
 				return;
 			}
 			try {
@@ -956,7 +977,7 @@ export class CommandController {
 			}
 		}
 
-		this.ctx.showUsageDashboard(usageReports ?? []);
+		this.ctx.showUsageDashboard(usageReports ?? [], this.ctx.session.getSessionStats().aiu);
 	}
 
 	async handleChangelogCommand(args = ""): Promise<void> {
@@ -1329,6 +1350,7 @@ export class CommandController {
 					recallTagsMatch: state.recallTagsMatch,
 				},
 				config.scoping,
+				config.mentalModelMaxTokens,
 			);
 			if (seeds.length === 0) {
 				this.ctx.showStatus(`No built-in seeds apply to scoping=${config.scoping}.`);
@@ -1475,7 +1497,8 @@ export class CommandController {
 		}
 
 		// A Tern pane fork leaves this session untouched, so it may run mid-turn.
-		if (await this.#forkIntoTernPane()) return;
+		const tern = resolveTernPane(this.#forkTerminalDependencies.environment());
+		if (tern && (await this.#forkIntoTern(tern, "pane")) === undefined) return;
 
 		// An in-place fork moves this process onto the new file; a running turn
 		// would finish there and leave the original transcript cut mid-turn.
@@ -1509,6 +1532,13 @@ export class CommandController {
 		const dependencies = this.#forkTerminalDependencies;
 		const environment = dependencies.environment();
 		const multiplexer = dependencies.classifyMultiplexer(environment);
+		// Tern is no multiplexer, but opens the fork in a pane or tab of its own.
+		const tern = multiplexer === null ? resolveTernPane(environment) : null;
+		if (tern) {
+			const refusal = await this.#forkIntoTern(tern, placement);
+			if (refusal !== undefined) this.ctx.showError(`Tern could not open the fork: ${refusal}`);
+			return;
+		}
 		const placementInfo = getTerminalLaunchPlacement(multiplexer, placement);
 		if ("error" in placementInfo) {
 			this.ctx.showError(placementInfo.error);
@@ -1635,47 +1665,54 @@ export class CommandController {
 	}
 
 	/**
-	 * `/fork` inside a Tern pane: ask Tern to run `omp --fork` of this session in a new pane beside
-	 * this one, which keeps the original session. False means fork in place instead: outside Tern,
-	 * an unsaved session, a Tern without `fork`, or Tern refusing it. Once the request is out, an
-	 * unconfirmed one is reported rather than retried in place, since Tern may still open the pane.
+	 * `/fork` inside Tern pane `tern`: ask Tern to run `omp --fork` of this session in a new pane beside
+	 * this one, or for `window` in a new tab after this one's, which keeps the original session (a Tern
+	 * from before fork tabs opens a pane). Resolves undefined once the fork is Tern's, else why Tern did
+	 * not take it (an unsaved session, Tern unreachable or without `fork`, or Tern refusing it) for bare
+	 * `/fork` to fork in place and `/fork pane|window` to report. Once the request is out, an
+	 * unconfirmed one is reported here rather than retried, since Tern may still open the fork.
 	 */
-	async #forkIntoTernPane(): Promise<boolean> {
-		const tern = resolveTernPane();
-		if (!tern || !this.ctx.sessionManager.isSessionOnDisk()) return false;
+	async #forkIntoTern(tern: TernPane, placement: "pane" | "window"): Promise<string | undefined> {
+		if (!this.ctx.sessionManager.isSessionOnDisk()) return "the current session has not been persisted yet";
 		const client = new TernSocketClient({ socketPath: tern.socketPath });
+		let forked: TernForked;
 		try {
 			try {
 				await client.connect();
 			} catch (error) {
-				logger.debug("Tern unreachable for /fork; forking in place", {
-					error: error instanceof Error ? error.message : String(error),
-				});
-				return false;
+				const message = error instanceof Error ? error.message : String(error);
+				logger.debug("Tern unreachable for /fork", { error: message });
+				return message;
 			}
-			if (!client.supports("fork")) return false;
+			if (!client.supports("fork")) return "this Tern build cannot open forks; update Tern";
 			// The new pane's omp reads the session file as it starts.
 			await this.ctx.session.flushToDisk();
 			try {
-				await client.fork({ block: tern.pane }, { timeoutMs: TERN_FORK_TIMEOUT_MS });
+				forked = await client.fork(
+					placement === "window" ? { block: tern.pane, tab: true } : { block: tern.pane },
+					{ timeoutMs: TERN_FORK_TIMEOUT_MS },
+				);
 			} catch (error) {
 				if (error instanceof TernError && !TERN_FORK_UNCONFIRMED[error.kind]) {
 					const details = { kind: error.kind, error: error.message };
-					if (error.kind === "failed") logger.warn("Tern could not open the fork pane; forking in place", details);
-					else logger.debug("Tern refused the fork; forking in place", details);
-					return false;
+					if (error.kind === "failed") logger.warn("Tern could not open the fork", details);
+					else logger.debug("Tern refused the fork", details);
+					return error.message;
 				}
 				this.ctx.showError(
 					`Tern did not confirm the fork: ${error instanceof Error ? error.message : String(error)}`,
 				);
-				return true;
+				return undefined;
 			}
 		} finally {
 			client.close();
 		}
-		const note = this.ctx.session.isStreaming ? " · the running response continues here, not in the fork" : "";
-		this.ctx.present(() => successLineView(`Session forked into a new pane${note}`));
-		return true;
+		const notes: string[] = [];
+		if (placement === "window" && forked.tab === undefined) notes.push("this Tern opens forks only in panes");
+		if (this.ctx.session.isStreaming) notes.push("the running response continues here, not in the fork");
+		const where = forked.tab === undefined ? "pane" : "tab";
+		this.ctx.present(() => successLineView([`Session forked into a new ${where}`, ...notes].join(" · ")));
+		return undefined;
 	}
 
 	/**
@@ -1686,13 +1723,10 @@ export class CommandController {
 	 * If the target directory does not exist, the user is asked whether to create
 	 * it. The active session file and artifacts are moved into the target
 	 * directory's session bucket so `/resume` from that directory can find it.
+	 * A running turn is interrupted first (see `#relocateSession`), and the move
+	 * leaves a notice in the transcript for the model.
 	 */
 	async handleMoveCommand(targetPath?: string): Promise<void> {
-		if (this.ctx.session.isStreaming) {
-			this.ctx.showWarning("Wait for the current response to finish or abort it before moving.");
-			return;
-		}
-
 		let input: string | undefined = targetPath?.trim() || undefined;
 
 		// No argument in TUI mode: open the path autocomplete overlay.
@@ -1750,10 +1784,17 @@ export class CommandController {
 					return false;
 				}
 			}
+			// A turn still running would keep issuing tool calls against the directory
+			// being left, so stop it first; the paused drain keeps its withdrawn
+			// messages from restarting a turn in the old cwd while the move lands.
+			if (this.ctx.session.isStreaming) {
+				await this.ctx.session.withQueueDrainPaused(() => this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL }));
+			}
 			return this.#relocateSession(resolvedPath);
 		});
 		if (moved) {
 			this.ctx.present(() => successLineView(`Moved to ${resolvedPath}`));
+			await announceSessionMove(this.ctx.session, { fromCwd: cwd, cwd: resolvedPath });
 		}
 	}
 
@@ -1762,24 +1803,32 @@ export class CommandController {
 	 * checkout when ovnfs is found, else a linked git worktree) on
 	 * `branch` (default `wt/<timestamp>`), carrying uncommitted changes along
 	 * unless `keepChanges` is false, then relocate the session there like `/move`.
-	 * Returns the worktree only when the session now lives in it.
+	 * A running turn is interrupted first — creating the worktree and cleaning the
+	 * source checkout rewrite the directory it is working in — and the move leaves
+	 * a notice in the transcript. Returns the worktree only when the session now
+	 * lives in it.
 	 */
 	async handleWorktreeCommand(
 		branch?: string,
 		options: { keepChanges?: boolean } = {},
 	): Promise<SessionWorktree | undefined> {
-		if (this.ctx.session.isStreaming) {
-			this.ctx.showWarning("Wait for the current response to finish or abort it before creating a worktree.");
-			return undefined;
-		}
 		let created: SessionWorktree | undefined;
 		await this.#withSessionMove(async () => {
 			const branchName = branch?.trim() || defaultSessionWorktreeBranch();
 			const cwd = this.ctx.sessionManager.getCwd();
+			// Creating the worktree and cleaning the source checkout rewrite the directory a
+			// running turn works in, so stop it first; the paused drain keeps its withdrawn
+			// messages from restarting a turn in the source checkout while the move lands.
+			if (this.ctx.session.isStreaming) {
+				await this.ctx.session.withQueueDrainPaused(() => this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL }));
+			}
 			this.ctx.showWorking("maintenance", { label: `Creating worktree on ${branchName}…`, startedAt: Date.now() });
 			let worktree: SessionWorktree;
 			try {
-				worktree = await createSessionWorktree(cwd, this.ctx.settings, branchName, options);
+				worktree = await createSessionWorktree(cwd, this.ctx.settings, branchName, {
+					...options,
+					session: this.ctx.sessionManager.getSessionId(),
+				});
 			} catch (err) {
 				this.ctx.showError(`Worktree creation failed: ${err instanceof Error ? err.message : String(err)}`);
 				return false;
@@ -1803,6 +1852,7 @@ export class CommandController {
 			this.ctx.present(() => successLineView(formatSessionWorktreeSummary(worktree, cleanup.cleaned)));
 			return true;
 		});
+		if (created) await announceSessionMove(this.ctx.session, { fromCwd: created.sourceCwd, cwd: created.path });
 		return created;
 	}
 
@@ -1847,21 +1897,38 @@ export class CommandController {
 			this.ctx.showError(`Move failed: ${err instanceof Error ? err.message : String(err)}`);
 			return false;
 		}
-		let applied = false;
+		// A failed move applies the source cwd again after rolling the session file back. Only the last
+		// application's memory warning names where the session ends up, so it shows once they all settled.
+		let memoryWarning: string | undefined;
+		const applyCwdChange = (cwd: string, restore: boolean): Promise<boolean> => {
+			memoryWarning = undefined;
+			return this.ctx.applyCwdChange(cwd, {
+				restore,
+				onWarning: warning => {
+					memoryWarning = warning;
+				},
+			});
+		};
 		try {
-			applied = await this.ctx.applyCwdChange(resolvedPath);
-		} catch (error) {
-			await this.#restoreAfterMoveFailure(previousState, error);
-			return false;
-		}
-		if (!applied) {
-			await this.#restoreAfterMoveFailure(previousState);
-			return false;
-		}
+			let applied = false;
+			try {
+				applied = await applyCwdChange(resolvedPath, false);
+			} catch (error) {
+				await this.#restoreAfterMoveFailure(previousState, applyCwdChange, error);
+				return false;
+			}
+			if (!applied) {
+				await this.#restoreAfterMoveFailure(previousState, applyCwdChange);
+				return false;
+			}
 
-		this.ctx.updateEditorBorderColor();
-		await this.ctx.reloadTodos();
-		return true;
+			this.ctx.updateEditorBorderColor();
+			await this.ctx.reloadTodos();
+			return true;
+		} finally {
+			// A rollback that ended in shutdown disposed the session; nothing is left to warn about.
+			if (memoryWarning && !this.ctx.session.isDisposed) this.ctx.showWarning(memoryWarning);
+		}
 	}
 
 	async handleRenameCommand(title: string): Promise<void> {
@@ -1961,8 +2028,7 @@ export class CommandController {
 				if (shouldPersistCwd) return await this.#applyBashResultCwd(result);
 			} catch (error) {
 				this.ctx.showError(
-					`Bash command completed, but OMP failed to update its working directory: ${
-						error instanceof Error ? error.message : "Unknown error"
+					`Bash command completed, but OMP failed to update its working directory: ${error instanceof Error ? error.message : "Unknown error"
 					}`,
 				);
 			}
@@ -1974,8 +2040,8 @@ export class CommandController {
 			detachInput?.();
 			if (detachInput) this.ctx.composer.setKeyPassthrough(false);
 			if (this.ctx.bashRun === run) this.ctx.bashRun = undefined;
-			// The recorded run is context now: the context meter counts it.
-			this.ctx.statusLine.refresh();
+			// The recorded run is context now (the context meter counts it), and it may have moved HEAD.
+			this.ctx.statusLine.refreshVcs();
 		}
 		return false;
 	}
@@ -2050,8 +2116,8 @@ export class CommandController {
 		}
 
 		if (this.ctx.pythonRun === run) this.ctx.pythonRun = undefined;
-		// The recorded cell is context now: the context meter counts it.
-		this.ctx.statusLine.refresh();
+		// The recorded cell is context now (the context meter counts it), and it may have moved HEAD.
+		this.ctx.statusLine.refreshVcs();
 	}
 
 	async handleCompactCommand(
@@ -2166,9 +2232,8 @@ export class CommandController {
 	/**
 	 * TUI handler for `/shake`. `elide` drops heavy structural content,
 	 * `images` strips image blocks, and `thinking` drops the thinking blocks the
-	 * request rebuilds from them, keeping the turns it replays natively (they
-	 * are reported as kept and the transcript is left alone). Rebuilds the chat
-	 * and reports counts.
+	 * request rebuilds and clears interrupted-thinking notes, keeping the turns
+	 * it replays natively. Rebuilds the chat and reports counts.
 	 */
 	async handleShakeCommand(mode: ShakeMode): Promise<void> {
 		let result: ShakeResult;
@@ -2183,7 +2248,8 @@ export class CommandController {
 			result.toolResultsDropped +
 			result.blocksDropped +
 			(result.imagesDropped ?? 0) +
-			(result.thinkingBlocksDropped ?? 0);
+			(result.thinkingBlocksDropped ?? 0) +
+			(result.interruptedThinkingNotesDropped ?? 0);
 		if (dropped === 0) {
 			// Replayed thinking was left in place: nothing to rebuild, but say so.
 			this.ctx.showStatus((result.thinkingBlocksKept ?? 0) > 0 ? formatShakeSummary(result) : "Nothing to shake.");
@@ -2252,7 +2318,7 @@ export class CommandController {
 				if (background) this.ctx.showStatus("Compaction complete");
 				// Rebuilding resets the transcript's emission ledger. Clear terminal
 				// scrollback before re-emitting its blocks (#12140).
-				this.ctx.shell.host?.replayHistory();
+				this.ctx.shell.host?.replayHistory({ preserveDock: true });
 			}
 		} catch (error) {
 			if (error instanceof CompactionCancelledError) {
@@ -2480,16 +2546,16 @@ function formatResetAccountLabel(report: UsageReport, peers: readonly UsageRepor
 		typeof email === "string" && email ? email : typeof accountId === "string" && accountId ? accountId : undefined;
 	return identity
 		? {
-				identity,
-				qualifier: usageAccountQualifier(report, peers),
-				organizationName:
-					report.provider !== "openai-codex" && typeof report.metadata?.orgName === "string"
-						? report.metadata.orgName
-						: undefined,
-				organizationId: typeof report.metadata?.orgId === "string" ? report.metadata.orgId : undefined,
-				accountKey,
-				provider: report.provider,
-			}
+			identity,
+			qualifier: usageAccountQualifier(report, peers),
+			organizationName:
+				report.provider !== "openai-codex" && typeof report.metadata?.orgName === "string"
+					? report.metadata.orgName
+					: undefined,
+			organizationId: typeof report.metadata?.orgId === "string" ? report.metadata.orgId : undefined,
+			accountKey,
+			provider: report.provider,
+		}
 		: { identity: "account", placeholder: true, provider: report.provider };
 }
 
@@ -2754,8 +2820,8 @@ export function renderUsageReports(
 		...[...activeAccounts.values()].flatMap(account =>
 			account
 				? [account.email, account.accountId, account.projectId, account.orgId].filter(
-						(value): value is string => !!value,
-					)
+					(value): value is string => !!value,
+				)
 				: [],
 		),
 	];
@@ -2800,8 +2866,8 @@ export function renderUsageReports(
 		for (const report of providerReports) {
 			for (const limit of report.limits) {
 				const windowId = limit.window?.id ?? limit.scope.windowId ?? "default";
-				// Distinct buckets can share a label and window (Antigravity's Gemini
-				// vs Gemini (Argon) weekly) and must stay separate rows instead of
+				// Distinct buckets can share a label and window (e.g. two weekly
+				// buckets both labelled "Gemini") and must stay separate rows instead of
 				// averaging into "50% free", so the id joins the key. Label and window
 				// stay in it too: some providers build ids positionally or per plan
 				// (kimi's `${index}`, copilot's allowance), where ids differ across

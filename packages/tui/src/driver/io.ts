@@ -71,7 +71,7 @@ export interface TerminalInput extends Pick<
 	stop(): void;
 	/** Current alternate-screen keyboard bytes (they change once the keyboard probe settles). */
 	keyboardScreenModes(): KeyboardScreenModes;
-	setMouse(tracking: MouseTracking): void;
+	setMouse(tracking: MouseTracking, reportFocus?: boolean): void;
 	/** Re-query OSC 11. The optional callback belongs only to this request's valid reply, even if unchanged. */
 	refreshAppearance(onReport?: (capabilities: TerminalCapabilities) => void): void;
 	/** Ask for the cursor position (CPR); null when the terminal does not answer in time. */

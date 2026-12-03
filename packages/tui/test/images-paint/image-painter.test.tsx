@@ -4,7 +4,6 @@ import { encodeSixelAsync } from "@oh-my-pi/pi-natives";
 import {
 	createRoot,
 	createSurface,
-	effect,
 	isUiNode,
 	type JSXNode,
 	settle,
@@ -20,36 +19,27 @@ import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { driverImages, TermBackend } from "@oh-my-pi/pi-tui/term/backend";
 import { type PaintEnvironment, paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import "@oh-my-pi/pi-tui/term/painters/index";
+import { startProcessDriver } from "@oh-my-pi/pi-tui/testing/process-driver";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { Vt } from "../driver-output/vt";
 
+import { PNG_1PX, terminalCapabilities } from "../helpers/Utui1";
+
 const theme = loadThemeSync("dark");
-const PNG_1PX = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==";
 const PNG_BYTES = Buffer.from(PNG_1PX, "base64");
 const BLOB = registerBlob(PNG_BYTES, "image/png");
 
-function capabilities(overrides: Partial<TerminalCapabilities> = {}): TerminalCapabilities {
-	return {
-		truecolor: true,
-		colors: 16_777_216,
-		synchronizedOutput: true,
-		hyperlinks: false,
-		images: "kitty",
-		kittyKeyboard: true,
-		bracketedPaste: true,
-		background: null,
-		dark: true,
-		cell: { w: 10, h: 20 },
-		multiplexer: null,
-		textSizing: false,
-		tsp: false,
-		...overrides,
-	};
-}
-
 function store(overrides: Partial<TerminalCapabilities> = {}, options: Partial<TerminalImagesOptions> = {}) {
-	const caps = signal(capabilities(overrides));
+	const caps = signal(
+		terminalCapabilities({
+			images: "kitty",
+			kittyKeyboard: true,
+			hyperlinks: false,
+			cell: { w: 10, h: 20 },
+			...overrides,
+		}),
+	);
 	const images = new TerminalImages({ capabilities: caps, ...options });
 	return { images, caps, seam: driverImages(images, caps) };
 }
@@ -142,46 +132,6 @@ describe("image painter", () => {
 			dispose();
 		});
 	});
-
-	test("JPEG on kitty: reserved while converting to PNG, then drawn; undecodable data falls back", async () => {
-		const converted: string[] = [];
-		const { images, seam } = store(
-			{},
-			{
-				convertPng: async bytes => {
-					if (bytes[3] === 1) throw new Error("undecodable");
-					converted.push(Buffer.from(bytes).toString("hex"));
-					return PNG_1PX;
-				},
-			},
-		);
-		const env = staticEnvironment(theme, { images: seam });
-		const jpeg = registerBlob(Buffer.from([0xff, 0xd8, 0xff, 0]), "image/jpeg");
-		const broken = registerBlob(Buffer.from([0xff, 0xd8, 0xff, 1]), "image/jpeg");
-		const rows = signal(0);
-		let painted: readonly string[] = [];
-		let fallback: readonly string[] = [];
-		const dispose = createRoot(dispose => {
-			const node = one(<image blob={jpeg} w={10} h={20} alt="jpeg" />);
-			const bad = one(<image blob={broken} w={10} h={20} alt="broken" />);
-			effect(() => {
-				rows();
-				painted = paint(env, node, 40);
-				fallback = paint(env, bad, 40);
-			});
-			return dispose;
-		});
-		expect(painted).toEqual([RESERVED_ROW]);
-		expect(fallback).toEqual([RESERVED_ROW]);
-		await images.whenEncoded();
-		rows.set(1);
-		expect(converted).toEqual(["ffd8ff00"]);
-		expect(painted.map(stripEscapes)).toEqual([""]);
-		expect(painted[0]).toContain("\x1b_Ga=p");
-		expect(fallback).toEqual([theme.fg("muted", "broken")]);
-		expect(images.takeSequences()).toContain(kittyTransmit(PNG_1PX, Number(/i=(\d+)/.exec(painted[0]!)?.[1])));
-		dispose();
-	});
 });
 
 class StubDriver implements TerminalDriver {
@@ -197,7 +147,7 @@ class StubDriver implements TerminalDriver {
 	constructor(
 		readonly images: TerminalImages,
 		readonly vt?: Vt,
-		caps = capabilities(),
+		caps = terminalCapabilities({ images: "kitty" }),
 	) {
 		this.capabilities = caps;
 	}
@@ -207,15 +157,15 @@ class StubDriver implements TerminalDriver {
 		this.last = frame;
 		return this.vt ? this.vt.present(frame) : frame.history?.id;
 	}
-	writeRaw(): void {}
+	writeRaw(): void { }
 	onInput(): () => void {
-		return () => {};
+		return () => { };
 	}
 	onResize(): () => void {
-		return () => {};
+		return () => { };
 	}
 	onCapabilities(): () => void {
-		return () => {};
+		return () => { };
 	}
 	onReplay(listener: () => void): () => void {
 		this.#replay = listener;
@@ -230,25 +180,97 @@ class StubDriver implements TerminalDriver {
 	setTitle(): void { }
 }
 
-describe("terminal backend image seam", () => {
-	test("painters reach the images the backend was given", () => {
-		const { images, seam } = store();
-		const driver = new StubDriver(images);
-		const surface = createSurface(() => ({
-			dock: <image blob={BLOB} w={100} h={100} alt="dock" max={{ w: "4ch" }} />,
-		}));
-		const backend = new TermBackend({ surface, driver, theme: () => theme, images: seam, frameInterval: 0 });
+test("the first Ghostty history write includes images from above the viewport (#20523)", async () => {
+	const term = await startProcessDriver({ env: { TERM_PROGRAM: "ghostty" } });
+	const tail = Array.from({ length: term.driver.rows + 1 }, (_, i) => `later row ${i}`);
+	const surface = createSurface(() => ({
+		main: [
+			<rows key="caption" lines={["restored image"]} />,
+			<image key="image" blob={BLOB} w={100} h={100} max={{ w: "4ch" }} />,
+			<rows key="tail" lines={tail} />,
+		],
+	}));
+	const backend = new TermBackend({
+		surface,
+		driver: term.driver,
+		theme: () => theme,
+		images: driverImages(term.driver.images, () => term.driver.capabilities),
+	});
+	try {
+		term.output.length = 0;
 		backend.start();
-		expect(backend.environment.images).toBe(seam);
-		const placements = driver.last.viewport.filter(row => row.includes("\x1b_Ga=p"));
-		expect(placements).toHaveLength(2);
+		const bytes = term.output.join("");
+		expect(bytes).toContain("restored image");
+		expect(bytes).toMatch(/\x1b_Ga=t,[^;]*\bi=(\d+);[\s\S]*\x1b_Ga=p,[^\x1b]*\bi=\1,/);
+	} finally {
 		backend.stop();
 		surface.dispose();
-	});
+		await term.driver.stop();
+	}
+});
 
+test("the backend paints images through its supplied image store", async () => {
+	const term = await startProcessDriver();
+	const surface = createSurface(() => ({
+		dock: <image blob={BLOB} w={100} h={100} alt="dock" max={{ w: "4ch" }} />,
+	}));
+	const backend = new TermBackend({
+		surface,
+		driver: term.driver,
+		theme: () => theme,
+		images: store().seam,
+		frameInterval: 0,
+	});
+	try {
+		term.output.length = 0;
+		backend.start();
+		expect(term.output.join("").match(/\x1b_Ga=p/g)).toHaveLength(2);
+	} finally {
+		backend.stop();
+		surface.dispose();
+		await term.driver.stop();
+	}
+});
+
+test("a settled block waits for its kitty PNG conversion before going to in-place history (#21150)", async () => {
+	const term = await startProcessDriver({
+		env: { PI_FORCE_IMAGE_PROTOCOL: "kitty", PI_KITTY_PLACEHOLDERS: "1" },
+		inPlaceResize: true,
+	});
+	const jpeg = registerBlob(await new Bun.Image(PNG_BYTES).jpeg().bytes(), "image/jpeg");
+	const tail = Array.from({ length: term.driver.rows + 1 }, (_, i) => `later row ${i}`);
+	const surface = createSurface(() => ({
+		main: [<image key="image" blob={jpeg} w={100} h={100} max={{ w: "4ch" }} />, <rows key="tail" lines={tail} />],
+	}));
+	for (const node of surface.main()) settle(node);
+	const backend = new TermBackend({
+		surface,
+		driver: term.driver,
+		theme: () => theme,
+		images: driverImages(term.driver.images, () => term.driver.capabilities),
+		frameInterval: 0,
+	});
+	try {
+		term.output.length = 0;
+		backend.start();
+		await term.driver.images.whenEncoded();
+		backend.renderNow();
+		const bytes = term.output.join("");
+		expect(bytes).toContain("later row 0");
+		expect(bytes).toMatch(/\x1b_Ga=p,U=1,/);
+		expect(bytes).toContain(String.fromCodePoint(0x10eeee));
+	} finally {
+		backend.stop();
+		surface.dispose();
+		await term.driver.stop();
+	}
+});
+
+describe("terminal backend image seam", () => {
 	test("publishes budget fallbacks instead of stale placements in a retiring batch", () => {
 		const { images, seam } = store({}, { budget: 1 });
-		const driver = new StubDriver(images);
+		const vt = new Vt({ columns: 40, rows: 10, images });
+		const driver = new StubDriver(images, vt);
 		const blobs = [BLOB, ...[1, 2].map(n => registerBlob(Buffer.concat([PNG_BYTES, Buffer.from([n])]), "image/png"))];
 		const surface = createSurface(() => ({
 			main: [
@@ -269,8 +291,11 @@ describe("terminal backend image seam", () => {
 			const placements = published.filter(row => row.includes("\x1b_Ga=p"));
 			expect(placements).toHaveLength(1);
 			const id = Number(/i=(\d+)/.exec(placements[0]!)?.[1]);
-			const sent = images.takeSequences();
-			expect(sent).toBe(kittyTransmit(Buffer.concat([PNG_BYTES, Buffer.from([2])]).toString("base64"), id));
+			const writes = vt.since(0);
+			const transmission = kittyTransmit(Buffer.concat([PNG_BYTES, Buffer.from([2])]).toString("base64"), id);
+			expect(writes).toContain(transmission);
+			const placement = writes.search(new RegExp(`\\x1b_Ga=p,[^;\\x1b]*\\bi=${id}(?:,|;)`));
+			expect(placement).toBeGreaterThan(writes.indexOf(transmission));
 			backend.renderNow();
 			expect(driver.last.history).toBeUndefined();
 		} finally {
@@ -499,7 +524,7 @@ describe("terminal backend image seam", () => {
 			},
 		);
 		const vt = new Vt({ columns: 40, rows: 10, images });
-		const driver = new StubDriver(images, vt, capabilities({ images: "sixel" }));
+		const driver = new StubDriver(images, vt, terminalCapabilities({ images: "sixel" }));
 		const tails = signal(["after 0"]);
 		const surface = createSurface(() => ({
 			main: [

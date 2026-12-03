@@ -1,14 +1,28 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { describe, expect, it } from "bun:test";
-import { createRoot, isSettled, signal, type UiNode } from "@oh-my-pi/pi-tui";
-import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { createRoot, effect, isSettled, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { Overlays, Shell, Transcript, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
 import { createModeTerminal } from "../../helpers/mode-terminal";
 import { nativeShell } from "../../helpers/native-shell";
 
 /** The node Tern receives for a single-node block. */
 const content = (block: TranscriptBlock): UiNode => block.native()[0]!;
+
+/** A transcript attached to a host whose `retired` set marks blocks already in scrollback. */
+function attachedTranscript() {
+	const transcript = new Transcript();
+	const retired = new Set<UiNode>();
+	let replays = 0;
+	transcript.attach({
+		retired: node => retired.has(node),
+		contentInHistory: () => false,
+		replayHistory: () => replays++,
+		redescribe: () => {},
+	});
+	return { transcript, retired, replays: () => replays };
+}
 
 describe("Transcript", () => {
 	it("wraps runs of compact blocks for Tern and packs them in the terminal", () => {
@@ -77,21 +91,44 @@ describe("Transcript", () => {
 	});
 
 	it("rebuilds scrollback once when removed blocks had rows there", () => {
-		const transcript = new Transcript();
-		const retired = new Set<UiNode>();
-		let replays = 0;
-		transcript.attach({ retired: node => retired.has(node), replayHistory: () => replays++, redescribe: () => {} });
+		const { transcript, retired, replays } = attachedTranscript();
 		const blocks = ["a", "b", "c"].map(t => transcript.append(() => <text text={t} />));
 		retired.add(blocks[1]!.node);
 
 		expect(transcript.truncate(blocks[2]!)).toBe(true);
-		expect(replays).toBe(0);
+		expect(replays()).toBe(0);
 		expect(transcript.truncate(blocks[0]!, { replay: false })).toBe(false);
 		expect(transcript.length).toBe(2);
 		expect(transcript.truncate(blocks[0]!)).toBe(true);
-		expect(replays).toBe(1);
+		expect(replays()).toBe(1);
 		expect(transcript.length).toBe(0);
 		expect(blocks[0]!.node.disposed).toBe(true);
+	});
+
+	it("retains the kept blocks in one update of the region and replays scrollback once", () => {
+		const { transcript, retired, replays } = attachedTranscript();
+		const blocks = ["a", "b", "c", "d", "e"].map(t => transcript.append(() => <text text={t} />));
+		retired.add(blocks[0]!.node);
+		retired.add(blocks[2]!.node);
+		createRoot(dispose => {
+			const seen: number[] = [];
+			effect(() => {
+				seen.push(transcript.nodes().length);
+			});
+			transcript.retain(new Set([blocks[1]!, blocks[4]!]));
+			// Every removal lands in one write: the main region is recomputed once, not per removed block.
+			expect(seen).toEqual([5, 2]);
+			// Keeping every block (one of them in scrollback) writes nothing and replays nothing.
+			retired.add(blocks[1]!.node);
+			transcript.retain(new Set([blocks[1]!, blocks[4]!]));
+			expect(seen).toEqual([5, 2]);
+			expect(replays()).toBe(1);
+			dispose();
+		});
+		expect(transcript.blocks()).toEqual([blocks[1]!, blocks[4]!]);
+		expect(replays()).toBe(1);
+		expect([0, 2, 3].map(i => blocks[i]!.node.disposed)).toEqual([true, true, true]);
+		expect(blocks[1]!.node.disposed).toBe(false);
 	});
 });
 
@@ -185,6 +222,12 @@ describe("Shell behind Herdr", () => {
 		const doc = peer.surface();
 		expect(doc.dock.map(node => node.p.text)).toEqual(["native pills"]);
 		expect(doc.main.map(node => node.p.text)).toEqual(["shared transcript"]);
+
+		const before = peer.output.length;
+		shell.transcript.append(() => <text text="next classic frame" />);
+		await shell.nextFrame();
+		const writes = peer.output.slice(before).join("").replace(/\x1b_tsp;[\s\S]*?\x1b\\/g, "");
+		expect(Bun.stripANSI(writes)).toContain("next classic frame");
 	});
 });
 
@@ -250,6 +293,30 @@ describe("Overlays", () => {
 		first.close();
 		expect(focused()).toBe(home);
 		expect(overlays.open()).toBe(false);
+	});
+
+	it("follows a replaced focus target without taking the keyboard from an overlay above it", () => {
+		const { focused, home, overlays } = setup();
+		const alternate = signal(false);
+		const first = overlays.show(
+			() => <overlay>{() => (alternate() ? <input key="after" /> : <input key="before" />)}</overlay>,
+			{ focus: root => root.children()[0]! },
+		);
+		const original = focused();
+		alternate.set(true);
+		const replacement = first.node.children()[0]!;
+		expect(replacement).not.toBe(original);
+		expect(focused()).toBe(replacement);
+
+		const second = overlays.show(() => <picker />);
+		alternate.set(false);
+		expect(focused()).toBe(second.node);
+		expect(overlays.raise(first)).toBe(true);
+		expect(focused()).toBe(first.node.children()[0]);
+		first.close();
+		expect(focused()).toBe(second.node);
+		second.close();
+		expect(focused()).toBe(home);
 	});
 
 	it("falls back to home when the previous holder is gone, and toasts never take focus", () => {

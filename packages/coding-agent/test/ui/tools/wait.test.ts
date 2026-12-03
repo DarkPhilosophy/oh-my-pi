@@ -11,15 +11,9 @@ import { nativeShell } from "../../helpers/native-shell";
 import { toolCall } from "../../helpers/tool-text";
 import "../../../src/ui/styles/tools/wait";
 import { waitPresenter } from "../../../src/ui/tools/wait";
-import { type ToolScreen, toolScreenSuite } from "./screens";
+import { toolScreenSuite } from "./screens";
 
-export const waitScreen: ToolScreen = {
-	dir: "tools/wait",
-	name: "wait",
-	presenter: waitPresenter,
-};
-
-toolScreenSuite(waitScreen);
+toolScreenSuite({ dir: "tools/wait", name: "wait", presenter: waitPresenter });
 
 const widget: JobWidgetView = {
 	title: "Decode throughput",

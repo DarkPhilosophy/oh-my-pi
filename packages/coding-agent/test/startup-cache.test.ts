@@ -10,18 +10,16 @@ import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mod
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as startupCache from "../src/modes/interactive/startup-cache";
-import {
-	beginStartupComposer,
-	stopPendingStartupComposer,
-	takeStartupComposerLease,
-} from "../src/modes/startup-composer";
+import { beginStartupComposer } from "../src/modes/startup-composer";
+import { stopPendingStartupComposer, takeStartupComposerLease } from "../src/modes/startup-frame";
 import { getCurrentThemeName, initTheme } from "../src/ui/theme/service";
 import { StartupCache } from "../src/modes/interactive/startup-cache";
-import type { StatusPrediction } from "../src/modes/interactive/status-prediction";
+import { predictedStatusLine, type StatusPrediction } from "../src/modes/interactive/status-prediction";
+import { effectiveStatusSettings, segmentView } from "../src/ui/status/segments";
 import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
+import { useModeHarness } from "./helpers/ucodingagen28";
 
 const prediction: StatusPrediction = {
 	settings: { preset: "custom", leftSegments: ["pi", "model"], rightSegments: ["context_pct"] },
@@ -30,7 +28,7 @@ const prediction: StatusPrediction = {
 		thinkingLevel: "high",
 		usingSubscription: true,
 		autoCompact: true,
-		fastMode: false,
+		fastTier: "ultrafast",
 		context: { tokens: 6_000, window: 200_000, percent: 3 },
 	},
 };
@@ -57,6 +55,8 @@ describe("startup cache status prediction", () => {
 			resizeScrollback: "append",
 			autocompleteMaxVisible: 7,
 			vim: true,
+			imeSafeCursor: false,
+			screen: "inline",
 		} as const;
 		const theme = { symbolPreset: "ascii", colorBlindMode: true, darkTheme: "dark", lightTheme: "light" } as const;
 		open().write("/work/alpha", preferences, theme);
@@ -127,7 +127,7 @@ describe("startup cache status prediction", () => {
 
 	it("predicts the bar for the project it was written in and for projects that never ran", () => {
 		open().writeStatus("/work/alpha", prediction);
-		cache!.close();
+		cache?.close();
 		const reopened = open();
 		expect(reopened.read("/work/alpha").status).toEqual(prediction);
 		expect(reopened.read("/work/never-ran").status).toEqual(prediction);
@@ -155,6 +155,23 @@ describe("startup cache status prediction", () => {
 		store.writeWelcomeModel("/work/beta", scopedModel, { shared: false });
 		expect(store.read("/work/beta").welcomeModel).toEqual(scopedModel);
 		expect(store.read("/work/gamma").welcomeModel).toEqual(sharedModel);
+	});
+
+	it("remembers the screen mode for the next first frame; older entries start inline", () => {
+		const store = open();
+		const older = {
+			quiet: false,
+			composerShape: "box",
+			resizeScrollback: "rebuild",
+			autocompleteMaxVisible: 5,
+			vim: false,
+			imeSafeCursor: false,
+		} as const;
+		store.write("/work/alpha", { ...older, screen: "fullscreen" }, {});
+		expect(store.read("/work/alpha").preferences?.screen).toBe("fullscreen");
+		// An entry written before the setting existed carries no screen field.
+		store.write("/work/gamma", older as startupCache.StartupPreferences, {});
+		expect(store.read("/work/gamma").preferences?.screen).toBe("inline");
 	});
 
 	it("ignores a stored prediction that names segments the bar does not have", () => {
@@ -192,7 +209,6 @@ describe("interactive mode status prediction", () => {
 		dir = TempDir.createSync("@pi-status-prediction-");
 		cache = StartupCache.open(path.join(dir.path(), "composer.db"));
 		vi.spyOn(startupCache, "sharedStartupCache").mockReturnValue(cache);
-		vi.spyOn(vcs, "watch").mockImplementation(() => () => {});
 		await Settings.init({ inMemory: true, cwd: dir.path() });
 		authStorage = await AuthStorage.create(path.join(dir.path(), "auth.db"));
 		const modelRegistry = new ModelRegistry(authStorage);
@@ -210,12 +226,67 @@ describe("interactive mode status prediction", () => {
 		});
 		term = createModeTerminal();
 		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, term.frame);
+		const startupRan = Promise.withResolvers<void>();
+		vi.spyOn(session, "prewarmModelConnection").mockImplementation(() => startupRan.resolve());
 		await mode.init();
+		await startupRan.promise;
 
 		const predicted = cache.read(session.sessionManager.getCwd()).status;
 		expect(predicted?.facts.model?.id).toBe("claude-sonnet-4-5");
 		expect(predicted?.facts.model?.contextWindow).toBe(model.contextWindow ?? undefined);
 		expect(predicted?.facts.context).toEqual({ tokens: 0, window: model.contextWindow ?? 0, percent: null });
+	});
+});
+
+describe("configured startup status prediction", () => {
+	const h = useModeHarness("@pi-status-prediction-", 24, {
+		"statusLine.segmentOptions": { model: { showProvider: true } },
+	});
+	afterEach(() => vi.restoreAllMocks());
+
+	/** Run init()'s deferred startup pass, which writes the prediction, against a temporary cache. */
+	async function predictOnStartup(): Promise<StartupCache> {
+		const cache = StartupCache.open(h.dir.join("composer.db"));
+		vi.spyOn(startupCache, "sharedStartupCache").mockReturnValue(cache);
+		// The pass ends with the model-connection prewarm.
+		const startupRan = Promise.withResolvers<void>();
+		vi.spyOn(h.session, "prewarmModelConnection").mockImplementation(() => startupRan.resolve());
+		try {
+			await h.mode.init();
+			await startupRan.promise;
+		} finally {
+			h.mode.stop();
+		}
+		return cache;
+	}
+
+	it("caches the configured default model, not the model this session switched to", async () => {
+		h.session.modelRegistry.authStorage.keys.setRuntime("anthropic", "test-key");
+		h.session.settings.setModelRole("default", "anthropic/claude-opus-4-5");
+		const cache = await predictOnStartup();
+		const predicted = cache.read(h.session.sessionManager.getCwd()).status!;
+		// The other project's first frame shares a global default.
+		const elsewhere = cache.read(h.dir.join("never-ran")).status;
+		cache.close();
+		// The live session runs claude-sonnet-4-5 (a `--model` launch, a temporary switch, a focused agent).
+		expect(predicted.facts.model?.id).toBe("claude-opus-4-5");
+		expect(elsewhere).toEqual(predicted);
+		const bar = predictedStatusLine(predicted, h.dir.path());
+		const label = segmentView("model", bar.facts(), effectiveStatusSettings(bar.settings()))
+			?.spans.map(part => part.t)
+			.join("");
+		expect(label).toContain("anthropic/");
+	});
+
+	it("keeps a project-scoped default out of other folders' first frame", async () => {
+		h.session.modelRegistry.authStorage.keys.setRuntime("anthropic", "test-key");
+		h.session.settings.setProjectModelRole("default", "anthropic/claude-opus-4-5");
+		const cache = await predictOnStartup();
+		const own = cache.read(h.session.sessionManager.getCwd()).status;
+		const elsewhere = cache.read(h.dir.join("never-ran")).status;
+		cache.close();
+		expect(own?.facts.model?.id).toBe("claude-opus-4-5");
+		expect(elsewhere).toBeUndefined();
 	});
 });
 
@@ -234,7 +305,7 @@ describe("startup frame appearance", () => {
 	/** Start a startup frame on a fresh memory terminal against the temporary cache. */
 	async function startFrame(cwd: string) {
 		const term = createModeTerminal({ columns: 80, rows: 24 });
-		beginStartupComposer({ driver: term.memory.options, version: "test", cwd, exit: () => {} });
+		beginStartupComposer({ driver: term.memory.options, version: "test", cwd, exit: () => { } });
 		const lease = takeStartupComposerLease();
 		if (!lease) throw new Error("no startup frame");
 		await lease.ready;

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { $ } from "bun";
 import chalk, { Chalk, detectColorLevel, setChalkEnvironment } from "../src/chalk";
 
 const ESC = "\u001B[";
@@ -44,6 +45,25 @@ describe("chalk", () => {
 		expect(red("x")).toBe(`${ESC}31mx${ESC}39m`);
 	});
 
+	test("detects stdout at the first styled use, not on import or when printing plain text", async () => {
+		const probe = `
+			import chalk, { Chalk } from "@oh-my-pi/pi-utils/chalk";
+			const red = chalk.red;
+			const plain = chalk("plain");
+			const explicit = new Chalk({ level: 0 }).red("x");
+			process.env.FORCE_COLOR = "3";
+			const first = red("x");
+			process.env.FORCE_COLOR = "0";
+			process.stdout.write(JSON.stringify([plain, explicit, first, new Chalk().red("x")]));
+		`;
+		const output = await $`${process.execPath} -e ${probe}`
+			.cwd(import.meta.dir)
+			.env({ ...process.env, FORCE_COLOR: "0" })
+			.quiet()
+			.json();
+		expect(output).toEqual(["plain", "x", `${ESC}31mx${ESC}39m`, `${ESC}31mx${ESC}39m`]);
+	});
+
 	test("honors FORCE_COLOR, NO_COLOR, TTY, TERM, and CI detection", () => {
 		expect(detectColorLevel({ FORCE_COLOR: "3", NO_COLOR: "1" }, false)).toBe(3);
 		expect(detectColorLevel({ FORCE_COLOR: "0" }, true)).toBe(0);
@@ -58,11 +78,13 @@ describe("chalk", () => {
 	test("can enable the default formatter for a hosted client terminal", () => {
 		const previousLevel = chalk.level;
 		try {
-			chalk.level = 0;
+			const format = chalk.italic;
+			setChalkEnvironment({ TERM: "dumb" });
+			expect(format("thinking")).toBe("thinking");
 			setChalkEnvironment({ COLORTERM: "truecolor" });
-			expect(chalk.italic("thinking")).toBe(`${ESC}3mthinking${ESC}23m`);
+			expect(format("thinking")).toBe(`${ESC}3mthinking${ESC}23m`);
+			expect(new Chalk({ level: 0 }).italic("thinking")).toBe("thinking");
 		} finally {
-			setChalkEnvironment(process.env, Boolean(process.stdout.isTTY));
 			chalk.level = previousLevel;
 		}
 	});

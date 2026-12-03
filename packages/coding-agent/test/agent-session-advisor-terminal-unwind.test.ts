@@ -1,393 +1,212 @@
 import { afterEach, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import { createMockModel, type MockModelOptions, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { AdviseTool } from "../src/advisor/advise-tool";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as judgment from "@oh-my-pi/pi-coding-agent/judgment";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { TempDir } from "@oh-my-pi/pi-utils";
 import { fixedAdvisorTools } from "./helpers/agent-session-setup";
-
-const boundaryToolSchema = type({});
-type BoundaryTool = AgentTool<typeof boundaryToolSchema, undefined>;
-
-function textResponse(text: string): MockResponse {
-	return { content: [text], stopReason: "stop" };
-}
-
-function toolResponse(id: string, name: string, args: Record<string, unknown> = {}): MockResponse {
-	return { content: [{ type: "toolCall", id, name, arguments: args }], stopReason: "toolUse" };
-}
-
-function contentText(content: unknown): string {
-	if (typeof content === "string") return content;
-	if (!Array.isArray(content)) return "";
-	return content
-		.map(part => {
-			if (typeof part === "string") return part;
-			if (part && typeof part === "object" && "text" in part && typeof part.text === "string") return part.text;
-			return "";
-		})
-		.join("\n");
-}
-
-function makeTool(name: string, execute: BoundaryTool["execute"]): BoundaryTool {
-	return {
-		name,
-		label: name,
-		description: `${name} test tool`,
-		parameters: boundaryToolSchema,
-		execute,
-	};
-}
-
-let active: { session: AgentSession; auth: AuthStorage; temp: TempDir } | undefined;
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { createTestRegistry, disposeTestSessions, onDispose, sonnet } from "./helpers/t-agent-session-7";
 
 afterEach(async () => {
-	await active?.session.dispose().catch(() => {});
-	active?.auth.close();
-	await active?.temp.remove().catch(() => {});
-	active = undefined;
+	await disposeTestSessions();
 	vi.restoreAllMocks();
 });
 
-it.each([
-	{
-		severity: "concern",
-		continueSeverity: "blocker",
-		continues: false,
-		continuation: undefined,
-		immuneTurns: undefined,
-		stop: false,
-	},
-	{
-		severity: "nit",
-		continueSeverity: undefined,
-		continues: false,
-		continuation: undefined,
-		immuneTurns: undefined,
-		stop: false,
-	},
-	{
-		severity: "concern",
-		continueSeverity: undefined,
-		continues: true,
-		continuation: "nit",
-		immuneTurns: undefined,
-		stop: false,
-	},
-	...([undefined, 0] as const).flatMap(immuneTurns =>
-		(["concern", "nit", "blocker"] as const).map(continuation => ({
-			severity: "blocker" as const,
-			continueSeverity: undefined,
-			continues: true,
-			continuation,
-			immuneTurns,
-			stop: false,
-		})),
-	),
-	{
-		severity: "blocker",
-		continueSeverity: undefined,
-		continues: true,
-		continuation: "concern",
-		immuneTurns: undefined,
-		stop: true,
-	},
-] as const)(
-	"routes terminal advice and same-run continuation %j",
-	async ({ severity, continueSeverity, continues, continuation, immuneTurns, stop }) => {
-		const temp = TempDir.createSync("@pi-advisor-terminal-unwind-");
-		const auth = await AuthStorage.create(":memory:");
-		auth.keys.setRuntime("anthropic", "test-key");
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected bundled model");
-		const nextUserMarker = "NEXT_USER_CONTEXT_MARKER";
-		const terminalTurnEnd = Promise.withResolvers<void>();
-		const advisorStarted = Promise.withResolvers<void>();
-		const releaseAdvisor = Promise.withResolvers<void>();
-		const adviceAccepted = Promise.withResolvers<boolean>();
-		const continuationStarted = Promise.withResolvers<void>();
-		const releaseContinuation = Promise.withResolvers<void>();
-		const thirdTurnStart = Promise.withResolvers<void>();
-		const continuationMarker = `CONTINUATION_${continuation}_${immuneTurns ?? "default"}_${stop}`;
-		const nextProviderStarted = Promise.withResolvers<void>();
-		const releaseNextProvider = Promise.withResolvers<void>();
-		const terminalCalls = continues ? (stop ? 3 : 4) : 2;
-		const nextPrimaryCall = terminalCalls + 1;
-		let primaryCalls = 0;
-		const primaryContexts: string[] = [];
-		let advisorCalls = 0;
-		let terminalReleaseStarted = false;
+/** A provider call that parks until `release()`, then answers `response`; `reached` resolves once it parks. */
+function hold(response: MockResponse) {
+	const reached = Promise.withResolvers<void>();
+	const gate = Promise.withResolvers<void>();
+	onDispose(() => gate.resolve());
+	const respond = async () => {
+		reached.resolve();
+		await gate.promise;
+		return response;
+	};
+	return { reached: reached.promise, release: () => gate.resolve(), respond };
+}
 
-		const primaryMock = createMockModel({
-			id: "terminal-unwind-primary",
-			provider: "anthropic",
-			handler: async () => {
-				if (primaryCalls === 1) return toolResponse("step-1", "step");
-				if (primaryCalls === 2) return textResponse("terminal answer");
-				if (continues && primaryCalls === 3) {
-					continuationStarted.resolve();
-					await releaseContinuation.promise;
-					return textResponse("continuation answer");
-				}
-				if (primaryCalls === nextPrimaryCall) {
-					nextProviderStarted.resolve();
-					await releaseNextProvider.promise;
-					return textResponse("next answer");
-				}
-				return textResponse("continuation answer");
-			},
-		});
-		const advisorMock = createMockModel({
-			id: "terminal-unwind-advisor",
-			provider: "anthropic",
-			handler: async () => {
-				if (++advisorCalls === 1) {
-					advisorStarted.resolve();
-					await releaseAdvisor.promise;
-					return toolResponse("advice-1", "advise", {
-						note: "late terminal advice",
-						severity,
-					});
-				}
-				return textResponse("advisor quiet");
-			},
-		});
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: {
-				model,
-				systemPrompt: ["terminal unwind regression"],
-				tools: [makeTool("step", async () => ({ content: [{ type: "text", text: "step complete" }] }))],
-			},
-			convertToLlm,
-			streamFn: (messages, context, options) => {
-				primaryCalls++;
-				primaryContexts.push(JSON.stringify(context.messages));
-				return primaryMock.stream(messages, context, options);
-			},
-		});
-		const originalSetOnTurnEnd = agent.setOnTurnEnd.bind(agent);
-		agent.setOnTurnEnd = callback => {
-			if (!callback) {
-				originalSetOnTurnEnd(undefined);
-				return;
-			}
-			originalSetOnTurnEnd(async (messages, signal, context) => {
-				await callback(messages, signal, context);
-				if (context?.willContinue === false && !terminalReleaseStarted) {
-					terminalReleaseStarted = true;
-					terminalTurnEnd.resolve();
-					releaseAdvisor.resolve();
-					await adviceAccepted.promise;
-				}
-			});
-		};
+interface AdvisorSessionOptions {
+	primary: MockModelOptions;
+	advisor: MockModelOptions;
+	settings: Record<string, unknown>;
+	/** Runs once, after the session's own hook, at the first primary turn end that will not continue. */
+	onTerminalTurnEnd: () => Promise<unknown>;
+}
 
-		const settings = Settings.isolated({
-			"compaction.enabled": false,
-			"retry.enabled": false,
-			"advisor.syncBacklog": "off",
-			...(immuneTurns === 0 ? { "advisor.immuneTurns": 0 } : {}),
-			...(continueSeverity ? { "advisor.continueSeverity": continueSeverity } : {}),
-		});
-		settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
-		const session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings,
-			modelRegistry: new ModelRegistry(auth, temp.join("models.yml")),
-			advisorStreamFn: advisorMock.stream,
-		});
-		active = { session, auth, temp };
-		if (!session.setAdvisorEnabled(true)) throw new Error("Expected advisor runtime");
-		let agentStarts = 0;
-		let turnStarts = 0;
-		const secondAgentStart = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "turn_start" && ++turnStarts === 3) thirdTurnStart.resolve();
-			if (event.type !== "agent_start") return;
-			agentStarts++;
-			if (agentStarts === 2) secondAgentStart.resolve();
-		});
-		const advisor = session.getAdvisorAgent();
-		if (!advisor) throw new Error("Expected advisor agent");
-		const advise = advisor.state.tools.find(tool => tool.name === "advise");
-		if (!(advise instanceof AdviseTool)) throw new Error("Expected advise tool");
-		const originalExecute = advise.execute.bind(advise);
-		advise.execute = async (...args) => {
-			const result = await originalExecute(...args);
-			adviceAccepted.resolve(agent.state.isStreaming);
-			return result;
-		};
-
-		try {
-			const run = session.prompt("run a step then finish");
-			await advisorStarted.promise;
-			await terminalTurnEnd.promise;
-			expect(await adviceAccepted.promise).toBe(true);
-			if (continuation) {
-				await continuationStarted.promise;
-				await thirdTurnStart.promise;
-				expect(agent.state.isStreaming).toBe(true);
-				expect(agentStarts).toBe(1);
-				expect(turnStarts).toBe(3);
-				if (stop) {
-					const aborted = session.abort({ reason: USER_INTERRUPT_LABEL });
-					releaseContinuation.resolve();
-					await aborted;
-				}
-				// Continuations no longer schedule reviews themselves. This injected
-				// finding belongs to a separate update, not a second emergency in the first.
-				advise.beginUpdate(false);
-				await advise.execute("live-continuation", { note: continuationMarker, severity: continuation });
-				releaseContinuation.resolve();
-			}
-			await run;
-			await session.waitForIdle();
-			expect(agentStarts).toBe(1);
-			expect(
-				advisor.state.messages.some(message => message.role === "toolResult" && message.toolCallId === "advice-1"),
-			).toBe(true);
-			expect(primaryContexts[2] ?? "").not.toContain(continuationMarker);
-			if (continuation && !stop) {
-				expect(primaryContexts[3]?.split(continuationMarker).length).toBe(2);
-				expect(primaryContexts.filter(context => context.includes(continuationMarker))).toHaveLength(1);
-			}
-			expect(primaryCalls).toBe(terminalCalls);
-			const cards = session.agent.state.messages.filter(
-				(message: AgentMessage) =>
-					message.role === "custom" && "customType" in message && message.customType === "advisor",
-			);
-			if (!continues) {
-				expect(cards).toHaveLength(1);
-				const card = cards[0];
-				expect(card?.role).toBe("custom");
-				if (card?.role === "custom") expect(contentText(card.content)).toContain("late terminal advice");
-			}
-
-			const nextRun = session.prompt(nextUserMarker);
-			await secondAgentStart.promise;
-			await nextProviderStarted.promise;
-			expect(session.agent.state.isStreaming).toBe(true);
-			await advise.execute("live-next", {
-				note: "live next-turn concern",
-				severity: "concern",
-			});
-			releaseNextProvider.resolve();
-			await nextRun;
-			await session.waitForIdle();
-			expect(agentStarts).toBe(2);
-			// A new user run also consumes live advice at its next provider request.
-			expect(primaryCalls).toBe(terminalCalls + 2);
-			expect(primaryContexts[terminalCalls]).toContain(nextUserMarker);
-			expect(primaryContexts[terminalCalls + 1]?.split("live next-turn concern").length).toBe(2);
-			if (stop) expect(primaryContexts[terminalCalls]?.split(continuationMarker).length).toBe(2);
-		} finally {
-			releaseAdvisor.resolve();
-			adviceAccepted.resolve(false);
-			releaseContinuation.resolve();
-			releaseNextProvider.resolve();
-		}
-	},
-);
-
-// Regression: a qualifying `nit` that lands after the boundary window closed,
-// while the core loop still reports streaming, must take the same latched
-// continuation as a boundary-flush steer. Routed as an aside it was drained by
-// the loop's yield point into an extra turn the advisor then reviewed again.
-it("continues once on a late nit at advisor.continueSeverity=nit without re-reviewing the continuation", async () => {
-	const temp = TempDir.createSync("@pi-advisor-terminal-unwind-");
-	const auth = await AuthStorage.create(":memory:");
-	auth.keys.setRuntime("anthropic", "test-key");
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-	if (!model) throw new Error("Expected bundled model");
-	const lateNote = "LATE_NIT_MARKER";
-	const primaryContexts: string[] = [];
-	let reviewStarts = 0;
-	let streamingAtNote: boolean | undefined;
-
-	const primaryMock = createMockModel({
-		id: "terminal-unwind-primary",
-		provider: "anthropic",
-		responses: [textResponse("terminal answer"), textResponse("continuation answer")],
-		handler: () => textResponse("unexpected extra turn"),
-	});
-	const advisorMock = createMockModel({
-		id: "terminal-unwind-advisor",
-		provider: "anthropic",
-		handler: () => textResponse("advisor quiet"),
-	});
+function advisorSession(options: AdvisorSessionOptions) {
+	const primaryMock = createMockModel(options.primary);
+	const advisorMock = createMockModel(options.advisor);
+	const step = {
+		name: "step",
+		label: "step",
+		description: "step",
+		parameters: type({}),
+		execute: async () => ({ content: [] }),
+	};
 	const agent = new Agent({
 		getApiKey: () => "test-key",
-		initialState: { model, systemPrompt: ["terminal unwind regression"], tools: [] },
+		initialState: { model: sonnet(), systemPrompt: ["terminal unwind regression"], tools: [step] },
 		convertToLlm,
-		streamFn: (messages, context, options) => {
-			primaryContexts.push(JSON.stringify(context.messages));
-			return primaryMock.stream(messages, context, options);
-		},
+		streamFn: primaryMock.stream,
 	});
-	const originalSetOnTurnEnd = agent.setOnTurnEnd.bind(agent);
-	agent.setOnTurnEnd = callback => {
-		if (!callback) {
-			originalSetOnTurnEnd(undefined);
-			return;
-		}
-		originalSetOnTurnEnd(async (messages, signal, context) => {
-			await callback(messages, signal, context);
-			// The advisors' boundary window has closed; the loop has not yet yielded.
-			if (context?.willContinue === false && streamingAtNote === undefined) {
-				streamingAtNote = agent.state.isStreaming;
-				const advise = session.getAdvisorAgent()?.state.tools.find(tool => tool.name === "advise");
-				await advise?.execute("late-nit", { note: lateNote, severity: "nit" });
-			}
+	// Wrap before the session installs its hook in the constructor.
+	let terminalSeen = false;
+	const setOnTurnEnd = agent.setOnTurnEnd.bind(agent);
+	agent.setOnTurnEnd = callback =>
+		setOnTurnEnd(async (messages, signal, context) => {
+			await callback?.(messages, signal, context);
+			if (context?.willContinue !== false || terminalSeen) return;
+			terminalSeen = true;
+			await options.onTerminalTurnEnd();
 		});
-	};
-
 	const settings = Settings.isolated({
 		"compaction.enabled": false,
 		"retry.enabled": false,
 		"advisor.syncBacklog": "off",
-		"advisor.continueSeverity": "nit",
+		...options.settings,
 	});
 	settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
 	const session = new AgentSession({
 		agent,
 		sessionManager: SessionManager.inMemory(),
 		settings,
-		modelRegistry: new ModelRegistry(auth, temp.join("models.yml")),
-		advisorStreamFn: (advisorModel, context, options) => {
-			if (context.messages.at(-1)?.role === "user") reviewStarts++;
-			return advisorMock.stream(advisorModel, context, options);
+		modelRegistry: createTestRegistry().modelRegistry,
+		advisorStreamFn: advisorMock.stream,
+	});
+	onDispose(() => session.dispose());
+	expect(session.setAdvisorEnabled(true)).toBe(true);
+	const advise = session.getAdvisorAgent()?.state.tools.find(tool => tool.name === "advise");
+	if (!(advise instanceof AdviseTool)) throw new Error("Expected advise tool");
+	// Resolves with whether the primary loop was still streaming when the first advice was accepted.
+	const adviceAccepted = Promise.withResolvers<boolean>();
+	onDispose(() => adviceAccepted.resolve(false));
+	const execute = advise.execute.bind(advise);
+	advise.execute = async (...args) => {
+		const result = await execute(...args);
+		adviceAccepted.resolve(agent.state.isStreaming);
+		return result;
+	};
+	const contexts = () => primaryMock.calls.map(call => JSON.stringify(call.context.messages));
+	return { session, agent, advise, contexts, advisorMock, adviceAccepted: adviceAccepted.promise };
+}
+
+type Severity = "nit" | "concern" | "blocker";
+/** [late terminal severity, settings, live severity during the same-run continuation (none: no continuation), stop it] */
+type Case = [Severity, Record<string, unknown>, Severity | undefined, boolean];
+const cases: Case[] = [
+	["concern", { "advisor.continueSeverity": "blocker" }, undefined, false],
+	["nit", {}, undefined, false],
+	["concern", {}, "nit", false],
+	...[{}, { "advisor.immuneTurns": 0 }].flatMap(settings =>
+		(["concern", "nit", "blocker"] as const).map((live): Case => ["blocker", settings, live, false]),
+	),
+	["blocker", {}, "concern", true],
+];
+
+it.each(cases)("routes late %s advice (%j), then live %p advice, stop %p", async (severity, settings, live, stop) => {
+	const terminalCalls = live === undefined ? 2 : stop ? 3 : 4;
+	const marker = `LIVE_${live}_MARKER`;
+	const review = hold({
+		content: [{ type: "toolCall", id: "late-1", name: "advise", arguments: { note: "LATE", severity } }],
+	});
+	const continuationCall = hold({ content: ["continuation answer"] });
+	const nextCall = hold({ content: ["next answer"] });
+	const { session, agent, advise, contexts, adviceAccepted } = advisorSession({
+		settings,
+		primary: {
+			responses: [
+				{ content: [{ type: "toolCall", id: "step-1", name: "step", arguments: {} }] },
+				{ content: ["terminal answer"] },
+				...(live ? [continuationCall.respond] : []),
+				...(live && !stop ? [{ content: ["continuation answer"] }] : []),
+				nextCall.respond,
+			],
+			handler: { content: ["next answer"] },
+		},
+		advisor: { responses: [review.respond], handler: { content: ["advisor quiet"] } },
+		// The late advice lands after the terminal turn's boundary, while the loop still streams.
+		onTerminalTurnEnd: async () => {
+			review.release();
+			await adviceAccepted;
 		},
 	});
-	active = { session, auth, temp };
-	if (!session.setAdvisorEnabled(true)) throw new Error("Expected advisor runtime");
+	let agentStarts = 0;
+	let turnStarts = 0;
+	session.subscribe(event => {
+		if (event.type === "agent_start") agentStarts++;
+		if (event.type === "turn_start") turnStarts++;
+	});
+
+	const run = session.prompt("run a step then finish");
+	expect(await adviceAccepted).toBe(true);
+	if (live) {
+		await continuationCall.reached;
+		// The continuation is the run's third provider request, not a new run.
+		expect([agent.state.isStreaming, agentStarts, contexts().length]).toEqual([true, 1, 3]);
+		expect(turnStarts).toBe(3);
+		if (stop) {
+			const aborted = session.abort({ reason: USER_INTERRUPT_LABEL });
+			continuationCall.release();
+			await aborted;
+		}
+		// Treat this injected finding as a separate review, not a second blocker in the first.
+		advise.beginUpdate(false);
+		await advise.execute("live-continuation", { note: marker, severity: live });
+		continuationCall.release();
+	}
+	await run;
+	await session.waitForIdle();
+	expect(agentStarts).toBe(1);
+	const advisorMessages = session.getAdvisorAgent()!.state.messages;
+	expect(advisorMessages.map(m => m.role === "toolResult" && m.toolCallId)).toContain("late-1");
+	// Live continuation advice rides in exactly the request after the one it arrived during.
+	const markerCounts = contexts().map(context => context.split(marker).length - 1);
+	expect(markerCounts).toEqual(live && !stop ? [0, 0, 0, 1] : Array(terminalCalls).fill(0));
+	if (!live) {
+		const cards = agent.state.messages.filter(m => m.role === "custom" && m.customType === "advisor");
+		expect(cards.map(card => JSON.stringify(card))).toEqual([expect.stringContaining("LATE")]);
+	}
+
+	// A new user run also consumes live advice at its next provider request.
+	const nextRun = session.prompt("NEXT_USER_CONTEXT_MARKER");
+	await nextCall.reached;
+	advise.beginUpdate(false);
+	await advise.execute("live-next", { note: "live next-turn concern", severity: "concern" });
+	nextCall.release();
+	await nextRun;
+	await session.waitForIdle();
+	const [nextContext, adviceContext, ...extra] = contexts().slice(terminalCalls);
+	expect(extra).toHaveLength(0);
+	expect(nextContext).toContain("NEXT_USER_CONTEXT_MARKER");
+	expect(adviceContext.split("live next-turn concern")).toHaveLength(2);
+	if (stop) expect(nextContext.split(marker)).toHaveLength(2);
+});
+
+// Regression: a qualifying `nit` that lands after the boundary window closed, while the loop still
+// streams, must take the latched continuation, not an aside the advisor would then review again.
+it("continues once on a late nit at advisor.continueSeverity=nit without re-reviewing the continuation", async () => {
+	const { session, advise, contexts, advisorMock, adviceAccepted } = advisorSession({
+		settings: { "advisor.continueSeverity": "nit" },
+		primary: { responses: [{ content: ["terminal answer"] }, { content: ["continuation answer"] }] },
+		advisor: { handler: { content: ["advisor quiet"] } },
+		onTerminalTurnEnd: () => advise.execute("late-nit", { note: "LATE_NIT_MARKER", severity: "nit" }),
+	});
 
 	await session.prompt("answer in one line");
 	await session.waitForIdle();
 	expect(await session.waitForAdvisorCatchup(2_000)).toBe(true);
 
-	expect(streamingAtNote).toBe(true);
-	expect(primaryContexts).toHaveLength(2);
-	expect(primaryContexts[1]).toContain(lateNote);
+	expect(await adviceAccepted).toBe(true);
+	expect(contexts()).toEqual([expect.any(String), expect.stringContaining("LATE_NIT_MARKER")]);
 	// Only the user-started turn is reviewed; the advisor-started continuation is not.
-	expect(reviewStarts).toBe(1);
+	expect(advisorMock.calls.filter(call => call.context.messages.at(-1)?.role === "user")).toHaveLength(1);
 });
 
 it.each([true, false])("delivers only surviving terminal advice (all dropped: %s)", async allDropped => {
-	const temp = TempDir.createSync("@pi-advisor-empty-batch-");
-	const auth = await AuthStorage.create(":memory:");
-	auth.keys.setRuntime("anthropic", "test-key");
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-	if (!model) throw new Error("Expected bundled model");
 	let primaryCalls = 0;
 	let advisorCalls = 0;
 	const primary = createMockModel({
@@ -395,7 +214,7 @@ it.each([true, false])("delivers only surviving terminal advice (all dropped: %s
 		provider: "anthropic",
 		handler: async () => {
 			primaryCalls++;
-			return textResponse("Task completed");
+			return { content: ["Task completed"] };
 		},
 	});
 	const reviewer = createMockModel({
@@ -404,23 +223,23 @@ it.each([true, false])("delivers only surviving terminal advice (all dropped: %s
 		handler: async () =>
 			++advisorCalls === 1
 				? {
-						content: [
-							{
-								type: "toolCall",
-								id: "nit-a",
-								name: "advise",
-								arguments: { note: "Completed check A", severity: "nit" },
-							},
-							{
-								type: "toolCall",
-								id: "nit-b",
-								name: "advise",
-								arguments: { note: "Completed check B", severity: "nit" },
-							},
-						],
-						stopReason: "toolUse",
-					}
-				: textResponse("Review complete"),
+					content: [
+						{
+							type: "toolCall",
+							id: "nit-a",
+							name: "advise",
+							arguments: { note: "Completed check A", severity: "nit" },
+						},
+						{
+							type: "toolCall",
+							id: "nit-b",
+							name: "advise",
+							arguments: { note: "Completed check B", severity: "nit" },
+						},
+					],
+					stopReason: "toolUse",
+				}
+				: { content: ["Review complete"] },
 	});
 	const judge = vi.fn(async () => ({
 		answers: {
@@ -439,16 +258,16 @@ it.each([true, false])("delivers only surviving terminal advice (all dropped: %s
 	const session = new AgentSession({
 		agent: new Agent({
 			getApiKey: () => "test-key",
-			initialState: { model, systemPrompt: ["test"], tools: [] },
+			initialState: { model: sonnet(), systemPrompt: ["test"], tools: [] },
 			streamFn: primary.stream,
 		}),
 		sessionManager: SessionManager.inMemory(),
 		settings,
-		modelRegistry: new ModelRegistry(auth, temp.join("models.yml")),
+		modelRegistry: createTestRegistry().modelRegistry,
 		advisorTools: fixedAdvisorTools(),
 		advisorStreamFn: reviewer.stream,
 	});
-	active = { session, auth, temp };
+	onDispose(() => session.dispose());
 	expect(session.setAdvisorEnabled(true)).toBe(true);
 	const send = vi.spyOn(session, "sendCustomMessage");
 	await session.prompt("Complete the task");
@@ -459,7 +278,7 @@ it.each([true, false])("delivers only surviving terminal advice (all dropped: %s
 	if (!allDropped) {
 		const card = cards[0];
 		if (card?.role !== "custom") throw new Error("Expected surviving advisor message");
-		const content = contentText(card.content);
+		const content = typeof card.content === "string" ? card.content : card.content.map(block => block.type === "text" ? block.text : "").join("\n");
 		expect(content).toContain("<advisory");
 		expect(content).toContain("Completed check B");
 		expect(content).not.toContain("Completed check A");
@@ -470,11 +289,8 @@ it.each([true, false])("delivers only surviving terminal advice (all dropped: %s
 });
 
 it("preserves advice arriving after the final yield poll without starting another turn", async () => {
-	const temp = TempDir.createSync("@pi-advisor-settled-aside-");
-	const auth = await AuthStorage.create(":memory:");
-	auth.keys.setRuntime("anthropic", "test-key");
-	const primary = createMockModel({ provider: "anthropic", responses: [textResponse("finished")] });
-	const reviewer = createMockModel({ handler: () => textResponse("review complete") });
+	const primary = createMockModel({ provider: "anthropic", responses: [{ content: ["finished"] }] });
+	const reviewer = createMockModel({ handler: { content: ["review complete"] } });
 	const agent = new Agent({
 		getApiKey: () => "test-key",
 		initialState: { model: primary, tools: [], systemPrompt: [] },
@@ -498,11 +314,11 @@ it("preserves advice arriving after the final yield poll without starting anothe
 		agent,
 		sessionManager: SessionManager.inMemory(),
 		settings,
-		modelRegistry: new ModelRegistry(auth, temp.join("models.yml")),
+		modelRegistry: createTestRegistry().modelRegistry,
 		advisorTools: fixedAdvisorTools(),
 		advisorStreamFn: reviewer.stream,
 	});
-	active = { session, auth, temp };
+	onDispose(() => session.dispose());
 	expect(session.setAdvisorEnabled(true)).toBe(true);
 	await session.prompt("finish");
 	await session.waitForIdle();
@@ -511,6 +327,6 @@ it("preserves advice arriving after the final yield poll without starting anothe
 	expect(cards).toHaveLength(1);
 	const card = cards[0];
 	if (card?.role !== "custom") throw new Error("Expected preserved advisor message");
-	expect(contentText(card.content)).toContain("Unpolled late note");
+	expect(JSON.stringify(card.content)).toContain("Unpolled late note");
 	expect(session.yieldQueue.drainKind("advisor")).toHaveLength(0);
 });

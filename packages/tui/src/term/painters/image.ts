@@ -52,6 +52,45 @@ export interface Picture {
 	readonly w?: number;
 	readonly h?: number;
 	readonly max?: TspImageProps["max"];
+	/** Terminal-specific bounds used when the wire node leaves them unset. */
+	readonly term?: { readonly max?: TspImageProps["max"] };
+}
+
+/**
+ * What the terminal draws for `picture` at the context's size: its rows, the
+ * cells they span and whether they show the image, with `label` (styled) as
+ * the text fallback. Undefined when there is nothing to ask the terminal for
+ * (no image protocol, no registered blob, no pixel size). `cells` draws it
+ * only as cells of text, for a caller that puts other text on its rows.
+ */
+export function pictureRows(
+	picture: Picture,
+	cx: PaintContext,
+	options: { readonly label: string; readonly cells?: boolean; readonly underlay?: ImageRequest["underlay"] },
+): ImageRows | undefined {
+	const fallback = truncate(options.label, cx.width);
+	const entry = picture.blob ? getBlob(picture.blob) : undefined;
+	if (!cx.images || !entry || !picture.blob || !picture.w || !picture.h) return undefined;
+	const cell = cx.images.cell();
+	const max = picture.max ?? picture.term?.max;
+	const maxColumns = Math.max(1, Math.min(cx.width, extentCells(max?.w, cx.width) ?? cx.width));
+	const height = cx.height ?? (options.underlay ? cx.viewportRows : undefined);
+	const maxRows = Math.max(
+		1,
+		Math.min(height ?? Number.POSITIVE_INFINITY, extentCells(max?.h, height) ?? Number.POSITIVE_INFINITY),
+	);
+	// Natural size when it fits; else the caps (the store scales to fit both, either way).
+	const fits = Math.ceil(picture.w / cell.w) <= maxColumns && Math.ceil(picture.h / cell.h) <= maxRows;
+	return cx.images.rows(
+		{ key: picture.blob, data: base64Of(entry), mime: entry.mime, widthPx: picture.w, heightPx: picture.h },
+		{
+			...(fits ? {} : { maxColumns, ...(Number.isFinite(maxRows) ? { maxRows } : {}) }),
+			fallback,
+			order: cx.imageOrder,
+			...(options.underlay ? { underlay: options.underlay } : {}),
+			...(options.cells ? { cells: true } : {}),
+		},
+	);
 }
 
 /**
@@ -59,42 +98,17 @@ export interface Picture {
  * text shown when it cannot be drawn.
  */
 export function paintPicture(picture: Picture, cx: PaintContext, label: string): Block {
-	return { rows: pictureRows(picture, cx, label)?.rows ?? [truncate(label, cx.width)] };
+	return { rows: pictureRows(picture, cx, { label })?.rows ?? [truncate(label, cx.width)] };
 }
 
-/** Request the driver's rows, including whether the picture can actually draw. */
-export function pictureRows(
-	picture: Picture,
-	cx: PaintContext,
-	label: string,
-	underlay?: ImageRequest["underlay"],
-): ImageRows | undefined {
-	const entry = picture.blob ? getBlob(picture.blob) : undefined;
-	if (!cx.images || !entry || !picture.blob || !picture.w || !picture.h) return undefined;
-	const fallback = truncate(label, cx.width);
-	const cell = cx.images.cell();
-	const maxColumns = Math.max(1, Math.min(cx.width, extentCells(picture.max?.w, cx.width) ?? cx.width));
-	const height = cx.height ?? (underlay ? cx.viewportRows : undefined);
-	const maxRows = Math.max(
-		1,
-		Math.min(height ?? Number.POSITIVE_INFINITY, extentCells(picture.max?.h, height) ?? Number.POSITIVE_INFINITY),
-	);
-	// Natural size when it fits; else the caps (the store scales to fit both, either way).
-	const fits = Math.ceil(picture.w / cell.w) <= maxColumns && Math.ceil(picture.h / cell.h) <= maxRows;
-	return cx.images.rows(
-		{ key: picture.blob, data: base64Of(entry), mime: entry.mime, widthPx: picture.w, heightPx: picture.h },
-		{
-			fallback,
-			order: cx.imageOrder,
-			...(underlay ? { underlay } : {}),
-			...(!fits ? { maxColumns, ...(Number.isFinite(maxRows) ? { maxRows } : {}) } : {}),
-		},
-	);
+/** How image `node` draws at this size, when the terminal can try its blob. */
+export function imageRows(node: UiNode, cx: PaintContext, label: string): ImageRows | undefined {
+	return pictureRows(node.props() as TspImageProps, cx, { label });
 }
 
 /** The rows of image `node` at the context's size (`label`: its fallback text, styled). */
 export function paintImage(node: UiNode, cx: PaintContext, label = imageLabel(node, cx)): Block {
-	return paintPicture(node.props() as TspImageProps, cx, label);
+	return { rows: imageRows(node, cx, label)?.rows ?? [truncate(label, cx.width)] };
 }
 
 /** An openable transcript image. Its local link lives in text cells under the raster. */
@@ -115,11 +129,13 @@ export function paintOpenableImage(node: UiNode, cx: PaintContext, label: string
 		placeholders.set(node, cached);
 	}
 	const { renderer } = cached;
-	const rows = pictureRows(node.props() as TspImageProps, cx, label, (columns, height) =>
-		renderer.render(columns, height, cx.hyperlinks ? opening.uri : undefined, {
-			fallbackColor: text => `\x1b[2m${cx.theme.fg("dim", text)}\x1b[22m`,
-		}),
-	);
+	const rows = pictureRows(node.props() as TspImageProps, cx, {
+		label,
+		underlay: (columns, height) =>
+			renderer.render(columns, height, cx.hyperlinks ? opening.uri : undefined, {
+				fallbackColor: text => `\x1b[2m${cx.theme.fg("dim", text)}\x1b[22m`,
+			}),
+	});
 	return { rows: rows?.rows ?? [truncate(label, cx.width)] };
 }
 

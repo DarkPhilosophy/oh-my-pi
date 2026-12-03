@@ -3,29 +3,27 @@
  * display toggle, a background job's frames; the composer's Stop and mode
  * chip; the todo reminder's place in `main`) and as terminal rows draw them.
  */
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
-import * as path from "node:path";
+import { describe, expect, it, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { type AssistantMessage, Effort } from "@oh-my-pi/pi-ai";
+import type { TranscriptEvent } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { cfgComposerTokenRate, cfgStatusLineCompactThinkingLevel } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgHideThinkingBlock } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { STTController, type SttState, type SttTarget } from "@oh-my-pi/pi-coding-agent/stt";
 import { cfgSttEnabled } from "@oh-my-pi/pi-coding-agent/stt/settings";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import { todoReminderBlock } from "../../src/modes/controllers/event-blocks";
-import { initTheme } from "../../src/ui/theme/service";
-import { createModeTerminal, type ModeTerminal } from "../helpers/mode-terminal";
+
 import { nativeShell } from "../helpers/native-shell";
+import { useModeHarness } from "../helpers/tcodingagen19";
+import { createModeTerminal } from "../helpers/mode-terminal";
 
 const USAGE = {
 	input: 0,
@@ -42,61 +40,38 @@ function parentOf(node: { readonly id: string; readonly parent: string | null })
 	return node.parent;
 }
 
+const message: AssistantMessage = {
+	role: "assistant",
+	content: [
+		{ type: "thinking", thinking: "Considering the request carefully." },
+		{ type: "text", text: "Answer after thinking." },
+	],
+	api: "anthropic-messages",
+	provider: "anthropic",
+	model: "claude-sonnet-4-5",
+	stopReason: "stop",
+	usage: USAGE,
+	timestamp: 10,
+};
+
+const reminder: TranscriptEvent = {
+	type: "todo_reminder",
+	todos: [{ content: "Add tests", status: "in_progress" }],
+	attempt: 1,
+	maxAttempts: 3,
+};
+
 describe("turn states", () => {
-	let tempDir: TempDir;
-	let authStorage: AuthStorage;
-	let session: AgentSession;
-	let mode: InteractiveMode;
-	let term: ModeTerminal;
-
-	beforeAll(() => {
-		initTheme();
-	});
-
-	beforeEach(async () => {
-		resetSettingsForTest();
-		tempDir = TempDir.createSync("@pi-turn-states-");
-		await Settings.init({ inMemory: true, cwd: tempDir.path() });
-		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		const modelRegistry = new ModelRegistry(authStorage);
-		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 to exist in registry");
-		session = new AgentSession({
-			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
-			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
-			settings: Settings.isolated(),
-			modelRegistry,
-		});
-		term = createModeTerminal({ columns: 120, rows: 32 });
-		mode = new InteractiveMode(session, "test", () => {}, undefined, undefined, new EventBus(), term.frame);
-	});
-
-	afterEach(async () => {
-		vi.restoreAllMocks();
-		mode?.stop();
-		await mode?.shell.stop();
-		term?.dispose();
-		await session?.dispose();
-		authStorage?.close();
-		tempDir?.removeSync();
-		resetSettingsForTest();
+	const harness = useModeHarness({
+		eventBus: true,
+		setToolUIContext: () => { },
+		terminal: { columns: 120, rows: 32 },
+		setup: ({ authStorage }) => authStorage.keys.setRuntime("anthropic", "test-key"),
 	});
 
 	it("hides and shows a finished reply’s thinking when thinking visibility changes", async () => {
-		const message: AssistantMessage = {
-			role: "assistant",
-			content: [
-				{ type: "thinking", thinking: "Considering the request carefully." },
-				{ type: "text", text: "Answer after thinking." },
-			],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			stopReason: "stop",
-			usage: USAGE,
-			timestamp: 10,
-		};
+		const { mode } = harness;
+
 		mode.noteDisplayableThinkingContent(message);
 		mode.presentAssistant(message);
 		await using ui = await nativeShell(mode.shell);
@@ -110,7 +85,30 @@ describe("turn states", () => {
 		expect(kinds()).toEqual(["section", "md"]);
 	});
 
+	it("hides thinking from the first reply when the setting is on at startup", async () => {
+		const { session, mode: original } = harness;
+		original.stop();
+		await original.shell.stop();
+		harness.term.dispose();
+		session.setThinkingLevel(Effort.High);
+		cfgHideThinkingBlock.override(session.settings, true);
+		const term = createModeTerminal({ columns: 120, rows: 32 });
+		const mode = new InteractiveMode(session, "test", () => { }, undefined, undefined, new EventBus(), term.frame);
+		try {
+			mode.presentAssistant(message);
+			await using ui = await nativeShell(mode.shell);
+			const reply = parentOf(ui.node("md"));
+			expect(ui.get(reply).c.map(child => ui.get(child).k)).toEqual(["md"]);
+			expect(ui.node("md").p.text).toBe("Answer after thinking.");
+		} finally {
+			mode.stop();
+			await mode.shell.stop();
+			term.dispose();
+		}
+	});
+
 	it("keeps filling a returned background card with its job’s frames", async () => {
+		const { mode } = harness;
 		const card = mode.presentToolCall({
 			name: "bash",
 			args: { command: "sleep 30" },
@@ -130,21 +128,19 @@ describe("turn states", () => {
 	});
 
 	it("sends the todo reminder as a checklist of its own in main, hidden with tool activity", async () => {
-		mode.present(() =>
-			todoReminderBlock([{ content: "Add tests", status: "in_progress" }], 1, 3, () => !mode.hideToolActivity),
-		);
+		const { mode } = harness;
+		mode.presentEvent(() => reminder);
 		await using ui = await nativeShell(mode.shell);
 		const checklist = ui.node("checklist");
 		expect(parentOf(checklist).endsWith("main")).toBe(true);
 		expect(checklist.p).toMatchObject({ mode: "reminder", note: "reminder 1/3", role: "omp.notice.todo" });
-		mode.hideToolActivity = true;
+		mode.toolActivity = "hidden";
 		expect(ui.node("checklist").p.hidden).toBe(true);
 	});
 
 	it("keeps the todo reminder box’s filled padding rows in terminal rows", () => {
-		const block = mode.present(() =>
-			todoReminderBlock([{ content: "Add tests", status: "in_progress" }], 1, 3, () => true),
-		);
+		const { mode } = harness;
+		const block = mode.presentEvent(() => reminder);
 		const rows = paintNode(staticEnvironment(loadThemeSync("dark"), { now: 0 }), block.node, 60).rows;
 		// A filled row above the header and one below the list; the blank row above the box is the separator's.
 		expect(rows.map(row => stripEscapes(row).trim())).toEqual([
@@ -158,6 +154,7 @@ describe("turn states", () => {
 	});
 
 	it("offers Send again once a stopped submission has returned", async () => {
+		const { mode } = harness;
 		await using ui = await nativeShell(mode.shell);
 		const input = mode.startPendingSubmission({ text: "stop me" });
 		expect(ui.node("text", "stop").p.text).toBe("Stop");
@@ -167,7 +164,24 @@ describe("turn states", () => {
 		expect(() => ui.node("text", "stop")).toThrow();
 	});
 
+	it("clears the optimistic loading animation when prompt returns without a model turn", async () => {
+		const { mode, session } = harness;
+		vi.spyOn(session, "prompt").mockResolvedValue(true);
+		vi.spyOn(mode, "addMessageToChat").mockReturnValue([]);
+		const input = mode.startPendingSubmission({ text: "/extension-no-turn" });
+		expect(mode.working).toBe("turn");
+		expect(mode.optimisticUserMessageSignature).toBe("/extension-no-turn\u00000");
+
+		await submitInteractiveInput(mode, session, input);
+
+		expect(mode.working).toBeUndefined();
+		expect(mode.optimisticUserMessageSignature).toBeUndefined();
+		expect(mode.locallySubmittedUserSignatures.has("/extension-no-turn\u00000")).toBe(false);
+		expect(mode.hud.status.row()).toBeUndefined();
+	});
+
 	it("names a `?` draft’s mode on the composer and leads it with the btw chip", async () => {
+		const { mode } = harness;
 		await using ui = await nativeShell(mode.shell);
 		mode.composer.setText("? what is this");
 		mode.isBtwMode = true;
@@ -188,6 +202,7 @@ describe("turn states", () => {
 	});
 
 	it("labels a draft that would skip a mounted ask, without marking commands as skips", async () => {
+		const { mode } = harness;
 		await using ui = await nativeShell(mode.shell, { features: ["edit", "send"] });
 		await mode.init({ suppressWelcomeIntro: true });
 		await mode.initHooksAndCustomTools();
@@ -226,6 +241,7 @@ describe("turn states", () => {
 	});
 
 	it("keeps excluded Bash and recorded Python drafts distinct, with the original code beneath the sigil chip", async () => {
+		const { mode } = harness;
 		await using ui = await nativeShell(mode.shell);
 		mode.composer.setText("  !! ultrathink ls");
 		mode.isBashMode = true;
@@ -245,6 +261,7 @@ describe("turn states", () => {
 	});
 
 	it("shows the native agent lineage above the draft and uses its advertised ancestor and main actions", async () => {
+		const { mode, session, tempDir } = harness;
 		await using ui = await nativeShell(mode.shell, { features: ["edit", "send"] });
 		await mode.init({ suppressWelcomeIntro: true });
 		const registry = AgentRegistry.global();
@@ -282,7 +299,7 @@ describe("turn states", () => {
 			expect(input().p.placeholder).toBe("What are we cooking?");
 			expect(await session.sessionManager.setSessionName("Fix login", "user")).toBe(true);
 			mode.updateEditorBorderColor();
-			expect(input().p.placeholder).toEqual([{ t: "“Fix login”", s: "em" }]);
+			expect(input().p.placeholder).toEqual([{ t: "Fix login", s: "em" }]);
 			await mode.focusAgentSession(leafId);
 			const header = ui.node("row", "focus");
 			const line = ui.node("row", "line");
@@ -292,7 +309,7 @@ describe("turn states", () => {
 			expect(ui.node("text", "agent").p.text).toBe(leafId);
 			expect(input().p.placeholder).toBe(`Message ${leafId}`);
 			expect(ui.node("text", `crumb:${rootId}`).p.actions).toEqual({ click: `focus:${rootId}` });
-			mode.composer.setPredictions({ choices: () => ["run the tests"], shown: () => {}, accepted: () => {} });
+			mode.composer.setPredictions({ choices: () => ["run the tests"], shown: () => { }, accepted: () => { } });
 			expect(input().p).toMatchObject({ ghost: "run the tests" });
 			expect(input().p.placeholder).toBeUndefined();
 			ui.type("run");
@@ -308,7 +325,7 @@ describe("turn states", () => {
 			ui.click("row", "exit");
 			await routing.mock.results.at(-1)?.value;
 			expect(mode.viewSession).toBe(session);
-			expect(input().p.placeholder).toEqual([{ t: "“Fix login”", s: "em" }]);
+			expect(input().p.placeholder).toEqual([{ t: "Fix login", s: "em" }]);
 			expect(ui.children(ui.get(parentOf(line))).some(node => node.p.role === "omp.composer.focus")).toBe(false);
 		} finally {
 			await mode.unfocusSession();
@@ -320,6 +337,7 @@ describe("turn states", () => {
 	});
 
 	it("updates only the native rate readout while generation samples change, then removes it on reset", async () => {
+		const { mode, session } = harness;
 		cfgStatusLineCompactThinkingLevel.override(session.settings, false);
 		mode.statusLine.reloadSettings();
 		session.setThinkingLevel(Effort.High);
@@ -351,6 +369,7 @@ describe("turn states", () => {
 	});
 
 	it("keeps the native mic cancellable during startup and holds dictated words as a draft until Send", async () => {
+		const { mode, term, session } = harness;
 		await using ui = await nativeShell(mode.shell, { features: ["edit", "send"] });
 		await mode.init({ suppressWelcomeIntro: true });
 		const input = ui.node("editor", "input").id;
@@ -367,7 +386,7 @@ describe("turn states", () => {
 		let target: SttTarget | undefined;
 		const start = vi
 			.spyOn(STTController.prototype, "start")
-			.mockImplementation(async function (this: STTController, draft, options) {
+			.mockImplementation(async function(this: STTController, draft, options) {
 				Object.defineProperty(this, "state", { configurable: true, get: () => state });
 				expect(options.manualSubmit).toBe(true);
 				target = draft;
@@ -443,6 +462,7 @@ describe("turn states", () => {
 	});
 
 	it("keeps a native queued draft on the typed line and marks the actual queue list items", async () => {
+		const { mode } = harness;
 		await using ui = await nativeShell(mode.shell, { features: ["edit", "send"] });
 		await mode.init({ suppressWelcomeIntro: true });
 		const input = () => ui.node("editor", "input");
@@ -471,6 +491,7 @@ describe("turn states", () => {
 	});
 
 	it("expands the terminal queue via its own binding and gives plain Up to the queue only at a blank draft", async () => {
+		const { mode, term, session } = harness;
 		await mode.init({ suppressWelcomeIntro: true });
 		const queued = Array.from({ length: 10 }, (_, index) => `queued line ${index + 1}`).join("\n");
 		session.agent.steer({ role: "user", content: queued, timestamp: Date.now() });

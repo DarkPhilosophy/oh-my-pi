@@ -1,4 +1,5 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
+import { expect, test } from "bun:test";
 import { signal, type UiEvent } from "@oh-my-pi/pi-tui";
 import { CORPUS_NOW } from "@oh-my-pi/pi-tui/testing/corpus";
 import {
@@ -6,7 +7,31 @@ import {
 	type HookSelectorOptionInput,
 	type HookSelectorProps,
 } from "../../../../src/ui/overlays/pickers/hook-selector";
+import { withPainted } from "../../../helpers/codingagen-11";
 import { type Driver, pickerSuite } from "./harness";
+
+function asciiRows(props: Partial<HookSelectorProps> & Pick<HookSelectorProps, "options">, width = 50): string[] {
+	return withPainted(
+		() => <HookSelector title="Choose" onSelect={() => {}} onCancel={() => {}} {...props} />,
+		paint => paint(width),
+		{ ascii: true },
+	);
+}
+const rowWith = (rows: string[], text: string) => rows.find(row => row.includes(text));
+
+test.each([
+	[undefined, "> Read", "  Search"],
+	["radio", "(o) Read", "( ) Search"],
+	["checkbox", "[x] Read", "[ ] Search"],
+] as const)("ASCII %s markers distinguish selection and checked state", (selectionMarker, read, search) => {
+	const rows = asciiRows({
+		options: ["Read", "Search"],
+		...(selectionMarker && { selectionMarker, checkedIndices: [0] }),
+	});
+	expect(rowWith(rows, "Read")).toContain(read);
+	expect(rowWith(rows, "Search")).toContain(search);
+	expect(rowWith(rows, "Search")).not.toContain("> Search");
+});
 
 const DESCRIBED: HookSelectorOptionInput[] = [
 	{ label: "1. **Approve** the plan", description: "Run it as written, with `bash` and _edits_." },
@@ -28,6 +53,11 @@ const SLIDER = {
 	index: 1,
 	onChange: () => {},
 };
+
+test("the hook slider uses the ASCII powerline caps and separator", () => {
+	const rows = asciiRows({ options: ["Yes", "No"], slider: { ...SLIDER, index: 0 } }, 70);
+	expect(rowWith(rows, "fast")).toContain("< fast >  balanced > smart");
+});
 
 type Variant = [title: string, options: HookSelectorOptionInput[], opts?: Partial<HookSelectorProps>];
 const VARIANTS: Record<string, Variant> = {

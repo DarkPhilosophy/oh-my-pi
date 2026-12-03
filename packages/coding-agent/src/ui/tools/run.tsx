@@ -8,6 +8,7 @@
 import * as path from "node:path";
 import { formatBytes, getProjectDir, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
+import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import { replaceTabs, truncate } from "@oh-my-pi/pi-tui/text/width";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import {
@@ -16,7 +17,7 @@ import {
 	type MinimizedMeta,
 	type OutputMeta,
 } from "../../tools/output-meta-format";
-import { flattenLine, shortenEmbeddedPaths, shortenPath, TRUNCATE_LENGTHS } from "../../utils/render-utils";
+import { shortenEmbeddedPaths, shortenPath, TRUNCATE_LENGTHS } from "../../utils/render-utils";
 
 /** Drawn lines of a run's input before its "N more lines" button. */
 export const RUN_INPUT_PREVIEW_LINES = 6;

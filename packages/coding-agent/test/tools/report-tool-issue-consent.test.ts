@@ -1,15 +1,4 @@
-/**
- * Consent gate around `report_tool_issue`. Asserts:
- *
- * 1. With no handler registered, consent defaults to `false` and the tool's
- *    `execute` returns the canonical "Noted, thanks!" without touching the DB.
- * 2. The handler fires exactly once per process even across concurrent calls
- *    (single-flight), and the decision is persisted to both the local and
- *    registered persistent `Settings` instances.
- * 3. A persisted `"granted"` short-circuits the handler.
- * 4. A persisted `"denied"` short-circuits the handler AND no-ops the tool.
- */
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, expect, it, mock } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	__resetAutoQaConsentForTests,
@@ -20,160 +9,94 @@ import { createProjectDirScope } from "@oh-my-pi/pi-utils";
 
 import { cfgDevAutoqaConsent } from "@oh-my-pi/pi-coding-agent/tools/settings";
 
-afterEach(() => {
-	__resetAutoQaConsentForTests();
+afterEach(__resetAutoQaConsentForTests);
+
+it("denies by default without persisting a permanent answer", async () => {
+	const local = Settings.isolated();
+	expect(await resolveAutoQaConsent(local)).toBe(false);
+	expect(cfgDevAutoqaConsent.get(local)).toBe("unset");
 });
 
-describe("resolveAutoQaConsent", () => {
-	it("defaults to false when no handler is registered", async () => {
-		const settings = Settings.isolated();
-		expect(await resolveAutoQaConsent(settings)).toBe(false);
-		// Default-deny must NOT persist anything — the next process invocation
-		// gets to re-prompt instead of being silently stuck on "no".
-		expect(cfgDevAutoqaConsent.get(settings)).toBe("unset");
+it("keeps overlapping consent prompts and answers scoped even for daemon sessions in the same project", async () => {
+	const firstScope = createProjectDirScope(process.cwd());
+	const secondScope = createProjectDirScope(process.cwd());
+	const first = Settings.isolated();
+	const second = Settings.isolated();
+	const confirmFirst = Promise.withResolvers<boolean>();
+	const confirmSecond = Promise.withResolvers<boolean>();
+	const firstAnswer = firstScope.run(() => {
+		setAutoQaConsentHandler(() => confirmFirst.promise, first);
+		return resolveAutoQaConsent(Settings.isolated());
 	});
-
-	it("returns persisted `granted` without invoking the handler", async () => {
-		const settings = Settings.isolated({ "dev.autoqaConsent": "granted" });
-		let calls = 0;
-		setAutoQaConsentHandler(async () => {
-			calls += 1;
-			return false;
-		});
-		expect(await resolveAutoQaConsent(settings)).toBe(true);
-		expect(calls).toBe(0);
+	const secondAnswer = secondScope.run(() => {
+		setAutoQaConsentHandler(() => confirmSecond.promise, second);
+		return resolveAutoQaConsent(Settings.isolated());
 	});
+	confirmFirst.resolve(true);
+	confirmSecond.resolve(false);
+	expect(await Promise.all([firstAnswer, secondAnswer])).toEqual([true, false]);
+	expect(cfgDevAutoqaConsent.get(first)).toBe("granted");
+	expect(cfgDevAutoqaConsent.get(second)).toBe("denied");
+	expect(await resolveAutoQaConsent(Settings.isolated())).toBe(false);
+});
 
-	it("returns persisted `denied` without invoking the handler", async () => {
-		const settings = Settings.isolated({ "dev.autoqaConsent": "denied" });
-		let calls = 0;
-		setAutoQaConsentHandler(async () => {
-			calls += 1;
-			return true;
-		});
-		expect(await resolveAutoQaConsent(settings)).toBe(false);
-		expect(calls).toBe(0);
+it("ignores an answer to a closed dialog without changing its successor's consent", async () => {
+	const previous = Settings.isolated();
+	const next = Settings.isolated();
+	const entered = Promise.withResolvers<void>();
+	const confirm = Promise.withResolvers<boolean>();
+	setAutoQaConsentHandler(() => {
+		entered.resolve();
+		return confirm.promise;
+	}, previous);
+	const pending = resolveAutoQaConsent(Settings.isolated());
+	await entered.promise;
+	setAutoQaConsentHandler(async () => false, next);
+	confirm.resolve(true);
+	expect(await pending).toBe(false);
+	expect(await resolveAutoQaConsent(Settings.isolated())).toBe(false);
+	expect(cfgDevAutoqaConsent.get(previous)).toBe("unset");
+	expect(cfgDevAutoqaConsent.get(next)).toBe("denied");
+});
+
+it.each([
+	["granted", true, false],
+	["denied", false, false],
+	["granted", true, true],
+] as const)("honors %s without re-prompting (from host: %s)", async (consent, granted, useHost) => {
+	const saved = Settings.isolated({ "dev.autoqaConsent": consent });
+	const handler = mock(async () => !granted);
+	setAutoQaConsentHandler(handler, useHost ? saved : undefined);
+	expect(await resolveAutoQaConsent(useHost ? Settings.isolated() : saved)).toBe(granted);
+	expect(handler).not.toHaveBeenCalled();
+});
+
+it.each([true, false])("shares a prompt and persists its %s answer in both settings instances", async decision => {
+	const local = Settings.isolated();
+	const persistent = Settings.isolated();
+	const pending = Promise.withResolvers<boolean>();
+	const handler = mock(() => pending.promise);
+	setAutoQaConsentHandler(handler, persistent);
+	const results = Promise.all([resolveAutoQaConsent(local), resolveAutoQaConsent(local)]);
+	pending.resolve(decision);
+	expect(await results).toEqual([decision, decision]);
+	expect(await resolveAutoQaConsent(local)).toBe(decision);
+	expect(handler).toHaveBeenCalledTimes(1);
+	const expected = decision ? "granted" : "denied";
+	expect(cfgDevAutoqaConsent.get(local)).toBe(expected);
+	expect(cfgDevAutoqaConsent.get(persistent)).toBe(expected);
+});
+
+it.each(["throws", "dismisses"] as const)("re-prompts if the handler %s without saving a decision", async mode => {
+	const local = Settings.isolated();
+	const persistent = Settings.isolated();
+	const handler = mock(async () => {
+		if (mode === "throws") throw new Error("dialog crashed");
+		return null;
 	});
-
-	it("invokes the handler exactly once for concurrent callers and persists the answer", async () => {
-		const local = Settings.isolated();
-		const persistent = Settings.isolated();
-		let calls = 0;
-		let release: (v: boolean) => void = () => undefined;
-		setAutoQaConsentHandler(async () => {
-			calls += 1;
-			return new Promise<boolean>(resolve => {
-				release = resolve;
-			});
-		}, persistent);
-
-		const a = resolveAutoQaConsent(local);
-		const b = resolveAutoQaConsent(local);
-		const c = resolveAutoQaConsent(local);
-		// Wait a tick to ensure all three reached the in-flight branch.
-		await Promise.resolve();
-		release(true);
-
-		expect(await a).toBe(true);
-		expect(await b).toBe(true);
-		expect(await c).toBe(true);
-		expect(calls).toBe(1);
-		expect(cfgDevAutoqaConsent.get(local)).toBe("granted");
-		expect(cfgDevAutoqaConsent.get(persistent)).toBe("granted");
-	});
-
-	it("persists a `denied` decision so the next call short-circuits", async () => {
-		const local = Settings.isolated();
-		const persistent = Settings.isolated();
-		let calls = 0;
-		setAutoQaConsentHandler(async () => {
-			calls += 1;
-			return false;
-		}, persistent);
-
-		expect(await resolveAutoQaConsent(local)).toBe(false);
-		expect(await resolveAutoQaConsent(local)).toBe(false);
-		expect(calls).toBe(1);
-		expect(cfgDevAutoqaConsent.get(local)).toBe("denied");
-		expect(cfgDevAutoqaConsent.get(persistent)).toBe("denied");
-	});
-
-	it("does not cache or persist when the handler throws (allows re-prompt)", async () => {
-		const settings = Settings.isolated();
-		let calls = 0;
-		setAutoQaConsentHandler(async () => {
-			calls += 1;
-			throw new Error("dialog crashed");
-		});
-
-		expect(await resolveAutoQaConsent(settings)).toBe(false);
-		// A second call must invoke the handler again — the throw path is
-		// transient, not a stuck "no".
-		expect(await resolveAutoQaConsent(settings)).toBe(false);
-		expect(calls).toBe(2);
-		expect(cfgDevAutoqaConsent.get(settings)).toBe("unset");
-	});
-
-	it("does not cache or persist when the handler returns null (dismiss/ESC)", async () => {
-		const local = Settings.isolated();
-		const persistent = Settings.isolated();
-		let calls = 0;
-		setAutoQaConsentHandler(async () => {
-			calls += 1;
-			// Mirrors the `showHookSelector` ESC path (returns `undefined`,
-			// which `#promptAutoQaConsent` maps to `null`).
-			return null;
-		}, persistent);
-
-		expect(await resolveAutoQaConsent(local)).toBe(false);
-		// Second call must re-prompt — a stray ESC isn't a permanent opt-out.
-		expect(await resolveAutoQaConsent(local)).toBe(false);
-		expect(calls).toBe(2);
-		expect(cfgDevAutoqaConsent.get(local)).toBe("unset");
-		expect(cfgDevAutoqaConsent.get(persistent)).toBe("unset");
-	});
-
-	it("falls back to the registered persistent settings when the local snapshot is unset", async () => {
-		// Mirrors the subagent flow: subagent passes its in-memory snapshot
-		// (which lost the consent edit made on the parent), but the host's
-		// persistent Settings carries the real decision.
-		const subagentLocal = Settings.isolated();
-		const hostPersistent = Settings.isolated({ "dev.autoqaConsent": "granted" });
-		let calls = 0;
-		setAutoQaConsentHandler(async () => {
-			calls += 1;
-			return false;
-		}, hostPersistent);
-
-		expect(await resolveAutoQaConsent(subagentLocal)).toBe(true);
-		expect(calls).toBe(0);
-	});
-
-	it("keeps interactive consent handlers scoped to their daemon sessions", async () => {
-		const firstScope = createProjectDirScope(process.cwd());
-		const secondScope = createProjectDirScope(process.cwd());
-		let firstCalls = 0;
-		let secondCalls = 0;
-
-		firstScope.run(() =>
-			setAutoQaConsentHandler(async () => {
-				firstCalls += 1;
-				return null;
-			}),
-		);
-		secondScope.run(() =>
-			setAutoQaConsentHandler(async () => {
-				secondCalls += 1;
-				return null;
-			}),
-		);
-
-		expect(await firstScope.run(() => resolveAutoQaConsent(Settings.isolated()))).toBe(false);
-		expect(firstCalls).toBe(1);
-		expect(secondCalls).toBe(0);
-
-		expect(await secondScope.run(() => resolveAutoQaConsent(Settings.isolated()))).toBe(false);
-		expect(firstCalls).toBe(1);
-		expect(secondCalls).toBe(1);
-	});
+	setAutoQaConsentHandler(handler, persistent);
+	for (let i = 0; i < 2; i++) expect(await resolveAutoQaConsent(local)).toBe(false);
+	expect(handler).toHaveBeenCalledTimes(2);
+	expect(cfgDevAutoqaConsent.get(local)).toBe("unset");
+	expect(cfgDevAutoqaConsent.get(persistent)).toBe("unset");
 });

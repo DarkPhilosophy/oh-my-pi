@@ -1,9 +1,5 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-/**
- * The Codex quota celebration: a weekly usage reset arrived early, or saved
- * resets were banked. Natively a centered card (sparkles, a shimmering title,
- * what happened, Close); the terminal draws a short-lived fireworks toast.
- */
+/** The Codex quota celebration: a native card and a short-lived terminal fireworks toast. */
 import { type JSXNode, onCleanup } from "@oh-my-pi/pi-tui";
 import type { CodexResetFireworksEvent } from "../../../modes/view-model/overlays/codex-reset-fireworks";
 import "../../styles/panels/codex-reset-fireworks";
@@ -24,8 +20,7 @@ export interface CodexResetFireworksProps {
 	onClose(): void;
 }
 
-/** Title and line of an event. */
-export function fireworksText(event: CodexResetFireworksEvent): { title: string; line: string } {
+function fireworksText(event: CodexResetFireworksEvent): { title: string; line: string } {
 	if (event.kind === "unscheduled-weekly-reset") return { title: "OpenAI reset", line: "Weekly usage cleared early" };
 	const banked = event.added === 1 ? "New reset banked" : `${event.added} resets banked`;
 	return { title: "Saved reset", line: `${banked} · ${event.available} available` };

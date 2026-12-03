@@ -1,10 +1,9 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, describe, expect, it } from "bun:test";
 import { type Api, type FetchImpl, type Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import * as compatAuth from "@oh-my-pi/pi-catalog/compat/auth";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -21,7 +20,6 @@ import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
 afterEach(() => {
 	setImageProviderOrder([]);
-	vi.restoreAllMocks();
 });
 
 const generatedImagePaths: string[] = [];
@@ -80,7 +78,7 @@ function createContext(options: {
 		settings: options.settings,
 		isIdle: () => true,
 		hasQueuedMessages: () => false,
-		abort: () => {},
+		abort: () => { },
 	};
 }
 
@@ -130,7 +128,29 @@ describe("imageGenTool catalog routing", () => {
 		collectPaths(result);
 		expect(urls).toEqual([`${carrier.baseUrl}/responses`]);
 		expect(result.details?.provider).toBe("openai");
-		expect(result.details?.images?.[0]?.data).toBe(WEBP_DATA);
+		expect(result.content.find(part => part.type === "image")?.data).toBe(WEBP_DATA);
+	});
+
+	it("tries the request provider before the compatibility order and configured role", async () => {
+		const openai = catalogModel("openai", "ordered-image", "openai-images");
+		const deepinfra = catalogModel("deepinfra", "role-image", "openai-images");
+		const gemini = catalogModel("google", "requested-image", "google-generative-ai");
+		const urls: string[] = [];
+		const ctx = createContext({
+			models: [openai, deepinfra, gemini],
+			settings: Settings.isolated({ modelRoles: { image: "deepinfra/role-image" } }),
+			fetch: async (input, _init) => {
+				urls.push(input.toString());
+				return Response.json({
+					candidates: [{ content: { parts: [{ inlineData: { data: PNG_DATA, mimeType: "image/png" } }] } }],
+				});
+			},
+		});
+		setImageProviderOrder(["openai"]);
+		const result = await imageGenTool.execute("request-provider", { subject: "a cat", provider: "gemini" }, undefined, ctx);
+		collectPaths(result);
+		expect(urls).toEqual([`${gemini.baseUrl}/models/${gemini.id}:generateContent`]);
+		expect(result.details?.model).toBe("requested-image");
 	});
 	it("registers without resolving credentials", async () => {
 		const registry = createRegistry([]);
@@ -318,8 +338,8 @@ describe("imageGenTool catalog routing", () => {
 			"https://deepinfra.example/v1/images/edits",
 			"https://deepinfra.example/v1/images/generations",
 		]);
-		expect(bodies[0]).toMatchObject({ model: "flux-selected", input_references: [{ type: "image_url" }] });
-		expect(bodies[1]).toMatchObject({ model: "flux-selected", input_references: [{ type: "image_url" }] });
+		const edit = { model: "flux-selected", images: [{ image_url: `data:image/png;base64,${PNG_DATA}` }] };
+		expect(bodies).toEqual([expect.objectContaining(edit), expect.objectContaining(edit)]);
 	});
 
 	it("uses OpenRouter native images with edit references and response media types", async () => {
@@ -375,36 +395,21 @@ describe("imageGenTool catalog routing", () => {
 		expect(result.details?.model).toBe("gemini-selected-image");
 	});
 
-	it("falls back to the selected Antigravity id when discovery advertises no image model", async () => {
-		// The login is paused, but the image transport must still handle a usable credential.
-		vi.spyOn(compatAuth, "providerDisabledReason").mockReturnValue(undefined);
-		const model = catalogModel("google-antigravity", "gemini-selected-image", "google-gemini-cli");
-		const requestBodies: Array<Record<string, unknown>> = [];
-		const fetchMock: FetchImpl = async (input, init) => {
-			const url = input.toString();
-			if (url.endsWith("/v1internal:fetchAvailableModels")) {
-				return new Response(JSON.stringify({ imageGenerationModelIds: [] }), { status: 200 });
-			}
-			requestBodies.push(JSON.parse(String(init?.body)));
-			return new Response(
-				`data: ${JSON.stringify({ response: { candidates: [{ content: { role: "model", parts: [{ inlineData: { data: PNG_DATA, mimeType: "image/png" } }] } }] } })}\n\n`,
-				{ status: 200, headers: { "content-type": "text/event-stream" } },
-			);
-		};
-		const credentials = JSON.stringify({ token: "antigravity-token", projectId: "catalog-project" });
-		const settings = Settings.isolated({ modelRoles: { image: "google-antigravity/gemini-selected-image" } });
+	it("does not contact the retired Antigravity transport for a legacy image model", async () => {
+		const model = catalogModel("google-antigravity", "legacy-image", "google-gemini-cli" as Api);
+		let called = false;
 		const ctx = createContext({
 			models: [model],
-			settings,
-			fetch: fetchMock,
-			credentials: { "google-antigravity": credentials },
+			settings: Settings.isolated({ modelRoles: { image: "google-antigravity/legacy-image" } }),
+			fetch: async () => {
+				called = true;
+				return imageResponse();
+			},
 		});
-
-		const result = await imageGenTool.execute("antigravity", { subject: "fallback id" }, undefined, ctx);
-		collectPaths(result);
-
-		expect(requestBodies[0]).toMatchObject({ model: "gemini-selected-image", project: "catalog-project" });
-		expect(result.details?.model).toBe("gemini-selected-image");
+		await expect(imageGenTool.execute("retired", { subject: "legacy" }, undefined, ctx)).rejects.toThrow(
+			"unsupported google-gemini-cli",
+		);
+		expect(called).toBe(false);
 	});
 
 	it("uses a same-provider hosted chat carrier and places the selected OpenAI image id on the tool", async () => {

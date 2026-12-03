@@ -7,9 +7,10 @@
  * clicked, else whatever the run writes right now.
  */
 import type { PipeStreamInfo, PipeStreams } from "@oh-my-pi/pi-natives";
+import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import { formatBytes, sanitizeText, truncate } from "@oh-my-pi/pi-utils";
 import type { ShellTrace, ShellVizPresentation } from "@oh-my-pi/pi-wire";
-import { flattenLine, shortenEmbeddedPaths, shortenPath } from "../utils/render-utils";
+import { shortenEmbeddedPaths, shortenPath } from "../utils/render-utils";
 
 /** Id of the run's own output among its sources; streams keep their {@link ShellStream.id}. */
 const OWN_OUTPUT = "out";
@@ -23,10 +24,7 @@ const STREAM_TAIL_BYTES = 64 * 1024;
 /** Longest step label: the command text a pinned step without a stream is named by. */
 const STEP_LABEL_CHARS = 48;
 
-/**
- * A place a run's command writes that is not its own output: a pipe between
- * two of its stages, or a file it redirects into.
- */
+/** A place a run's command writes besides its own output: a pipe between two stages, or a redirect target file. */
 export interface ShellStream {
 	/** Stable within the run (`pipe:1`, `file:2`, see {@link shellStreamId}). */
 	readonly id: string;
@@ -39,7 +37,6 @@ export interface ShellStream {
 	readonly node?: string;
 	/** Bytes written so far; a file's size. */
 	readonly bytes: number;
-	/** Whether more may arrive. */
 	readonly open: boolean;
 	/** Milliseconds since the UNIX epoch of its last write (a pipe's open time before any; 0 when unknown). */
 	readonly modified: number;
@@ -52,7 +49,6 @@ export function shellStreamId(info: PipeStreamInfo): string {
 	return `${info.file ? "file" : "pipe"}:${info.id}`;
 }
 
-/** The newest text of stream `id` from its first whole line on; undefined for binary data. */
 function streamTail(streams: PipeStreams, id: number, total: number): string | undefined {
 	const chunk = streams.read(id, Math.max(0, total - STREAM_TAIL_BYTES));
 	if (!chunk) return "";
@@ -107,23 +103,17 @@ export interface ShellStepSource {
 
 /** The source a {@link ShellSteps} view shows now. */
 export interface ShellStepView {
-	/** {@link OWN_OUTPUT}, a stream id, or `step:<node>` for a step's slice of the own output. */
+	/** {@link OWN_OUTPUT}, a stream id, or `step:<node>` for a step's own output slice. */
 	readonly id: string;
-	/** Its name: a source's {@link ShellStepSource.label}, or a step's command text. */
 	readonly label: string;
-	/** What it is: a stream's {@link ShellStepSource.detail}; for a step's slice, that it is the step's own output. */
 	readonly note?: string;
-	/** The shown stream. */
 	readonly stream?: ShellStream;
-	/** Its text; undefined for a stream of binary data. */
+	/** Undefined for a stream of binary data. */
 	readonly text: string | undefined;
-	/** More may arrive. */
 	readonly open: boolean;
-	/** It was written within {@link FLOW_WINDOW_MS}. */
 	readonly flowing: boolean;
-	/** The user chose it (a step or a menu entry); otherwise the view follows the run. */
 	readonly pinned: boolean;
-	/** Execution nodes of the presentation that write it: the step the command highlights. */
+	/** Execution nodes of the presentation that write the shown source. */
 	readonly focus: readonly string[];
 	/** The run's own output, then each stream, labelled. */
 	readonly sources: readonly ShellStepSource[];

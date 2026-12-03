@@ -1,124 +1,52 @@
-import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
-import { type AuthCredentialStore, AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
+import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
-import { removeWithRetries } from "../../utils/src/temp";
+import { diskAuthFixture, oauthCredential } from "./helpers/uai1";
 
 const PROVIDER = "unit-oauth-identity";
 
 describe("AuthStorage.oauth.identity", () => {
-	let tempDir = "";
-	let store: AuthCredentialStore | null = null;
-	let authStorage: AuthStorage | null = null;
-
-	beforeEach(async () => {
-		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-ai-auth-identity-"));
-		store = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
-		authStorage = new AuthStorage(store);
-	});
-
-	afterEach(async () => {
-		vi.restoreAllMocks();
-		store?.close();
-		store = null;
-		authStorage = null;
-		if (tempDir) {
-			await removeWithRetries(tempDir);
-			tempDir = "";
-		}
-	});
+	const fixture = diskAuthFixture();
+	afterEach(() => vi.restoreAllMocks());
 
 	test("returns undefined without OAuth credentials", () => {
-		if (!authStorage) throw new Error("test setup failed");
-		expect(authStorage.oauth.identity(PROVIDER)).toBeUndefined();
+		expect(fixture.auth.oauth.identity(PROVIDER)).toBeUndefined();
 	});
 
 	test("carries accountId, email, and projectId from the active credential", async () => {
-		if (!authStorage) throw new Error("test setup failed");
-		await authStorage.credentials.set(PROVIDER, [
-			{
-				type: "oauth",
-				access: "access-a",
-				refresh: "refresh-a",
-				expires: Date.now() + 60 * 60_000,
+		await fixture.auth.credentials.set(PROVIDER, [
+			oauthCredential("a", {
 				accountId: "acc-a",
 				email: "a@example.com",
 				projectId: "gcp-project-a",
-			},
+			}),
 		]);
-		const identity = authStorage.oauth.identity(PROVIDER);
-		// accountId/email/projectId remain the primary identity surface.
-		expect(identity?.accountId).toBe("acc-a");
-		expect(identity?.email).toBe("a@example.com");
-		expect(identity?.projectId).toBe("gcp-project-a");
-		// Stable DB row id is also exposed for cache-key fallbacks.
-		expect(typeof identity?.credentialId).toBe("number");
+		expect(fixture.auth.oauth.identity(PROVIDER)).toEqual({
+			accountId: "acc-a",
+			email: "a@example.com",
+			projectId: "gcp-project-a",
+			credentialId: fixture.auth.oauth.accounts(PROVIDER)[0]!.credentialId,
+		});
 	});
 
-	test("returns credentialId-only identity when OAuth has no account fields", async () => {
-		if (!authStorage) throw new Error("test setup failed");
-		await authStorage.credentials.set(PROVIDER, [
-			{
-				type: "oauth",
-				access: "access-a",
-				refresh: "refresh-a",
-				expires: Date.now() + 60 * 60_000,
-			},
-		]);
-		const identity = authStorage.oauth.identity(PROVIDER);
-		// GitLab Duo-style OAuth often lacks accountId/email; the stable row id
-		// must still produce a non-colliding identity for discovery caches.
-		expect(identity).toBeDefined();
-		expect(typeof identity?.credentialId).toBe("number");
-		expect(identity?.accountId).toBeUndefined();
-		expect(identity?.email).toBeUndefined();
-		expect(identity?.projectId).toBeUndefined();
-	});
-
-	test("drops empty-string account fields but keeps credentialId", async () => {
-		if (!authStorage) throw new Error("test setup failed");
-		await authStorage.credentials.set(PROVIDER, [
-			{
-				type: "oauth",
-				access: "access-a",
-				refresh: "refresh-a",
-				expires: Date.now() + 60 * 60_000,
+	test("omits empty account fields but retains the stable cache identity", async () => {
+		await fixture.auth.credentials.set(PROVIDER, [
+			oauthCredential("a", {
 				accountId: "",
 				email: "",
-			},
+			}),
 		]);
-		const identity = authStorage.oauth.identity(PROVIDER);
-		expect(identity).toBeDefined();
-		expect(typeof identity?.credentialId).toBe("number");
-		expect(identity?.accountId).toBeUndefined();
-		expect(identity?.email).toBeUndefined();
+		expect(fixture.auth.oauth.identity(PROVIDER)).toEqual({
+			credentialId: fixture.auth.oauth.accounts(PROVIDER)[0]!.credentialId,
+		});
 	});
 
-	test("distinct identity-less OAuth credentials get distinct credentialIds", async () => {
-		if (!authStorage) throw new Error("test setup failed");
-		const storage = authStorage;
-		await storage.credentials.set(PROVIDER, [
-			{
-				type: "oauth",
-				access: "access-a",
-				refresh: "refresh-a",
-				expires: Date.now() + 60 * 60_000,
-			},
-			{
-				type: "oauth",
-				access: "access-b",
-				refresh: "refresh-b",
-				expires: Date.now() + 60 * 60_000,
-			},
-		]);
+	test("distinct identity-less OAuth sessions use different persisted credential ids", async () => {
+		const storage = fixture.auth;
+		await storage.credentials.set(PROVIDER, [oauthCredential("a"), oauthCredential("b")]);
 		vi.spyOn(oauthUtils, "getOAuthApiKey").mockImplementation(async (provider, credentials) => {
 			const credential = credentials[provider];
-			if (!credential) return null;
-			return { newCredentials: credential, apiKey: credential.access };
+			return credential ? { newCredentials: credential, apiKey: credential.access } : null;
 		});
-
 		// Pin each session to a different credential so both identity lookups are live.
 		const sessionA = "session-identity-a";
 		const sessionB = "session-identity-b";
@@ -129,37 +57,27 @@ describe("AuthStorage.oauth.identity", () => {
 		const keyB = await storage.keys.get(PROVIDER, sessionB);
 		expect(keyB).not.toBe(keyA);
 
-		const identityA = storage.oauth.identity(PROVIDER, sessionA);
-		const identityB = storage.oauth.identity(PROVIDER, sessionB);
-		// Cache keys must differ when accountId/email are absent; credentialId is the differentiator.
-		expect(typeof identityA?.credentialId).toBe("number");
-		expect(typeof identityB?.credentialId).toBe("number");
-		expect(identityA?.credentialId).not.toBe(identityB?.credentialId);
-		expect(identityA?.accountId).toBeUndefined();
-		expect(identityB?.accountId).toBeUndefined();
+		for (const [session, access] of [[sessionA, keyA], [sessionB, keyB]] as const) {
+			const row = storage.credentials.list(PROVIDER).find(
+				entry => entry.credential.type === "oauth" && entry.credential.access === access,
+			);
+			expect(row).toBeDefined();
+			expect(storage.oauth.identity(PROVIDER, session)).toEqual({ credentialId: row!.id });
+		}
 	});
 
 	test("follows the session-sticky credential across rotation", async () => {
-		if (!authStorage) throw new Error("test setup failed");
-		const storage = authStorage;
+		const storage = fixture.auth;
 		const sessionId = "session-identity-test";
 		await storage.credentials.set(PROVIDER, [
-			{
-				type: "oauth",
-				access: "access-a",
-				refresh: "refresh-a",
-				expires: Date.now() + 60 * 60_000,
+			oauthCredential("a", {
 				accountId: "acc-a",
 				email: "a@example.com",
-			},
-			{
-				type: "oauth",
-				access: "access-b",
-				refresh: "refresh-b",
-				expires: Date.now() + 60 * 60_000,
+			}),
+			oauthCredential("b", {
 				accountId: "acc-b",
 				email: "b@example.com",
-			},
+			}),
 		]);
 		vi.spyOn(oauthUtils, "getOAuthApiKey").mockImplementation(async (provider, credentials) => {
 			const credential = credentials[provider];
@@ -182,54 +100,40 @@ describe("AuthStorage.oauth.identity", () => {
 	});
 
 	test("config override suppresses OAuth identity attribution", async () => {
-		if (!authStorage) throw new Error("test setup failed");
-		await authStorage.credentials.set(PROVIDER, [
-			{
-				type: "oauth",
-				access: "access-a",
-				refresh: "refresh-a",
-				expires: Date.now() + 60 * 60_000,
+		await fixture.auth.credentials.set(PROVIDER, [
+			oauthCredential("a", {
 				accountId: "acc-a",
 				email: "a@example.com",
-			},
+			}),
 		]);
-		expect(authStorage.oauth.identity(PROVIDER)?.accountId).toBe("acc-a");
+		expect(fixture.auth.oauth.identity(PROVIDER)?.accountId).toBe("acc-a");
 
-		authStorage.keys.setConfig(PROVIDER, "gateway-bearer");
+		fixture.auth.keys.setConfig(PROVIDER, "gateway-bearer");
 		// With an explicit bearer in play the session is not using OAuth, so no
 		// account may be reported as "in use".
-		expect(authStorage.oauth.identity(PROVIDER)).toBeUndefined();
+		expect(fixture.auth.oauth.identity(PROVIDER)).toBeUndefined();
 	});
 
 	test("removes one stored OAuth credential without clearing sibling accounts", async () => {
-		if (!authStorage) throw new Error("test setup failed");
-		await authStorage.credentials.set(PROVIDER, [
-			{
-				type: "oauth",
-				access: "access-a",
-				refresh: "refresh-a",
-				expires: Date.now() + 60 * 60_000,
+		await fixture.auth.credentials.set(PROVIDER, [
+			oauthCredential("a", {
 				accountId: "acc-a",
 				email: "a@example.com",
-			},
-			{
-				type: "oauth",
-				access: "access-b",
-				refresh: "refresh-b",
-				expires: Date.now() + 60 * 60_000,
+			}),
+			oauthCredential("b", {
 				accountId: "acc-b",
 				email: "b@example.com",
-			},
+			}),
 		]);
-		const before = authStorage.credentials.list(PROVIDER);
+		const before = fixture.auth.credentials.list(PROVIDER);
 		const target = before.find(row => row.credential.type === "oauth" && row.credential.accountId === "acc-a");
 		if (!target) throw new Error("missing target credential");
 
-		const removed = await authStorage.credentials.removeById(PROVIDER, target.id);
+		const removed = await fixture.auth.credentials.removeById(PROVIDER, target.id);
 
 		expect(removed).toBe(true);
-		const after = authStorage.credentials.list(PROVIDER);
+		const after = fixture.auth.credentials.list(PROVIDER);
 		expect(after.map(row => (row.credential.type === "oauth" ? row.credential.accountId : ""))).toEqual(["acc-b"]);
-		expect(await authStorage.credentials.removeById(PROVIDER, target.id)).toBe(false);
+		expect(await fixture.auth.credentials.removeById(PROVIDER, target.id)).toBe(false);
 	});
 });

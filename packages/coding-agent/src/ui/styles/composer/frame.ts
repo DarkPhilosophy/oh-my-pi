@@ -12,6 +12,7 @@
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, type Cell, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { sgrPair } from "@oh-my-pi/pi-tui/text/ansi";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -32,20 +33,14 @@ export type ComposerTerm = {
 	readonly borderFaint?: boolean;
 	/** Dim every cell. */
 	readonly faint?: boolean;
+	/** Move the box bottom border to its own row while the hardware cursor is active (macOS IME preedit). */
+	readonly imeSafeCursor?: boolean;
 };
-
-const MARK = "\u0000";
-
-/** The escapes `styled` wraps around its text. */
-function sgrPair(styled: string): [string, string] {
-	const at = styled.indexOf(MARK);
-	return at === -1 ? ["", ""] : [styled.slice(0, at), styled.slice(at + 1)];
-}
 
 /** Background and text color over `text`, reopened after the resets inside it. */
 export function composerSurface(theme: Theme, text: string): string {
-	const [bg] = sgrPair(theme.bg("userMessageBg", MARK));
-	const [fg] = sgrPair(theme.fgResolved("text", MARK));
+	const [bg] = sgrPair(inner => theme.bg("userMessageBg", inner));
+	const [fg] = sgrPair(inner => theme.fgResolved("text", inner));
 	const body = text.replace(/\x1b\[(0|39|49)?m/g, reset =>
 		reset === "\x1b[39m" ? `${reset}${fg}` : reset === "\x1b[49m" ? `${reset}${bg}` : `${reset}${bg}${fg}`,
 	);
@@ -113,21 +108,28 @@ function paintComposer(node: UiNode, cx: PaintContext, search?: { field: UiNode;
 	if (top !== undefined) rows.push(top);
 	let cursor: Cell | undefined;
 	const fieldRows = block.rows.length > 0 ? block.rows : [""];
+	const imeSafeCursorTail = term.imeSafeCursor === true && shape.sideBorders;
 	for (let i = 0; i < fieldRows.length; i++) {
 		const text = fieldRows[i]!;
 		const width = visibleWidth(text);
-		if (block.cursor?.row === i) cursor = { row: rows.length, col: side + gutterWidth + block.cursor.col };
-		rows.push(
-			...shape.row({
-				...chrome,
-				text,
-				pad: " ".repeat(Math.max(0, contentWidth - width)),
-				gutter: i === 0 ? gutter : " ".repeat(gutterWidth),
-				first: i === 0,
-				last: i === fieldRows.length - 1,
-				overflow: Math.max(0, width - contentWidth),
-			}),
-		);
+		const rendered = shape.row({
+			...chrome,
+			text,
+			pad: " ".repeat(Math.max(0, contentWidth - width)),
+			gutter: i === 0 ? gutter : " ".repeat(gutterWidth),
+			first: i === 0,
+			last: i === fieldRows.length - 1,
+			imeSafeCursorTail: i === fieldRows.length - 1 && imeSafeCursorTail,
+			overflow: Math.max(0, width - contentWidth),
+		});
+		const textFirst = Array.isArray(rendered);
+		if (block.cursor?.row === i) {
+			cursor = {
+				row: rows.length + (textFirst ? 0 : rendered.textRow),
+				col: side + gutterWidth + block.cursor.col,
+			};
+		}
+		rows.push(...(textFirst ? rendered : rendered.rows));
 	}
 	const bottom = shape.bottom?.(chrome);
 	if (bottom !== undefined) rows.push(bottom);
@@ -135,36 +137,36 @@ function paintComposer(node: UiNode, cx: PaintContext, search?: { field: UiNode;
 	if (search) {
 		const card = cx.paint(search.picker, cx.width);
 		return {
-			rows,
+			rows: term.faint ? rows.map(faint) : rows,
 			cursor,
 			popup: {
 				...card,
 				col: 0,
 				start: padding,
 				end: rows.length,
-				fit: max => cx.paint(search.picker, cx.width, max),
+				fit: { node: search.picker, width: cx.width },
 			},
 		};
 	}
 
-	const completion = node.children().find(child => child.kind === "overlay");
+	const completion = node.children().find(child => {
+		if (child.kind === "overlay") return true;
+		if (child.kind !== "picker") return false;
+		const props = child.props();
+		return "modal" in props && props.modal === false;
+	});
 	const popupTerm = (completion?.props() as { term?: PopupTerm } | undefined)?.term;
 	const contextual = popupTerm?.reference;
 	const width = contextual ? Math.min(cx.width, referenceCardWidth(contextual)) : cx.width;
-	const suggestions = completion && (popupTerm?.floating !== true || cursor) ? cx.paint(completion, width).rows : [];
+	const card = completion && (popupTerm?.floating !== true || cursor) ? cx.paint(completion, width) : undefined;
+	const suggestions = card?.rows ?? [];
 	let popup: Block["popup"];
-	if (completion && suggestions.length > 0) {
+	if (completion && card && suggestions.length > 0) {
 		if (popupTerm?.floating && cursor) {
 			const col = contextual
 				? Math.max(0, Math.min(cursor.col - visibleWidth(contextual.token), cx.width - width))
 				: 0;
-			popup = {
-				rows: suggestions,
-				col,
-				start: 0,
-				end: rows.length,
-				fit: max => cx.paint(completion, width, max),
-			};
+			popup = { ...card, col, start: 0, end: rows.length, fit: { node: completion, width } };
 		} else {
 			rows.push(...suggestions);
 		}

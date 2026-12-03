@@ -5,6 +5,7 @@
 import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { keyLabel } from "../../keys/hints";
 import { termOf } from "./common";
 
 interface FireworksTerm {
@@ -17,8 +18,9 @@ interface FireworksTerm {
 
 /** Frame length of the animation. */
 const FRAME_MS = 80;
-/** Rows the title and message take. */
-const BANNER_ROWS = 2;
+const BANNER_MAX = 62;
+const BANNER_ROWS = 3;
+const TOAST_MAX_ROWS = 12;
 
 /** A small deterministic hash: the same cell and frame always draw the same. */
 function hash(a: number, b: number, c = 0): number {
@@ -79,16 +81,40 @@ function sky(theme: Theme, width: number, height: number, frame: number): string
 
 defineRolePainter("col", "omp.fireworks", (node, cx): Block => {
 	const theme = cx.theme;
-	const { rows: screen = 36, startedAt, title = "", line = "" } = termOf<FireworksTerm>(node);
-	const height = Math.max(0, Math.min(12, Math.floor(screen * 0.7)) - 2);
+	const term = termOf<FireworksTerm>(node);
+	const screen = cx.height ?? term.rows ?? 36;
+	const height = Math.min(TOAST_MAX_ROWS, screen, Math.max(2, Math.floor(screen * 0.33)));
+	if (height <= 0 || cx.width <= 0) return { rows: [] };
+	const dismiss = `${term.line ?? ""} · ${keyLabel(theme, "escape")} to return`;
+	if (height < BANNER_ROWS || cx.width < 5) {
+		const center = (text: string, color: string): string => {
+			const shown = truncate(text, cx.width);
+			return `${" ".repeat(Math.floor((cx.width - visibleWidth(shown)) / 2))}${theme.fg(color, shown)}`;
+		};
+		const line = center(dismiss, "mdLink");
+		return { rows: height >= 2 ? [center((term.title ?? "").toUpperCase(), "warning"), line] : [line] };
+	}
 	const frame =
-		cx.reduceMotion || startedAt === undefined ? 0 : Math.max(0, Math.floor((cx.now() - startedAt) / FRAME_MS));
-	const rows = sky(theme, cx.width, Math.max(0, height - BANNER_ROWS), frame);
-	const center = (text: string, color: string) => {
-		const shown = truncate(text, cx.width);
-		return `${" ".repeat(Math.floor((cx.width - visibleWidth(shown)) / 2))}${theme.fg(color, shown)}`;
-	};
-	if (height >= 2) rows.push(center(title.toUpperCase(), "warning"));
-	if (height >= 1) rows.push(center(`${line} · ⎋ to dismiss`, "mdLink"));
+		height === BANNER_ROWS || cx.reduceMotion || term.startedAt === undefined
+			? 0
+			: Math.max(0, Math.floor((cx.now() - term.startedAt) / FRAME_MS));
+	const rows = sky(theme, cx.width, height - BANNER_ROWS, frame);
+	const box = theme.symbols.box;
+	const width = Math.min(cx.width, BANNER_MAX);
+	const lead = " ".repeat(Math.floor((cx.width - width) / 2));
+	const inner = Math.max(0, width - 2);
+	const title = ` ${[...(term.title ?? "").toUpperCase()].join(" ").replace(/ {3}/g, "   ")} `;
+	const shownTitle = truncate(title, inner, "");
+	const fill = inner - visibleWidth(shownTitle);
+	const edge = (text: string) => theme.fg("thinkingXhigh", text);
+	rows.push(
+		`${lead}${edge(`${box.topLeft}${box.horizontal.repeat(Math.floor(fill / 2))}`)}${theme.fg("warning", shownTitle)}${edge(`${box.horizontal.repeat(Math.ceil(fill / 2))}${box.topRight}`)}`,
+	);
+	const line = truncate(dismiss, inner, "");
+	const pad = inner - visibleWidth(line);
+	rows.push(
+		`${lead}${edge(`${box.vertical}${" ".repeat(Math.floor(pad / 2))}`)}${theme.fg("mdLink", line)}${edge(`${" ".repeat(Math.ceil(pad / 2))}${box.vertical}`)}`,
+	);
+	rows.push(`${lead}${edge(`${box.bottomLeft}${box.horizontal.repeat(inner)}${box.bottomRight}`)}`);
 	return { rows };
 });

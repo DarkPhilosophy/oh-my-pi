@@ -1,6 +1,7 @@
 import type { UsageReport } from "@oh-my-pi/pi-ai";
-import { getSegmenter, replaceTabs } from "../../../utils/text-width";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
+import { replaceTabs } from "../../../utils/text-width";
 
 export const MASK_STARS = "***";
 
@@ -71,7 +72,7 @@ export function maskAccountLabel(label: AccountLabel, enabled: boolean, maskOrga
 	let visible = "";
 	let count = 0;
 	let lastStart = 0;
-	for (const { segment } of getSegmenter().segment(identity.slice(0, identityEnd))) {
+	for (const { segment } of segmentGraphemes(identity.slice(0, identityEnd))) {
 		count++;
 		if (count > 3) break;
 		lastStart = visible.length;
@@ -159,9 +160,9 @@ export function createUsageTextMasker(
 	const values = [...identities].filter(Boolean).sort((a, b) => b.length - a.length);
 	const expression = values.length
 		? new RegExp(
-				`(?<![\\p{L}\\p{N}_@.-])(?:${values.map(value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?![\\p{L}\\p{N}_@.-])`,
-				"gu",
-			)
+			`(?<![\\p{L}\\p{N}_@.-])(?:${values.map(value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?![\\p{L}\\p{N}_@.-])`,
+			"gu",
+		)
 		: undefined;
 	const maskIdentity = (identity: string): string => {
 		const organizations = organizationAliases.get(normalizeUsageAccountLabel(identity).replace(/\s+/g, " ").trim());

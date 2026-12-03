@@ -13,43 +13,10 @@
  * ```
  */
 import { createTerminalDriver, type ProcessTerminalDriver, type TerminalDriverOptions } from "../driver";
+import { Emitter, MemoryStdin } from "./memory-terminal";
 
-type Listener = (...args: never[]) => void;
-
-class Emitter {
-	readonly #listeners = new Map<string, Set<Listener>>();
-	on(event: string, listener: Listener): this {
-		let set = this.#listeners.get(event);
-		if (!set) {
-			set = new Set();
-			this.#listeners.set(event, set);
-		}
-		set.add(listener);
-		return this;
-	}
-	off(event: string, listener: Listener): this {
-		this.#listeners.get(event)?.delete(listener);
-		return this;
-	}
-	emit(event: string, ...args: unknown[]): void {
-		for (const listener of this.#listeners.get(event) ?? []) (listener as (...values: unknown[]) => void)(...args);
-	}
-}
-
-class MemoryStdin extends Emitter {
-	readonly isTTY = true;
-	isRaw = false;
-	setRawMode(mode: boolean): this {
-		this.isRaw = mode;
-		return this;
-	}
-	resume(): this {
-		return this;
-	}
-	pause(): this {
-		return this;
-	}
-}
+/** The emoji width probe: a cursor report on each side of a U+FE0F sample. */
+const EMOJI_PROBE = "\x1b[6n\u2714\uFE0F\x1b[6n";
 
 class MemoryStdout extends Emitter {
 	columns = 80;
@@ -74,8 +41,9 @@ export interface ProcessDriverTest {
 /**
  * Start a {@link ProcessTerminalDriver} on in-memory streams, answering its
  * startup probes with a bare DA1 each (preceded by `replies`, which may be
- * computed from the probes written so far) and its cursor query with the home
- * position. Defaults: empty env, darwin, no ConPTY, no tmux.
+ * computed from the probes written so far), the emoji width probe (if sent)
+ * with a two-cell advance, and its cursor query with the home position.
+ * Defaults: empty env, darwin, no ConPTY, no tmux.
  */
 export async function startProcessDriver(
 	options: ProcessDriverTestOptions = {},
@@ -95,18 +63,22 @@ export async function startProcessDriver(
 		events: new Emitter(),
 	});
 	const feed = (data: string): void => stdin.emit("data", Buffer.from(data));
-	const start = async (replies: string | ((probes: string) => string)): Promise<void> => {
+	const start = async (): Promise<void> => {
 		const from = output.length;
 		const started = driver.start();
-		const answers = typeof replies === "string" ? replies : replies(output.slice(from).join(""));
+		const probes = output.slice(from).join("");
+		const answers = typeof replies === "string" ? replies : replies(probes);
 		feed(`${answers}\x1b[?62c\x1b[?62c\x1b[?62c`);
-		for (let turn = 0; !output.slice(from).some(chunk => chunk.includes("\x1b[6n")); turn++) {
+		const emojiProbe = output.slice(from).some(chunk => chunk.includes(EMOJI_PROBE));
+		if (emojiProbe) feed("\x1b[1;1R\x1b[1;3R\x1b[?62c");
+		const expectedQueries = emojiProbe ? 3 : 1;
+		for (let turn = 0; output.slice(from).join("").split("\x1b[6n").length - 1 < expectedQueries; turn++) {
 			if (turn > 1000) throw new Error("the driver never queried the cursor position");
 			await Promise.resolve();
 		}
 		feed("\x1b[1;1R");
 		await started;
 	};
-	await start(replies);
-	return { driver, output, raw: () => stdin.isRaw, feed, restart: () => start(replies) };
+	await start();
+	return { driver, output, raw: () => stdin.isRaw, feed, restart: start };
 }

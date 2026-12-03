@@ -280,16 +280,19 @@ function filePreviewRows(
 	const theme = state.cx.theme;
 	const heading = (path: string, index = 0) =>
 		theme.fg("dim", truncate(`── ${headPath(path)}${index > 0 ? ` · +${index} earlier` : ""} ──`, inner));
-	const body = (file: PerFileDiffPreview, budget = Infinity) =>
-		file.error
-			? wrap(theme.fg("error", replaceTabs(sanitizeText(file.error))), inner).slice(-budget)
+	const body = (file: PerFileDiffPreview, budget = Infinity) => {
+		const message = file.error || file.notice;
+		return message
+			? wrap(theme.fg(file.error ? "error" : "dim", replaceTabs(sanitizeText(message))), inner).slice(-budget)
 			: streamRows(state, file.diff ?? "", file.path, inner, budget);
+	};
+	const hasBody = (file: PerFileDiffPreview): boolean => Boolean(file.diff || file.error || file.notice);
 	const rows: string[] = [];
 	for (const file of files) {
-		if (!file.diff && !file.error) continue;
+		if (!hasBody(file)) continue;
 		rows.push(heading(file.path), ...body(file));
 		if (rows.length > room) {
-			const index = files.findLastIndex(file => Boolean(file.diff || file.error));
+			const index = files.findLastIndex(hasBody);
 			const latest = files[index]!;
 			return room <= 1 ? [heading(latest.path, index)] : [heading(latest.path, index), ...body(latest, room - 1)];
 		}
@@ -329,7 +332,7 @@ function headGlyph(state: PaintState, icon: EditCard["icon"]): string {
 	const symbol = (key: string, color: string): string => theme.fg(color, theme.symbols.symbol(key));
 	switch (icon) {
 		case "spin":
-			return state.spinning && !state.cx.reduceMotion ? spinnerGlyph(state.cx) : "";
+			return state.spinning && state.cx.spinnerInterval > 0 ? spinnerGlyph(state.cx) : "";
 		case "pending":
 			return symbol("status.pending", "muted");
 		case "error":
@@ -466,7 +469,7 @@ function paintEdit(node: UiNode, cx: PaintContext, edit: EditTerm, room = Infini
 	const pending = edit.pending ?? 0;
 	if (pending > 0) {
 		const theme = cx.theme;
-		const glyph = state.spinning && !cx.reduceMotion ? `${spinnerGlyph(cx)} ` : "";
+		const glyph = state.spinning && cx.spinnerInterval > 0 ? `${spinnerGlyph(cx)} ` : "";
 		rows.push(
 			truncate(
 				`${glyph}${theme.fg("accent", "Edit")}: ${theme.fg("muted", theme.fg("dim", `${pending} more file${pending > 1 ? "s" : ""} pending…`))}`,

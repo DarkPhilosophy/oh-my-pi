@@ -2,10 +2,9 @@
  * The status bar a fresh session will most likely show, kept in the startup cache so
  * the next launch's first frame draws the real bar before any session exists.
  *
- * The configured default model and its fresh-session tier and thinking level
- * come from settings, not the last live session's overrides. Everything a
- * session fills in later (usage, git, quota, jobs) starts empty. The same
- * status line draws the prediction and the live data that replaces it.
+ * The next session's persisted model configuration and last matching fresh-session context
+ * seed the first frame; usage, git, quota and jobs do not. The live bar replaces this
+ * prediction once the session attaches.
  */
 import * as os from "node:os";
 import type { Model } from "@oh-my-pi/pi-ai";
@@ -41,7 +40,7 @@ export type PredictedStatusFacts = Pick<
 	| "model"
 	| "thinkingLevel"
 	| "autoThinking"
-	| "fastMode"
+	| "fastTier"
 	| "usingSubscription"
 	| "autoCompact"
 	| "compaction"
@@ -87,7 +86,7 @@ export function predictDefaultStatus(session: AgentSession): DefaultStatusPredic
 			thinkingLevel: resolveConfiguredThinkingLevel(model, thinking),
 			autoThinking: thinking === AUTO_THINKING,
 			usingSubscription: modelRegistry.isUsingSubscription(model),
-			fastMode: session.isFastModeConfiguredFor(model),
+			fastTier: session.configuredFastTier(model),
 			autoCompact,
 			...(compaction ? { compaction } : {}),
 		},
@@ -154,6 +153,7 @@ function isModel(value: unknown): value is StatusModel {
 		isString(value.id) &&
 		isBoolean(value.thinking) &&
 		isOptional(value.name, isString) &&
+		isOptional(value.provider, isString) &&
 		isOptional(value.contextWindow, isNumber)
 	);
 }
@@ -181,7 +181,7 @@ function isFacts(value: unknown): value is PredictedStatusFacts {
 		isOptional(value.model, isModel) &&
 		isOptional(value.thinkingLevel, isString) &&
 		isOptional(value.autoThinking, isBoolean) &&
-		isOptional(value.fastMode, isBoolean) &&
+		(value.fastTier === undefined || value.fastTier === "priority" || value.fastTier === "ultrafast") &&
 		isOptional(value.compaction, isCompaction) &&
 		isOptional(value.profile, isString) &&
 		isBoolean(value.usingSubscription) &&

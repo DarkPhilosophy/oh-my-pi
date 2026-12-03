@@ -30,6 +30,8 @@ import {
 	type Signal,
 	type UiEvent,
 } from "@oh-my-pi/pi-tui";
+import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatDuration, sanitizeText, spillUrl } from "@oh-my-pi/pi-utils";
 import type {
 	ShellTrace,
@@ -41,17 +43,13 @@ import type {
 	TspTone,
 } from "@oh-my-pi/pi-wire";
 import { jobDisplayLabel } from "../../../async/job-label";
-import { flattenLine, shortenEmbeddedPaths } from "../../../utils/render-utils";
+import { shortenEmbeddedPaths } from "../../../utils/render-utils";
 import { applyShellVizAction, shellVizEventAction } from "../../apps/shell-visualizer/model";
 import type { JobWidgetView } from "../../../tools/details/job-widget";
 import { ShellSteps, type ShellStepView, type ShellStream } from "../../../tools/shell-steps";
-import {
-	defaultShellVizPreferences,
-	isShellVizNode,
-	readShellPresentation,
-	shellVisualization,
-} from "../../../tools/shell-viz";
-import { buildJobTree, type JobTreeAgent, type JobTreeRow } from "../../../modes/view-model/overlays/job-tree";
+import { defaultShellVizPreferences, isShellVizNode, readShellPresentation, shellVisualization } from "../../../tools/shell-viz";
+import { sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
+import { buildJobTree, type JobTreeAgent, type JobTreeRow, jobTreeGuide } from "../../../modes/view-model/overlays/job-tree";
 import "../../styles/pickers/jobs";
 import type { JobsSheetTerm, JobsTermDetail, JobsTermRow } from "../../styles/pickers/jobs";
 import { JobWidget } from "../../tools/jobs/widget";
@@ -168,7 +166,7 @@ function jobTitle(job: JobsPanelJob): string {
 	return flattenLine(shortenEmbeddedPaths(sanitizeText(jobDisplayLabel(job))));
 }
 
-/** The flattened tree, with the held selection kept where it was. */
+/** The tree in display order and the jobs that can be selected. */
 interface JobsView {
 	readonly tree: readonly JobTreeRow<JobsPanelJob>[];
 	readonly jobs: readonly JobsPanelJob[];
@@ -323,28 +321,27 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 
 	const term = computed((): JobsSheetTerm => {
 		const { now: at } = snapshot();
-		const { tree, running } = view();
+		const { tree, jobs, running } = view();
 		const selected = selectedJob();
-		const termRows = tree.map((row): JobsTermRow => {
-			const { depth, rails, last, parent } = row;
-			const place = { depth, rails, last, parent };
-			if (row.kind === "agent") return { ...place, kind: "agent", label: sanitizeText(row.agent.id) };
-			const { job } = row;
+		const termRows = tree.map((entry): JobsTermRow => {
+			if (entry.kind === "agent")
+				return { kind: "agent", place: entry, label: sanitizeDisplaySingleLine(entry.agent.id) };
+			const { job } = entry;
 			const title = jobTitle(job);
 			return {
-				...place,
 				kind: "job",
+				place: entry,
 				status: job.status,
 				type: job.type,
 				age: formatDuration(jobAge(job, at)),
-				label: job.agentId !== undefined ? `${sanitizeText(job.agentId)}: ${title}` : title,
+				label: job.agentId !== undefined ? `${sanitizeDisplaySingleLine(job.agentId)}: ${title}` : title,
 			};
 		});
 		return {
 			role: "omp.jobs.sheet",
 			running,
 			rows: termRows,
-			selected: tree.findIndex(row => row.kind === "job" && row.job === selected),
+			selected: selected ? jobs.indexOf(selected) : -1,
 			cancellable: cancellable(),
 			detail: selected ? termDetail(selected, detail(), shown()) : undefined,
 		};
@@ -405,19 +402,7 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 								max={{ lines: 12 }}
 								actions={{ click: "select", dblclick: "activate" }}
 							>
-								{() =>
-									view().tree.map(row =>
-										row.kind === "job" ? (
-											<JobItem job={row.job} depth={row.depth} now={snapshot().now} />
-										) : (
-											<item
-												key={`job-agent-${stableKey(row.agent.id)}`}
-												label={sanitizeText(row.agent.id)}
-												disabled
-											/>
-										),
-									)
-								}
+								{() => view().tree.map(entry => <JobListRow entry={entry} now={snapshot().now} />)}
 							</list>
 						</col>
 						{() => {
@@ -457,14 +442,20 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 	);
 }
 
-function JobItem(props: { job: JobsPanelJob; depth: number; now: number }): JSXNode {
-	const { job, depth } = props;
+function JobListRow(props: { entry: JobTreeRow<JobsPanelJob>; now: number }): JSXNode {
+	const { entry } = props;
+	const guide = jobTreeGuide(entry, currentTheme().symbols);
+	const label: TspSpan[] = [];
+	if (guide) label.push({ t: guide, s: "mono dim" });
+	if (entry.kind === "agent") {
+		label.push({ t: sanitizeDisplaySingleLine(entry.agent.id) });
+		return <text key={`agent-${stableKey(entry.agent.id)}`} role="omp.jobs.group" spans={label} wrap="none" />;
+	}
+	const { job } = entry;
 	const age = formatDuration(jobAge(job, props.now));
 	const title = jobTitle(job);
 	const state = job.status === "completed" ? "done" : job.status;
-	const label: TspSpan[] = [];
-	if (depth > 0) label.push({ t: `${"   ".repeat(depth - 1)}└─ `, s: "mono dim" });
-	if (job.agentId !== undefined) label.push({ t: `${job.agentId} `, s: "strong" }, { t: title });
+	if (job.agentId !== undefined) label.push({ t: `${sanitizeDisplaySingleLine(job.agentId)} `, s: "strong" }, { t: title });
 	else label.push({ t: title, s: "mono" });
 	const tooltip = [
 		title,
@@ -596,17 +587,17 @@ function JobOutput(props: { shown: ShellStepView; running: boolean }): JSXNode {
 	const menu: TspMenuProps | undefined =
 		shown.sources.length > 1
 			? {
-					text: shown.label,
-					trigger: "quiet",
-					align: "start",
-					items: shown.sources.map(entry => ({
-						id: `${SOURCE_ACT}${entry.id}`,
-						label: entry.label,
-						...(entry.detail ? { detail: entry.detail } : {}),
-						radio: "source",
-						checked: entry.id === shown.id,
-					})),
-				}
+				text: shown.label,
+				trigger: "quiet",
+				align: "start",
+				items: shown.sources.map(entry => ({
+					id: `${SOURCE_ACT}${entry.id}`,
+					label: entry.label,
+					...(entry.detail ? { detail: entry.detail } : {}),
+					radio: "source",
+					checked: entry.id === shown.id,
+				})),
+			}
 			: undefined;
 	const note =
 		shown.text === undefined

@@ -3,20 +3,24 @@
  * native spans, icon and tone, plus its terminal look ({@link SegLook}) —
  * or nothing while it has nothing to show.
  */
-import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
-import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { presetSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
-import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import { pathToFileURL } from "node:url";
+import type { SymbolSet } from "@oh-my-pi/pi-tui/theme/contract";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
+import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import type { StatusLineSegmentId } from "../../config/status-line-schema";
 import { STATUS_LINE_PRESETS } from "../../modes/view-model/status-line/presets";
 import type { StatusLineSegmentOptions, StatusLineSettings } from "../../modes/view-model/status-line/types";
 import { sanitizeStatusText } from "../../modes/view-model/chrome/shared";
 import { advisorReviewLabel } from "./advisor";
+import { truncateToWidth } from "../../utils/text-width";
+import type { SessionSpend } from "../../session/session-entries";
+import { sessionSpend, spendSinceFork } from "../../session/session-spend";
 import type { StatusFacts } from "./facts";
 import {
 	billingSummary,
 	clampStart,
+	compactionMark,
 	contextColor,
 	contextLevel,
 	contextTone,
@@ -71,17 +75,10 @@ interface SegInput {
 	readonly compactThinking: boolean;
 	/** Seed of the session accent; undefined when it is off or the session is unnamed. */
 	readonly accent: string | undefined;
-	/** The active symbol preset is the Nerd Font one. */
-	readonly nerd: boolean;
+	readonly symbols: SymbolSet;
 }
 
-/** Glyphs native spans embed, from the active preset (a native terminal draws their Nerd Font runs as `icon` spans). */
-const UNICODE = presetSymbols("unicode");
-const NERD = presetSymbols("nerd");
-const ASCII = presetSymbols("ascii");
-const glyph = (input: SegInput, key: string): string => (input.nerd ? NERD : UNICODE)[key] ?? "";
-const advisorGlyphs = (input: SegInput) =>
-	input.nerd ? NERD : currentTheme().symbols.preset === "ascii" ? ASCII : UNICODE;
+const glyph = (input: SegInput, key: string): string => input.symbols.symbol(key);
 
 const span = (t: string, s?: string): TspSpan => (s ? { t, s } : { t });
 
@@ -111,15 +108,14 @@ export function thinkingWord(facts: StatusFacts): string | undefined {
 	return facts.thinkingLevel ?? "off";
 }
 
-/** Look pieces of the thinking display (`◒ high`, `⦸ off`, `⟳ auto`); empty when hidden. */
+/** Look pieces of the thinking display (`◒ high`, `⦸ off`, `⟳ auto`, `⟳ high`); empty when hidden. */
 function thinkingPieces(facts: StatusFacts, s: string): [] | [IconPiece, ...TextPiece[]] {
 	if (!facts.model?.thinking) return [];
 	if (facts.autoThinking) {
-		const resolved = facts.autoResolvedLevel;
-		if (resolved) return [{ icon: `thinking.${resolved}`, else: resolved, s, space: "none" }];
+		// Keep the auto indicator on a resolved level so it reads differently from a pinned one.
 		return [
 			{ icon: "thinking.autoPending", s },
-			{ t: "auto", s },
+			{ t: facts.autoResolvedLevel ?? "auto", s },
 		];
 	}
 	const level = facts.thinkingLevel ?? "off";
@@ -131,9 +127,22 @@ function thinkingPieces(facts: StatusFacts, s: string): [] | [IconPiece, ...Text
 	return [{ icon: `thinking.${level}`, else: level, s, space: "none" }];
 }
 
-function modelName(facts: StatusFacts): string {
-	const name = facts.model?.name || facts.model?.id || "no-model";
-	return name.startsWith("Claude ") ? name.slice(7) : name;
+/**
+ * `id` and `full` show the selector instead of the display name; `showProvider` prefixes the provider;
+ * `maxLength` cuts the end with `…`.
+ */
+function modelLabel(facts: StatusFacts, options: StatusLineSegmentOptions["model"] = {}): string {
+	const model = facts.model;
+	const id = model?.id || "no-model";
+	const raw = model?.name || id;
+	const name = raw.startsWith("Claude ") ? raw.slice(7) : raw;
+	let label = name;
+	if (options.display === "id") label = id;
+	else if (options.display === "full") label = name !== id ? `${id} (${name})` : id;
+	if (options.showProvider && model?.provider) label = `${model.provider}/${label}`;
+	// Ids and providers can come from custom configs; keep the bar on one row.
+	label = sanitizeStatusText(label);
+	return options.maxLength !== undefined ? truncateToWidth(label, options.maxLength) : label;
 }
 
 const ADVISOR_COLORS = {
@@ -148,8 +157,7 @@ const ADVISOR_COLORS = {
 function appendAdvisorRoster(input: SegInput, spans: TspSpan[], pieces: LookPiece[]): void {
 	const advisors = input.facts.advisors;
 	if (!advisors?.length) return;
-	const glyphs = advisorGlyphs(input);
-	const eyes = input.nerd && glyphs["icon.advisor"] && glyphs["icon.advisorClosed"];
+	const eyes = input.symbols.preset === "nerd" && glyph(input, "icon.advisor") && glyph(input, "icon.advisorClosed");
 	if (!eyes) {
 		const status = advisors.some(a => a.status === "error")
 			? "error"
@@ -161,8 +169,8 @@ function appendAdvisorRoster(input: SegInput, spans: TspSpan[], pieces: LookPiec
 		const color = ADVISOR_COLORS[status];
 		const icon = advisors.every(a => a.yielded) ? ["advisorClosed", "advisor"] : ["advisor"];
 		pieces.push({ icon, s: color, space: "before" });
-		const glyph = glyphs[`icon.${icon[0]}`] || glyphs["icon.advisor"];
-		if (glyph) spans.push(span(` ${glyph}`, color));
+		const badge = input.symbols.symbol(`icon.${icon[0]}`) || glyph(input, "icon.advisor");
+		if (badge) spans.push(span(` ${badge}`, color));
 	}
 	spans.push(span(" (", "dim"));
 	pieces.push({ t: " (", s: "dim" });
@@ -179,7 +187,7 @@ function appendAdvisorRoster(input: SegInput, spans: TspSpan[], pieces: LookPiec
 					? "advisor.idle"
 					: "advisor.failed";
 		const color = eyes && running && !open ? "dim" : ADVISOR_COLORS[advisor.status];
-		spans.push(span(`${index ? " " : ""}${glyphs[icon] ?? ""}`, color));
+		spans.push(span(`${index ? " " : ""}${glyph(input, icon)}`, color));
 		pieces.push({ icon, s: color, space: index ? "before" : "none" });
 	}
 	if (advisors.length > 4) {
@@ -204,8 +212,8 @@ function piSeg(input: SegInput): SegView {
 			"warning",
 		);
 	}
+	const profile = input.options.pi?.showProfile !== false && facts.profile ? sanitizeStatusText(facts.profile) : "";
 	const working = facts.turnStartedAt !== undefined;
-	const profile = input.options.pi?.showProfile === false ? undefined : facts.profile;
 	const piece: LookPiece = {
 		brand: working ? facts.turnStartedAt! : null,
 		s: working ? lookAccent(input, "accent") : "dim",
@@ -233,21 +241,32 @@ function statusSeg(input: SegInput): SegView | null {
 
 function modelSeg(input: SegInput): SegView {
 	const { facts } = input;
-	const name = modelName(facts);
+	const name = modelLabel(facts, input.options.model);
 	const native = nativeAccent(input, "statusLineModel");
 	const look = lookAccent(input, "statusLineModel");
 	const showLevel = input.options.model?.showThinkingLevel !== false;
 	const thinking = showLevel ? thinkingPieces(facts, look) : [];
 	const compact = input.compactThinking && thinking.length > 0;
-	const pieces: LookPiece[] = [
-		thinking.length > 0 && compact ? { ...thinking[0], lead: true, space: "after" } : { icon: "model", s: look },
-		{ t: name, s: look },
-	];
+	const pieces: LookPiece[] = [];
+	if (thinking.length > 0 && compact) {
+		const resolved = facts.autoThinking ? facts.autoResolvedLevel : undefined;
+		pieces.push({ ...thinking[0], lead: true, space: resolved ? "none" : "after" });
+		if (resolved) {
+			pieces.push({
+				icon: resolved === "off" ? "status.disabled" : `thinking.${resolved}`,
+				else: `${resolved} `,
+				lead: true,
+				s: look,
+			});
+		}
+	} else pieces.push({ icon: "model", s: look });
+	pieces.push({ t: name, s: look });
 	const spans: TspSpan[] = [span(name, native)];
 	appendAdvisorRoster(input, spans, pieces);
-	if (facts.fastMode) {
-		pieces.push({ icon: "fast", s: look, space: "before" });
-		spans.push(span(` ${glyph(input, "icon.fast")}`, native));
+	if (facts.fastTier) {
+		const icon = facts.fastTier === "ultrafast" ? "rocket" : "fast";
+		pieces.push({ icon, s: look, space: "before" });
+		spans.push(span(` ${input.symbols.icon(icon)}`, native));
 	}
 	if (!compact && thinking.length > 0) pieces.push({ icon: "sep.dot", s: look, space: "none" }, ...thinking);
 	const level = showLevel ? thinkingWord(facts) : undefined;
@@ -491,25 +510,45 @@ function statSeg(input: SegInput, value: number, icon: string, color: string): S
 	);
 }
 
+/** The session's own spend and its subagent tree's since it was forked, as the cost segment bills them. */
+function spend(facts: SegInput["facts"]): SessionSpend {
+	const { usage } = facts;
+	return spendSinceFork(
+		sessionSpend(usage.cost, usage.subagentCost ?? 0, facts.subagentTreeCost ?? 0, usage.aiu),
+		facts.forkBaseline,
+	);
+}
+
+/**
+ * Everything the session spent, split by billing: `paid` in dollars, `subscription` on a plan
+ * (the session and its subagents bill as the session does, an advisor as itself). Hosts with
+ * little room (Tern's phone) show one total from these rather than the cost segment's text.
+ */
+export function spendTotals(facts: SegInput["facts"]): { paid: number; subscription: number } {
+	const { own, subagents } = spend(facts);
+	const totals = { paid: 0, subscription: 0 };
+	totals[facts.usingSubscription ? "subscription" : "paid"] += own + subagents;
+	const advisor = facts.advisorCost;
+	if (advisor) totals[advisor.usingSubscription ? "subscription" : "paid"] += advisor.cost;
+	return totals;
+}
+
 function costSeg(input: SegInput): SegView | null {
-	const { facts, nerd } = input;
-	const own = Math.max(0, facts.usage.cost - (facts.usage.subagentCost ?? 0));
+	const { facts, symbols } = input;
+	const { own, subagents, aiu } = spend(facts);
 	const text = billingSummary(
 		{
 			cost: own,
-			subagentCost: Math.max(facts.subagentTreeCost ?? 0, facts.usage.subagentCost ?? 0),
+			subagentCost: subagents,
 			usingSubscription: facts.usingSubscription,
 			premiumRequests: facts.usage.premiumRequests,
 			digits: 2,
 			pricingPeriod: facts.pricingPeriod,
 			advisor: facts.advisorCost,
+			aiu,
+			forkBaseline: facts.forkBaseline,
 		},
-		// A Nerd Font draws the billing glyphs; otherwise their text forms.
-		{
-			nerd,
-			subscription: (nerd ? NERD : UNICODE)["icon.subscription"] ?? "",
-			advisor: (nerd ? NERD : UNICODE)["icon.advisor"] ?? "",
-		},
+		symbols,
 	);
 	if (!text) return null;
 	return view(input, [span(text, "statusLineCost")], [{ t: text, s: "statusLineCost" }]);
@@ -563,7 +602,8 @@ function resetSpan(value: number, unit: "m" | "h"): string {
 
 function usageSeg(input: SegInput): SegView | null {
 	const quota = input.facts.quota;
-	if (!quota || (!quota.fiveHour && !quota.daily && !quota.sevenDay && !quota.monthly && !quota.resetCredits)) {
+	const resets = input.options.usage?.showResetCredits === false ? undefined : quota?.resetCredits;
+	if (!quota || (!quota.fiveHour && !quota.daily && !quota.sevenDay && !quota.monthly && !resets)) {
 		return null;
 	}
 	const groups: TspSpan[][] = [];
@@ -581,7 +621,6 @@ function usageSeg(input: SegInput): SegView | null {
 	if (quota.daily) window("1d", quota.daily.percent, quota.daily.resetMinutes, "m", false);
 	if (quota.sevenDay) window("7d", quota.sevenDay.percent, quota.sevenDay.resetHours, "h", false);
 	if (quota.monthly) window("mo", quota.monthly.percent, quota.monthly.resetHours, "h", true);
-	const resets = quota.resetCredits;
 	if (resets) {
 		let text = `✦ ${resets.bankedCount}`;
 		if (resets.redeemableCount !== resets.bankedCount) text += ` (${resets.redeemableCount} usable)`;
@@ -675,29 +714,25 @@ function treeSeg(input: SegInput): SegView | null {
 		...view(
 			input,
 			[span(label, "accent")],
-			[{ icon: "cmd.tree", s: "accent" }, { t: label, s: "accent" }, { t: " " }, { t: "/tree", s: "dim" }],
+			[{ icon: "tree", s: "accent" }, { t: label, s: "accent" }, { t: " " }, { t: "/tree", s: "dim" }],
 			"tree",
 		),
 		title: `Session tree: ${facts.join(", ")}\nOpen /tree to move between branches`,
 	};
 }
 
-/**
- * The view of segment `id`, or null while it shows nothing. `nerd` says
- * whether the active symbol preset is the Nerd Font one (the glyphs native spans embed).
- */
+/** The view of segment `id` in the active theme, or null while it shows nothing. */
 export function segmentView(
 	id: StatusLineSegmentId,
 	facts: StatusFacts,
 	settings: EffectiveStatusSettings,
-	nerd = false,
 ): SegView | null {
 	const input: SegInput = {
 		facts,
 		options: settings.segmentOptions,
 		compactThinking: settings.compactThinkingLevel ?? false,
 		accent: settings.sessionAccent !== false ? facts.sessionName || undefined : undefined,
-		nerd,
+		symbols: currentTheme().symbols,
 	};
 	const usage = facts.usage;
 	switch (id) {
@@ -750,15 +785,17 @@ export function segmentView(
 			const window = facts.context.window;
 			if (!window) return null;
 			const text = formatNumber(window);
-			return view(
-				input,
-				[span(text, "statusLineContext")],
-				[
-					{ icon: "context", s: "statusLineContext" },
-					{ t: text, s: "statusLineContext" },
-				],
-				"context",
-			);
+			const spans = [span(text, "statusLineContext")];
+			const pieces: LookPiece[] = [
+				{ icon: "context", s: "statusLineContext" },
+				{ t: text, s: "statusLineContext" },
+			];
+			const mark = compactionMark(facts.context);
+			if (mark) {
+				spans.push(span(mark, "dim"));
+				pieces.push({ t: mark, s: "dim" });
+			}
+			return view(input, spans, pieces, "context");
 		}
 		case "time_spent": {
 			if (facts.activeMs < 1000) return null;
@@ -774,7 +811,7 @@ export function segmentView(
 			return view(input, [span(text)], [{ icon: "time" }, { t: text }], "time");
 		}
 		case "session": {
-			const text = facts.sessionId?.slice(0, 8) || "new";
+			const text = facts.sessionId?.slice(0, 13) || "new"; // full UUIDv7 timestamp; 8 chars collide for ~65s
 			return view(input, [span(text)], [{ icon: "session" }, { t: text }], "session");
 		}
 		case "hostname": {
@@ -825,7 +862,7 @@ export function segmentView(
 			const reviewing = advisorReviewLabel(facts.advisors);
 			if (reviewing) {
 				const name = sanitizeStatusText(reviewing);
-				const eye = advisorGlyphs(input)["icon.advisorActivity"];
+				const eye = glyph(input, "icon.advisorActivity");
 				return view(
 					input,
 					[span(eye ? `${eye} ${name}` : name, "dim")],

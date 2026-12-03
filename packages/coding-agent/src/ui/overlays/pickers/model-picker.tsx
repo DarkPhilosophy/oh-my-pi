@@ -14,20 +14,25 @@
  */
 import type { Model } from "@oh-my-pi/pi-ai";
 import { batch, computed, effect, type JSXNode, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
-import { keyCaps } from "@oh-my-pi/pi-tui/term/painters/picker";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspPickerLevel, TspPickerScope } from "@oh-my-pi/pi-wire";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { connectedProviderName } from "../../../modes/view-model/chrome/format";
 import type { ScopedModelItem } from "../../../modes/view-model/overlays/model-hub";
 import {
 	buildSessionModelScope,
 	type ModelBrowserItem,
 	type ModelBrowserRegistry,
 	type ModelBrowserSource,
+	measuredPerf,
 	providerMark,
+	type SessionModelScope,
+	sessionModelScopeWork,
 	thinkingDotToken,
+	tieredPerf,
 } from "../../../modes/view-model/overlays/model-browser";
+import { frontierModels, frontierPointIds, frontierPoints } from "../../../modes/view-model/overlays/model-frontier";
 import {
 	type ModelPickerCallbacks,
 	type ModelPickerOptions,
@@ -39,9 +44,11 @@ import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import "../../styles/pickers/model-picker";
 import { segmentPalette } from "../../styles/pickers/model-browser";
 import type { ModelPickerLookTerm } from "../../styles/pickers/model-picker";
+import { END_SLICE, runSlicedWork, type SlicedWork } from "../../../utils/sliced-work";
 import { ModelBrowserState } from "./model-browser-state";
 import { pickerAction } from "./select-sheet";
-import { actionKbd, cancelKbd, confirmKbd } from "../../keys/hints";
+import { formatKeyHint } from "../../keys/hints";
+import { bindingGlyph, keyGlyph, selectNavGlyphs } from "../../styles/panels/common";
 
 /** Catalog access the switcher needs: the browser's reads plus a refresh when stale. */
 export interface ModelPickerRegistry extends ModelBrowserRegistry {
@@ -101,11 +108,75 @@ function levelColor(theme: Theme, level: ConfiguredThinkingLevel): string {
 
 type Mode = "session" | "role" | "task";
 
+/** The browser state behind a picker; {@link prewarmModelPicker} builds rows through the same one. */
+function pickerBrowser(
+	source: ModelBrowserSource,
+	currentContextTokens: number | undefined,
+	emptyText?: () => string | undefined,
+): ModelBrowserState {
+	const browser = new ModelBrowserState(source, { currentContextTokens, markOverContext: true, emptyText });
+	// The rail's logos name each row's provider and the thinking chip the highlighted one's ID: rows show names.
+	browser.setPickerNames(true);
+	return browser;
+}
+
+/** What {@link prewarmModelPicker} builds from: the inputs the picker will be opened with. */
+export interface ModelPickerPrewarm {
+	readonly source: ModelBrowserSource;
+	readonly registry: ModelBrowserRegistry & {
+		/** Compose the catalog ahead of its first reader, in slices (`ModelRegistry.prewarmCatalog`). */
+		prewarmCatalog(): Promise<void> | undefined;
+	};
+	/** The `--models` scope (empty: every available chat model). */
+	readonly scopedModels: ReadonlyArray<Model>;
+	readonly currentContextTokens?: number;
+	/** Stops the work between slices. */
+	readonly signal?: AbortSignal;
+}
+
+/**
+ * Builds what the first picker reads (the composed catalog, the session's
+ * model scope and its rows) in slices that yield the event loop between
+ * them, so the first open costs what a reopen does. Every result lands in
+ * the caches a picker reads; one opened meanwhile builds what is missing.
+ */
+export async function prewarmModelPicker(prewarm: ModelPickerPrewarm): Promise<void> {
+	const { source, registry, signal } = prewarm;
+	await registry.prewarmCatalog();
+	let scope: SessionModelScope | undefined;
+	await runSlicedWork(
+		untilAborted(
+			(function*() {
+				scope = yield* sessionModelScopeWork(source, registry, prewarm.scopedModels);
+			})(),
+			signal,
+		),
+	);
+	if (!scope || signal?.aborted) return;
+	const browser = pickerBrowser(source, prewarm.currentContextTokens);
+	browser.setRoles(scope.roles);
+	browser.setPerfStats(source.modelPerf);
+	await runSlicedWork(untilAborted(browser.pickerItemsWork(scope.items), signal));
+}
+
+/**
+ * `work` in a fresh turn (the phase before it may have filled the current one),
+ * stopping at its next pause once `signal` aborts.
+ */
+function* untilAborted(work: SlicedWork, signal: AbortSignal | undefined): SlicedWork {
+	yield END_SLICE;
+	while (!signal?.aborted) {
+		const step = work.next();
+		if (step.done) return;
+		yield step.value;
+	}
+}
+
 export function ModelPicker(props: ModelPickerProps): JSXNode {
 	const { source, registry, callbacks } = props;
 	const options = props.options ?? {};
 	const quickRoleKey = `@`;
-	const cycleKey = keyCaps(["ctrl", "p"]);
+	const cycleKey = formatKeyHint("ctrl+p");
 	const taskKey = callbacks.onPickTask ? options.taskModeKeys?.[0] : undefined;
 	const taskKeys = new Set<string>(callbacks.onPickTask ? (options.taskModeKeys ?? []) : []);
 	const currentQuickRole = options.currentQuickRole ? `${quickRoleKey}${options.currentQuickRole}` : undefined;
@@ -138,13 +209,9 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 		});
 	})();
 
-	const browser = new ModelBrowserState(source, {
-		currentContextTokens: options.currentContextTokens,
-		markOverContext: true,
-		emptyText: () => (roleMode() ? `  No quick roles in the ${cycleKey} cycle` : undefined),
-	});
-	// The rail's logos name each row's provider: picker rows show the model id alone.
-	browser.setPickerProvider(false);
+	const browser = pickerBrowser(source, options.currentContextTokens, () =>
+		roleMode() ? `  No quick roles in the ${cycleKey} cycle` : undefined,
+	);
 
 	const mode = (): Mode => (taskMode() ? "task" : roleMode() ? "role" : "session");
 
@@ -173,7 +240,7 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 			.sort((a, b) => a.localeCompare(b))
 			.map(provider => ({
 				id: `${PROVIDER_SCOPE}${provider}`,
-				label: provider,
+				label: connectedProviderName(provider),
 				mark: providerMark(provider),
 				count: counts.get(provider),
 			}));
@@ -347,18 +414,39 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 	const level = (): TspPickerLevel | null => {
 		const shown = slider();
 		if (!shown) return null;
-		// The rows leave their provider out: the chip names the highlighted one's.
-		const provider = browser.selected()?.model.provider ?? "";
+		// The rows show names: the chip names the highlighted one's `provider/id`.
+		const selector = browser.selected()?.selector;
 		return {
 			label: "Thinking",
 			steps: shown.steps.map(id => ({ id, label: STEP_LABELS[id] ?? id })),
 			value: shown.value,
-			...(provider ? { detail: provider } : {}),
+			...(selector ? { detail: selector } : {}),
 			icon: "brain",
 			keys: ["left", "right"],
 			...(shown.disabled ? { disabled: shown.disabled } : {}),
 		};
 	};
+
+	// The frontier card follows the rail's scope and the catalog, never the query or the highlight.
+	const frontier = computed(() => {
+		const all = modelItems();
+		const active = scope();
+		const provider = active.slice(PROVIDER_SCOPE.length);
+		const scoped = active === ALL_SCOPE ? all : all.filter(item => item.provider === provider);
+		const perf = source.modelPerf;
+		const tiers = tieredPerf(perf);
+		return frontierModels(scoped.length > 0 ? scoped : all, {
+			providerOrder: source.modelProviderOrder,
+			speedOf: item =>
+				measuredPerf(perf, item, source.serviceTierFor?.(item.model), tiers)?.perf.tps ??
+				item.model.tps ??
+				undefined,
+		});
+	});
+	const frontierChart = computed(() => {
+		const models = frontier();
+		return { points: frontierPoints(models), pointIds: frontierPointIds(models) };
+	});
 
 	const current = (): string | undefined =>
 		mode() === "role" ? currentQuickRole : mode() === "task" ? options.taskSelector : options.currentSelector;
@@ -375,10 +463,10 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 	});
 
 	const footer = (): string => {
-		const close = `${keyCaps(cancelKbd())} close`;
-		const nav = `${keyCaps(actionKbd("tui.select.up", "up"))}/${keyCaps(actionKbd("tui.select.down", "down"))}`;
-		const confirm = keyCaps(confirmKbd());
-		const provider = `${keyCaps(["tab"])} provider`;
+		const close = `${bindingGlyph("tui.select.cancel", "escape")} close`;
+		const nav = selectNavGlyphs();
+		const confirm = bindingGlyph("tui.select.confirm", "enter");
+		const provider = `${keyGlyph("tab")} provider`;
 		let hint: string;
 		switch (mode()) {
 			case "role":
@@ -388,12 +476,12 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 				hint = `${nav} models · ${confirm} use for Task subagents · ${provider} · type to search · ${close}`;
 				break;
 			default: {
-				const steps = options.thinkingLevelFor ? " · ←/→ thinking" : "";
+				const steps = options.thinkingLevelFor ? ` · ${keyGlyph("left")}/${keyGlyph("right")} thinking` : "";
 				hint = `${nav} models · ${confirm} use for this session · ${provider}${steps} · type to search · @ quick roles · ${close}`;
 			}
 		}
 		if (taskKey !== undefined && !roleMode())
-			hint += ` · ${keyCaps(taskKey.split("+"))} ${taskMode() ? "session model" : "task model"}`;
+			hint += ` · ${keyGlyph(taskKey)} ${taskMode() ? "session model" : "task model"}`;
 		return hint;
 	};
 
@@ -415,10 +503,10 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 					: { text: roleMode() ? QUICK_ROLE_HINT : STATUS_HINT, tone: "muted" },
 			...(shown
 				? {
-						thinking: shown.disabled
-							? ("frozen" as const)
-							: { label: STEP_LABELS[shown.value] ?? shown.value, color: levelColor(theme, shown.value) },
-					}
+					thinking: shown.disabled
+						? ("frozen" as const)
+						: { label: STEP_LABELS[shown.value] ?? shown.value, color: levelColor(theme, shown.value) },
+				}
 				: {}),
 			footer: footer(),
 		};
@@ -433,7 +521,7 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 			search="list"
 			density="snug"
 			layout="rows"
-			preview="none"
+			preview={() => (roleMode() ? "none" : "aside")}
 			placeholder={() => (mode() === "task" ? "Search Task models…" : "Search, @ for roles…")}
 			scopes={() => (mode() === "role" ? undefined : scopes())}
 			scope={() => (mode() === "role" ? undefined : scope())}
@@ -459,12 +547,12 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 			actions={() =>
 				taskKey !== undefined && mode() !== "role"
 					? [
-							pickerAction("task", "Task / Main", taskKey.split("+"), {
-								on: mode() === "task",
-								head: true,
-								icon: "users",
-							}),
-						]
+						pickerAction("task", "Task / Main", taskKey.split("+"), {
+							on: mode() === "task",
+							head: true,
+							icon: "users",
+						}),
+					]
 					: []
 			}
 			term={term}
@@ -511,6 +599,28 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 					})}
 				/>
 			)}
+			{() =>
+				props.inlineCaret || roleMode()
+					? null
+					: [
+						<text key="frontier-head" text="Frontier" role="omp.picker.title" />,
+						<chart
+							key="frontier"
+							kind="scatter"
+							frontier="up-left"
+							xLog
+							xUnit="$"
+							xLabel="$/M"
+							yLabel="Int"
+							points={() => frontierChart().points}
+							selected={() => {
+								const row = rows().selected;
+								return row ? frontierChart().pointIds.get(row) : undefined;
+							}}
+							onSelect={id => void browser.routePickerItem(id, false)}
+						/>,
+					]
+			}
 		</picker>
 	);
 }

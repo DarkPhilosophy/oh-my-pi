@@ -1,13 +1,6 @@
 import { type } from "@oh-my-pi/omptype";
-import type {
-	AgentTool,
-	AgentToolContext,
-	AgentToolResult,
-	AgentToolUpdateCallback,
-	ToolApprovalDecision,
-} from "@oh-my-pi/pi-agent-core";
+import type { AgentTool, AgentToolResult, ToolApprovalDecision } from "@oh-my-pi/pi-agent-core";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core/tokenizer";
-import { ToolError } from "./tool-errors";
 import { prompt } from "@oh-my-pi/pi-utils";
 import contextNotesTextDescription from "../prompts/tools/context-notes-text.md" with { type: "text" };
 import {
@@ -20,7 +13,7 @@ import contextNotesDescription from "../prompts/tools/context-notes.md" with { t
 import newContextDescription from "../prompts/tools/new-context.md" with { type: "text" };
 import newContextRefusedPrompt from "../prompts/tools/new-context-refused.md" with { type: "text" };
 import type { ToolSession } from ".";
-import { throwIfAborted } from "./tool-errors";
+import { ToolError, throwIfAborted } from "./tool-errors";
 
 import {
 	cfgCompactionContextNotesMaxBytes,
@@ -60,38 +53,30 @@ export interface NewContextToolDetails {
 
 type ExperimentalContextSessionManager = NonNullable<ToolSession["sessionManager"]>;
 
-function resolveExperimentalContextSession(session: ToolSession): ExperimentalContextSessionManager | undefined {
-	if (cfgCompactionExperimentalContextManagement.get(session.settings) !== true || session.isDisposed?.()) {
-		return undefined;
+/** The session journal when experimental context management may use it, else why not. */
+function resolveExperimentalContextSession(session: ToolSession): ExperimentalContextSessionManager | string {
+	if (cfgCompactionExperimentalContextManagement.get(session.settings) !== true) {
+		return "Experimental context management is disabled.";
+	}
+	if (session.isDisposed?.()) {
+		return "Experimental context management is unavailable because this session is disposed.";
 	}
 	const manager = session.sessionManager;
 	const ownerId = session.getSessionId?.();
-	if (!manager || !ownerId || manager.getSessionId?.() !== ownerId) return undefined;
+	if (!manager || !ownerId || manager.getSessionId?.() !== ownerId) {
+		return "Experimental context management is unavailable for this session.";
+	}
 	return manager;
 }
 
 /**
- * Resolves the live session journal only when experimental context management is enabled and
- * owned by this ToolSession. The identity comparison prevents advisor tools from writing the
- * parent agent's notebook or resolving its raw history.
+ * Resolves the live session journal only when experimental context management is enabled and owned
+ * by this ToolSession; the identity check keeps advisor tools out of the parent agent's notebook and history.
  */
 export function getExperimentalContextSession(session: ToolSession): ExperimentalContextSessionManager {
 	const manager = resolveExperimentalContextSession(session);
-	if (manager) return manager;
-	if (cfgCompactionExperimentalContextManagement.get(session.settings) !== true) {
-		throw new ToolError("Experimental context management is disabled.");
-	}
-	if (session.isDisposed?.()) {
-		throw new ToolError("Experimental context management is unavailable because this session is disposed.");
-	}
-	throw new ToolError("Experimental context management is unavailable for this session.");
-}
-
-function createIfSupported<T extends ContextNotesTool | NewContextTool>(
-	session: ToolSession,
-	ToolClass: new (session: ToolSession) => T,
-): T | null {
-	return resolveExperimentalContextSession(session) ? new ToolClass(session) : null;
+	if (typeof manager === "string") throw new ToolError(manager);
+	return manager;
 }
 
 /** Reads or replaces the current branch's durable experimental notebook. */
@@ -132,21 +117,16 @@ export class ContextNotesTool implements AgentTool<ContextNotesSchema, ContextNo
 	}
 
 	static createIf(session: ToolSession): ContextNotesTool | null {
-		return createIfSupported(session, ContextNotesTool);
+		return typeof resolveExperimentalContextSession(session) === "string" ? null : new ContextNotesTool(session);
 	}
 
 	async execute(
 		_id: string,
 		params: ContextNotesParams,
 		signal?: AbortSignal,
-		_onUpdate?: AgentToolUpdateCallback<ContextNotesToolDetails>,
-		_context?: AgentToolContext,
 	): Promise<AgentToolResult<ContextNotesToolDetails>> {
 		const manager = getExperimentalContextSession(this.session);
 		throwIfAborted(signal);
-		if (params.text !== undefined && typeof params.text !== "string") {
-			throw new ToolError("context_notes text must be a string.");
-		}
 		if (params.text === undefined) {
 			const notes = getContextNotes(manager.getBranch());
 			return {
@@ -155,6 +135,7 @@ export class ContextNotesTool implements AgentTool<ContextNotesSchema, ContextNo
 			};
 		}
 
+		if (typeof params.text !== "string") throw new ToolError("context_notes text must be a string.");
 		const bytes = Buffer.byteLength(params.text, "utf8");
 		// Read live: a Settings change applies to the next save without rebuilding the tool.
 		const maxBytes = cfgCompactionContextNotesMaxBytes.get(this.session.settings);
@@ -165,27 +146,19 @@ export class ContextNotesTool implements AgentTool<ContextNotesSchema, ContextNo
 		}
 
 		const ownerId = this.session.getSessionId?.();
-		const branchBefore = manager.getBranch();
-		const branchLeafId = branchBefore.at(-1)?.id;
+		const navigationRevision = manager.branchNavigationRevision;
+		if (navigationRevision === undefined) {
+			throw new ToolError("Saving experimental context notes requires a journal that tracks branch navigation.");
+		}
+		const branchLeafId = manager.getBranch().at(-1)?.id;
 		await manager.ensureOnDisk();
 		throwIfAborted(signal);
-		const currentManager = getExperimentalContextSession(this.session);
-		// A forward-moving leaf is not a branch change: the journal legitimately
-		// grows while the first disk write materializes a fresh session, and each
-		// new entry is parented under the previously captured leaf. Only a
-		// re-rooted lineage (reset/checkpoint) drops that leaf from the branch and
-		// must abort the save.
-		const lineageChanged =
-			branchLeafId !== undefined
-				? !manager.getBranch().some(entry => entry.id === branchLeafId)
-				: manager.getBranch().length > 0;
+		// Re-resolving also rejects a disposed session or a journal that changed owner while saving.
 		if (
-			currentManager !== manager ||
-			this.session.isDisposed?.() ||
-			!ownerId ||
+			getExperimentalContextSession(this.session) !== manager ||
 			this.session.getSessionId?.() !== ownerId ||
-			manager.getSessionId?.() !== ownerId ||
-			lineageChanged
+			manager.branchNavigationRevision !== navigationRevision ||
+			(branchLeafId !== undefined && !manager.getBranch().some(entry => entry.id === branchLeafId))
 		) {
 			throw new ToolError("Experimental context notes were not saved because the session branch changed.");
 		}
@@ -215,15 +188,13 @@ export class NewContextTool implements AgentTool<typeof newContextSchema, NewCon
 	constructor(private readonly session: ToolSession) {}
 
 	static createIf(session: ToolSession): NewContextTool | null {
-		return createIfSupported(session, NewContextTool);
+		return typeof resolveExperimentalContextSession(session) === "string" ? null : new NewContextTool(session);
 	}
 
 	async execute(
 		_id: string,
 		_params: NewContextParams,
 		signal?: AbortSignal,
-		_onUpdate?: AgentToolUpdateCallback<NewContextToolDetails>,
-		_context?: AgentToolContext,
 	): Promise<AgentToolResult<NewContextToolDetails>> {
 		const manager = getExperimentalContextSession(this.session);
 		throwIfAborted(signal);

@@ -1,10 +1,15 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { expect, test } from "bun:test";
 import { signal } from "@oh-my-pi/pi-tui";
+import { createTerminalDriver } from "@oh-my-pi/pi-tui/driver/index";
+import { createSurface, settle } from "@oh-my-pi/pi-tui/surface";
+import { TermBackend } from "@oh-my-pi/pi-tui/term/backend";
 import { paintNode } from "@oh-my-pi/pi-tui/term/paint";
 import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
+import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { hyperlinkTarget } from "@oh-my-pi/pi-tui/text/osc";
+import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
 import { UserMessage, type UserMessageModel } from "../../../../src/ui/transcript/messages/user-message";
 import { setCopyChipHandlerReady } from "../../../../src/utils/copy-chip";
 import { resolveCopyBlock } from "../../../../src/utils/copy-store";
@@ -81,7 +86,7 @@ test("offers the unformatted user message only after the terminal copy handler i
 		expect(hyperlinkTarget(rows[0]!)).toBeUndefined();
 		expect(resolveCopyBlock(hyperlinkTarget(rows.at(-1)!)!)).toBe(source);
 		expect(stripEscapes(rows.at(-1)!)).toBe(`${" ".repeat(65)}[copy] `);
-		expect(rows.at(-1)!.endsWith("\x1b]133;B\x07\x1b]133;C\x07\x1b]133;D;0\x07")).toBe(true);
+		expect(rows.join("\n")).not.toContain("\x1b]133;");
 		expect(links({ ...environment, hyperlinks: () => false })).toEqual([]);
 	} finally {
 		setCopyChipHandlerReady(false);
@@ -99,10 +104,8 @@ test("repaints and reflows visible user messages without starting prompt zones w
 	try {
 		await terminal.start();
 		const host = shell.host!;
-		const mark = terminal.memory.output.length;
 		for (const text of [run, follow]) shell.transcript.append(() => <UserMessage model={{ text, promptZones: zones }} />);
 		await terminal.waitFor(screen => screen.some(row => row.includes(follow)));
-		expect(promptStartsSince(mark)).toBe(2);
 		zones.set(false);
 		host.renderNow();
 		const suppressed = terminal.memory.output.length;
@@ -118,9 +121,9 @@ test("repaints and reflows visible user messages without starting prompt zones w
 		const restored = terminal.memory.output.length;
 		zones.set(true);
 		host.renderNow();
-		expect(promptStartsSince(restored)).toBe(2);
+		expect(promptStartsSince(restored)).toBe(0);
 		host.renderNow();
-		expect(promptStartsSince(restored)).toBe(2);
+		expect(promptStartsSince(restored)).toBe(0);
 	} finally {
 		await shell.stop();
 		terminal.dispose();
@@ -137,4 +140,59 @@ test("keeps agent-attributed synthetic prose ordinary and sends no native prompt
 	expect(markdown?.p.breaks).toBeUndefined();
 	expect(prompt.p.actions).toBeUndefined();
 	expect(ui.children(prompt).map(node => node.k)).toEqual(["md"]);
+});
+
+test("emits complete OSC 133 zones only on first retirement, not during viewport or history redraws", async () => {
+	const term = memoryTerminal({ columns: 40, rows: 8 });
+	const driver = createTerminalDriver(term.options);
+	const rebuilt = signal(false);
+	const dock = signal<readonly string[]>([]);
+	const first = { text: "first prompt", promptZoneKey: {} };
+	const surface = createSurface(() => ({
+		main: () =>
+			rebuilt() ? (
+				[
+					<UserMessage key="rebuilt" model={first} />,
+					<UserMessage key="suppressed" model={{ text: "unmarked prompt", promptZones: false }} />,
+					<UserMessage key="new" model={{ text: "next prompt" }} />,
+				]
+			) : (
+				<UserMessage key="original" model={first} />
+			),
+		dock: <rows lines={dock} />,
+	}));
+	const backend = new TermBackend({ surface, driver, theme: () => PLAIN_THEME });
+	const output = () => term.output.join("");
+	const reset = () => {
+		driver.resetDisplay();
+		backend.renderNow();
+	};
+	try {
+		await driver.start();
+		backend.start();
+		for (let i = 0; i < 5; i++) reset();
+		expect(output()).toContain("first prompt");
+		expect(output()).not.toContain("\x1b]133;");
+
+		// The top two rows enter history; the bubble's bottom padding is still live.
+		settle(surface.main()[0]!);
+		dock.set(["1", "2", "3", "4", "5", "6", "7"]);
+		backend.renderNow();
+		const zones = () =>
+			Array.from(output().matchAll(/\x1b]133;A\x07\x1b]133;B\x07(.*?)\x1b]133;C\x07\x1b]133;D;0\x07/g), match =>
+				Bun.stripANSI(match[1]!).trim(),
+			);
+		expect(zones()).toEqual(["first prompt"]);
+
+		reset(); // Rewrites the partially retired bubble at the head of the viewport.
+		rebuilt.set(true); // A transcript rebuild can also remount the same message.
+		reset();
+		backend.flush();
+		expect(zones()).toEqual(["first prompt", "next prompt"]);
+		expect(output().match(/\x1b]133;[ABCD]/g)).toHaveLength(8);
+	} finally {
+		backend.stop();
+		await driver.stop();
+		surface.dispose();
+	}
 });

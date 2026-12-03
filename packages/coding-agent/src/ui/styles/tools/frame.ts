@@ -7,9 +7,10 @@
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { spinnerFrame } from "@oh-my-pi/pi-tui/term/painters/spinner";
-import { padTo, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { padTo, replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import { pluralize } from "@oh-my-pi/pi-utils";
+import { pluralize, sanitizeText } from "@oh-my-pi/pi-utils";
+import { expandKeyLabel } from "../../keys/hints";
 import type { RunState } from "../../tools/run";
 import { type ToolProps, toolProps } from "./look";
 
@@ -264,20 +265,34 @@ export function paintFrame(
 	return { rows, sourceRows, sourceWidth, liveWidth };
 }
 
-/** `⟦⌃O: Expand⟧`, dim. */
+/** The bracketed hint to expand tool output, dim. */
 export function expandHint(theme: Theme): string {
-	return theme.fg("dim", bracketed(theme, "⌃O: Expand"));
+	return theme.fg("dim", bracketed(theme, `${expandKeyLabel(theme)}: Expand`));
 }
 
-/** `… N more lines ⟦⌃O: Expand⟧`, dim. */
+/** A hidden line count followed by the tool expansion hint, dim. */
 export function moreLinesHint(theme: Theme, hidden: number): string {
 	return `${theme.fg("dim", `… ${hidden} more lines `)}${expandHint(theme)}`;
 }
 
-/** The status spinner frame at the terminal clock; reduced motion draws the pending glyph. */
+/** A standalone failure with an error glyph and exactly one `Error:` prefix. */
+export function standaloneErrorRows(cx: PaintContext, message: string): string[] {
+	const theme = cx.theme;
+	const cleaned =
+		replaceTabs(sanitizeText(message))
+			.trim()
+			.replace(/^(?:Error:\s*)+/, "") || "Unknown error";
+	return wrap(
+		`${theme.fg("error", theme.symbols.symbol("status.error"))} ${theme.fg("error", `Error: ${cleaned}`)}`,
+		cx.width,
+	);
+}
+
+/** The status spinner frame at the terminal clock; still spinners draw the pending glyph. */
 export function spinnerGlyph(cx: PaintContext): string {
 	const theme = cx.theme;
-	return (cx.reduceMotion ? "" : spinnerFrame(cx)) || theme.fg("muted", theme.symbols.symbol("status.pending"));
+	const frame = cx.reduceMotion || cx.spinnerInterval === 0 ? "" : spinnerFrame(cx);
+	return frame || theme.fg("muted", theme.symbols.symbol("status.pending"));
 }
 
 /** Whether the tool is still working (its head animates). */
@@ -328,11 +343,7 @@ export function statusLine(theme: Theme, line: StatusLine): string {
 	const title = theme.fg(line.titleColor ?? "accent", headerText(line.title));
 	let out = line.glyph ? `${line.glyph} ${title}` : title;
 	if (line.description) out += `: ${theme.fg("muted", headerText(line.description))}`;
-	if (line.badge) {
-		const left = theme.symbols.symbol("format.bracketLeft");
-		const right = theme.symbols.symbol("format.bracketRight");
-		out += ` ${theme.fg(line.badge.color, `${left}${headerText(line.badge.label)}${right}`)}`;
-	}
+	if (line.badge) out += ` ${theme.fg(line.badge.color, bracketed(theme, headerText(line.badge.label)))}`;
 	const meta = (line.meta ?? []).map(headerText).filter(part => part.trim().length > 0);
 	if (meta.length > 0) out += ` ${theme.fg("dim", meta.join(theme.symbols.symbol("sep.dot")))}`;
 	return out;
@@ -359,8 +370,8 @@ export function statusIcon(
 		case "aborted":
 			return symbol("status.aborted", "error");
 		case "running":
-			// Reduced motion stills the spinner to the running glyph.
-			return cx.reduceMotion ? symbol("status.running", "accent") : spinnerGlyph(cx);
+			// A still spinner draws the running glyph.
+			return cx.spinnerInterval === 0 ? symbol("status.running", "accent") : spinnerGlyph(cx);
 	}
 }
 
@@ -395,8 +406,7 @@ export function capCommandLines(theme: Theme, lines: readonly string[], max: num
 	const head = max >= 3 ? lines.slice(0, 1) : [];
 	const tail = Math.max(0, max - head.length - 1);
 	const shown = head.length + tail;
-	const marker = `${formatEarlierLines(lines.length - shown, shown)} ${bracketed(theme, "⌃O: Expand")}`;
-	return [...head, theme.fg("dim", truncate(marker, Math.max(1, width))), ...(tail ? lines.slice(-tail) : [])];
+	return [...head, earlierLinesHint(theme, lines.length - shown, shown, width), ...(tail ? lines.slice(-tail) : [])];
 }
 
 /** Counts for the portion hidden above and kept in a tail preview. */
@@ -404,21 +414,34 @@ export function formatEarlierLines(hidden: number, shown: number): string {
 	return `… (${hidden} earlier ${pluralize("line", hidden)}, showing ${shown} of ${hidden + shown})`;
 }
 
+function earlierLinesHint(theme: Theme, hidden: number, shown: number, width: number): string {
+	return truncate(`${theme.fg("dim", formatEarlierLines(hidden, shown))} ${expandHint(theme)}`, Math.max(0, width));
+}
+
 /**
  * The tail of an output pane at `width`: lines wrapped, the last `limit`
- * rows kept under a dim `… (N earlier lines, showing S of T) ⟦⌃O: Expand⟧`.
+ * rows kept below the hidden line count and the tool expansion hint.
  */
 export function tailRows(theme: Theme, lines: readonly string[], limit: number, width: number): string[] {
-	const rows: string[] = [];
-	for (const line of lines) {
-		const wrapped = wrap(line, Math.max(1, width));
-		rows.push(...(wrapped.length > 0 ? wrapped : [""]));
+	limit = Math.max(0, limit);
+	const columns = Math.max(1, width);
+	const shown: string[] = [];
+	let hidden = 0;
+	for (let i = lines.length - 1; i >= 0; i--) {
+		const line = lines[i]!;
+		const remaining = limit - shown.length;
+		if (!remaining && visibleWidth(line) <= columns) {
+			hidden++;
+			continue;
+		}
+
+		const wrapped = wrap(line, columns);
+		const first = Math.max(0, wrapped.length - remaining);
+		hidden += first;
+		for (let j = wrapped.length - 1; j >= first; j--) shown.push(wrapped[j]!);
 	}
-	if (rows.length <= limit) return rows;
-	const shown = limit <= 0 ? [] : rows.slice(rows.length - limit);
-	const hidden = rows.length - shown.length;
-	const marker = `${formatEarlierLines(hidden, shown.length)} ${bracketed(theme, "⌃O: Expand")}`;
-	return [theme.fg("dim", truncate(marker, Math.max(0, width))), ...shown];
+	if (hidden) shown.push(earlierLinesHint(theme, hidden, shown.length, columns));
+	return shown.reverse();
 }
 
 /** `⟦text⟧` with the theme's brackets. */

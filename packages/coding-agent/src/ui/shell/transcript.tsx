@@ -35,8 +35,8 @@ import {
 	untrack,
 	useContext,
 } from "@oh-my-pi/pi-tui";
-import { RESERVED_ROW } from "@oh-my-pi/pi-tui/driver/images/anchor";
-import { hasGraphics } from "@oh-my-pi/pi-tui/driver/output/ansi";
+import { holdsImage } from "@oh-my-pi/pi-tui/driver/images/anchor";
+import type { ReplayOptions } from "@oh-my-pi/pi-tui/term/backend";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
@@ -44,6 +44,8 @@ import { mountNode, type ViewEntry, ViewList } from "./views";
 
 /** A block in the transcript. */
 export interface TranscriptBlock extends ViewEntry {
+	/** A real user prompt for transcript navigation, not a synthetic message. */
+	readonly prompt?: true;
 	/** Whether the block currently draws as compact rows (reactive). */
 	readonly compact: Accessor<boolean>;
 	/** Same-kind full cards that pack together (reactive), distinct from compact notices. */
@@ -59,8 +61,19 @@ export interface TranscriptBlock extends ViewEntry {
 	readonly native: Accessor<readonly UiNode[]>;
 }
 
+/**
+ * Whether `node` draws something: a layout `col`/`row` only through a child that does. Selectors
+ * over transcript turns (`/rewind`) step over a turn whose blocks draw nothing, such as the empty
+ * reply a user interrupt leaves.
+ */
+export function showsAnything(node: UiNode): boolean {
+	if (node.kind !== "col" && node.kind !== "row") return true;
+	return node.children().some(showsAnything);
+}
+
 /** Options of {@link Transcript.append}. */
 export interface BlockOptions {
+	readonly prompt?: boolean;
 	/** Pack against compact neighbours (may change over time). */
 	readonly compact?: Accessor<boolean>;
 	/** Pack like file cards; the terminal's run footer counts their files. */
@@ -89,8 +102,10 @@ export interface BlockOptions {
 export interface TranscriptHost {
 	/** Whether `node` has rows in terminal scrollback. */
 	retired(node: UiNode): boolean;
+	/** Whether the terminal acknowledged rows of `node`'s own content in scrollback, not only its separator. */
+	contentInHistory(node: UiNode): boolean;
 	/** Rebuild terminal scrollback from the current main region. */
-	replayHistory(): void;
+	replayHistory(options?: ReplayOptions): void;
 	/** Describe again the settled block holding `node` (Tern dropped its description). */
 	redescribe(node: UiNode): void;
 }
@@ -172,8 +187,11 @@ export class Transcript {
 
 	/** A `select` no handler inside its block took: an extension link label clicked in Markdown (its href). */
 	onSelect: ((item: string) => void) | undefined;
-	/** An action no node inside a block handled (`subagents.focus=<id>` from a task card's agent row). */
-	onAction: ((act: string) => void) | undefined;
+	/**
+	 * An action no node inside a block handled (`subagents.focus=<id>` from a task card's agent row,
+	 * a fleet button's `tray.stop`), with the value Tern split off it (`act=value` arrives as both).
+	 */
+	onAction: ((act: string, value: string | undefined) => void) | undefined;
 
 	/** Blocks in order (reactive); while {@link stage}d, the staged ones. */
 	readonly blocks: Accessor<readonly TranscriptBlock[]> = () => this.#target().entries();
@@ -256,13 +274,10 @@ export class Transcript {
 	 * block had rows there.
 	 */
 	retain(keep: ReadonlySet<TranscriptBlock>): void {
-		let retired = false;
-		for (const block of this.#blocks.peek()) {
-			if (keep.has(block)) continue;
-			retired ||= this.retired(block);
-			this.#blocks.remove(block);
-		}
-		if (retired) this.#host?.replayHistory();
+		// Asked before the removed blocks are disposed.
+		const retired = this.#blocks.peek().some(block => !keep.has(block) && this.retired(block));
+		this.#blocks.retain(block => keep.has(block));
+		if (retired) this.#host?.replayHistory({ preserveDock: true });
 	}
 
 	/** Mount a block before `anchor` (at the end when it is gone). */
@@ -307,6 +322,11 @@ export class Transcript {
 	/** Whether `block` has rows in terminal scrollback. */
 	retired(block: TranscriptBlock): boolean {
 		return this.#host?.retired(block.node) ?? false;
+	}
+
+	/** Whether the terminal acknowledged rows of `block`'s own content in scrollback, not only its separator. */
+	contentInHistory(block: TranscriptBlock): boolean {
+		return this.#host?.contentInHistory(block.node) ?? false;
 	}
 
 	/** Remove `block`; scrollback is rebuilt when it had rows there. */
@@ -441,7 +461,7 @@ export class Transcript {
 	#fallback(node: UiNode): void {
 		const handlers = node.handlers as UiHandlers;
 		handlers.onSelect ??= item => this.onSelect?.(item);
-		handlers.onAction ??= act => this.onAction?.(act);
+		handlers.onAction ??= (act, event) => this.onAction?.(act, event.value);
 	}
 
 	#mount(factory: () => JSXNode, options: BlockOptions | undefined): TranscriptBlock {
@@ -477,6 +497,7 @@ export class Transcript {
 			join: options?.join,
 			spacedBelow: options?.spacedBelow === true,
 			head: options?.head === true,
+			...(options?.prompt ? { prompt: true } : {}),
 			native: () => {
 				const nodes = native();
 				for (const node of nodes) this.#fallback(node);
@@ -497,6 +518,9 @@ export class Transcript {
 /** Mark `block` final: its node, and the nodes Tern receives for it. */
 function settleBlock(block: TranscriptBlock): void {
 	settle(block.node);
+	// A retired block left the transcript: no native nodes to settle (like `buildTree`, never read
+	// a disposed node's children — a list that never resolved before disposal has no value).
+	if (block.node.disposed) return;
 	for (const node of block.native()) settle(node);
 }
 
@@ -509,9 +533,12 @@ function buildTree(node: UiNode): void {
 /** SGR that fills a cell without text: a background color, or inverse video. */
 const FILLED_ROW = /\x1b\[(?:[0-9:]*;)*(?:48[;:]|7[;m])/;
 
-/** Trim text padding, not the filled or graphic rows at a block's edges. */
+/**
+ * A row with nothing on it: no text, no fill (the padding rows of a bubble or an inverse notice box
+ * are not blank) and no image.
+ */
 function blankRow(row: string): boolean {
-	return stripEscapes(row).trim() === "" && row.trim() !== RESERVED_ROW && !hasGraphics(row) && !FILLED_ROW.test(row);
+	return stripEscapes(row).trim() === "" && !FILLED_ROW.test(row) && !holdsImage(row);
 }
 
 /**

@@ -13,9 +13,10 @@ import { listMayContinueAt } from "@oh-my-pi/pi-utils/marked-list";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import type { Theme } from "../../theme/contract";
 import { highlightCode, highlightCompletedLines } from "../highlight";
-import { latexToUnicode } from "../latex";
+import { type LatexOptions, latexToUnicode } from "../latex";
 import { latexToBlock } from "../latex-block";
 import { hyperlink, textSized } from "../osc";
+import { stripControl } from "../sanitize";
 import { tokens as ansiTokens } from "../ansi";
 import { padTo, pieces, spaces, truncate, visibleWidth, wrap, wrapChars } from "../width";
 import { closedFenceEnd, fenceDelimiter, FenceSource, normalizeMarkdownSource } from "./fence-source";
@@ -32,6 +33,7 @@ import {
 } from "./lexer";
 import { EXTENSION_LINK_ID, extensionLinkTest } from "./links";
 import { mermaidRows } from "./mermaid";
+import { markdownLook } from "./look";
 import { type MarkdownStyles, markdownStyles, stylePrefix } from "./styles";
 import { growingTableCell, repairOrphanClosingFence, speculativeStreamingSource } from "./stream";
 import { finishedTableRows, renderTable, tableAnchor, type TableStreamFrame } from "./table";
@@ -44,19 +46,25 @@ export interface MarkdownOptions {
 	readonly paddingX?: number;
 	/** Blank rows above and below the text (default 0). */
 	readonly paddingY?: number;
-	/** Palette hues for headings, emphasis, inline code and table headers (default true). */
+	/** Palette hues for headings, emphasis, inline code and table headers (default: the host's {@link markdownLook}). */
 	readonly colorful?: boolean;
 	/** Wrap links in OSC 8 hyperlinks (default false). */
 	readonly hyperlinks?: boolean;
 	/** Dotted underline for host-routed links, when the attached terminal supports it. */
 	readonly styledUnderlines?: boolean;
 	/**
+	 * Draw ` (href)` after a link label that is not the href itself (default:
+	 * the host's {@link markdownLook}). Only honored with `hyperlinks`: an
+	 * unlinked label alone would lose the destination.
+	 */
+	readonly linkUrls?: boolean;
+	/**
 	 * Draw top-level H1 headings at double size with OSC 66 text sizing, over
 	 * their row and one reserved blank row (default false: the terminal must
 	 * draw OSC 66).
 	 */
 	readonly textSizing?: boolean;
-	/** Draw ```mermaid fences as diagrams (default true). */
+	/** Draw ```mermaid fences as diagrams (default: the host's {@link markdownLook}). */
 	readonly mermaid?: boolean;
 	/** TSP span tokens every prose run is drawn with (`"muted em"` for thinking traces). */
 	readonly textStyle?: string;
@@ -81,11 +89,21 @@ export interface MarkdownOptions {
 	/** Retained by each terminal Markdown node; only acknowledged table rows can pin column widths. */
 	readonly tableLayout?: MarkdownTableLayout;
 	/**
-	 * Columns code fence bodies are indented by (default 2). 0 draws them
-	 * literally: at the row's column 0 whatever quote, list or padding holds
-	 * them, wrapped by cells, so copying the rows yields the code.
+	 * Columns code fence bodies are indented by (default 2). 0 draws them and
+	 * their ``` fence rows literally: at the row's column 0 whatever quote,
+	 * list or padding holds them, wrapped by cells, so copying the rows yields
+	 * the code and copying the whole block yields its markdown (with
+	 * {@link codeFrame} on, the copied fence rows are hairlines instead).
 	 */
 	readonly codeIndent?: number;
+	/**
+	 * Draw code blocks, fenced and indented, as a dashed hairline carrying the
+	 * language above the code and a bare one below, in place of the literal ```
+	 * rows (default: the host's {@link markdownLook}). The frame adds no
+	 * characters to the body rows, so copying them yields the same text;
+	 * copying the whole block yields the hairlines, not the fence markdown.
+	 */
+	readonly codeFrame?: boolean;
 	/** Draw closed fences as compact themed boxes and indented code without delimiters. */
 	readonly boxedCode?: boolean;
 	/** Optional terminal hyperlink target for the original source of a closed fence. */
@@ -366,6 +384,16 @@ function fenceLanguage(token: Tokens.Code): string | undefined {
 	return lang ? lang : undefined;
 }
 
+/** A bounded, sanitized code hairline, optionally carrying the language. */
+function frameBar(theme: Theme, width: number, lang?: string): string {
+	const dash = theme.symbols.preset === "ascii" ? "-" : "╌";
+	const text = lang === undefined ? "" : stripControl(lang);
+	const room = width - 5;
+	if (!text || room < 1) return dash.repeat(width);
+	const label = truncate(text, room, "…");
+	return `${dash.repeat(2)} ${label} ${dash.repeat(width - 4 - visibleWidth(label))}`;
+}
+
 function isFigureFence(token: Token, language: string): token is Tokens.Code {
 	return (
 		token.type === "code" &&
@@ -386,7 +414,7 @@ function completeFenceLines(raw: string, lines: number): number {
 
 function renderCode(r: Renderer, token: Tokens.Code, width: number, progress?: FenceProgress): Row[] {
 	const { options } = r;
-	const lang = fenceLanguage(token);
+	const lang = stripControl(fenceLanguage(token) ?? "") || undefined;
 	if (lang === "mermaid" && options.mermaid !== false) {
 		const art = mermaidRows(token.text, width, options.theme);
 		if (art) return art.map(row => (visibleWidth(row) > width ? truncate(row, width, "") : row));
@@ -416,8 +444,16 @@ function unboxedCode(
 	complete?: FenceProgress,
 ): Row[] {
 	const { styles, options } = r;
-	const out: Row[] = delimiter ? wrap(styles.codeBorder(`${delimiter}${lang ?? ""}`), width) : [];
+	const framed = !options.boxedCode && options.codeFrame === true;
 	const indent = options.codeIndent ?? 2;
+	const borderWidth = indent > 0 ? width : r.fullWidth;
+	const barWidth = Math.min(borderWidth, MAX_RULE);
+	const border = (text: string): Row[] => {
+		const rows = wrap(text, borderWidth);
+		return indent > 0 ? rows : rows.map(literal => ({ literal }));
+	};
+	const open = framed ? frameBar(options.theme, barWidth, lang) : delimiter ? `${delimiter}${lang ?? ""}` : "";
+	const out: Row[] = open ? border(styles.codeBorder(open)) : [];
 	for (const [index, line] of lines.entries()) {
 		if (complete && index === complete.lines) complete.rows = out.length;
 		if (indent > 0) out.push(...wrap(spaces(indent) + line, width));
@@ -426,12 +462,14 @@ function unboxedCode(
 	}
 	if (complete && complete.lines === lines.length) complete.rows = out.length;
 	if (!delimiter) return out;
-	const close = styles.codeBorder(delimiter);
+	const chipWidth = COPY_CHIP.length + 1;
 	const target =
-		body === undefined || width < delimiter.length + 1 + COPY_CHIP.length
-			? undefined
-			: options.codeCopyTarget?.(body);
-	out.push(...wrap(target ? `${close} ${hyperlink(styles.codeBorder(COPY_CHIP), target)}` : close, width));
+		body !== undefined && borderWidth >= chipWidth + (framed ? 1 : delimiter.length)
+			? options.codeCopyTarget?.(body)
+			: undefined;
+	const footer = framed ? frameBar(options.theme, Math.min(barWidth, borderWidth - (target ? chipWidth : 0))) : delimiter;
+	const close = styles.codeBorder(footer);
+	out.push(...border(target ? `${close} ${hyperlink(styles.codeBorder(COPY_CHIP), target)}` : close));
 	return out;
 }
 
@@ -509,7 +547,7 @@ const CLOSERS: Readonly<Record<string, string>> = { ")": "(", "]": "[", "}": "{"
 /** `url` without trailing punctuation and closing brackets it did not open. */
 function trimUrl(url: string): string {
 	let end = url.length;
-	for (;;) {
+	for (; ;) {
 		const last = url[end - 1]!;
 		if (/[.,;:!?'"]/.test(last)) {
 			end--;
@@ -576,8 +614,8 @@ function soleDisplayMath(tokens: readonly Token[]): MathToken | undefined {
 }
 
 function renderDisplayMath(r: Renderer, latex: string, width: number, ctx: InlineContext): string[] {
-	const rows = latexToBlock(latex);
-	if (rows.length === 0) return wrap(ctx.text(latexToUnicode(latex)), width);
+	const rows = latexToBlock(latex, r.inline.latex);
+	if (rows.length === 0) return wrap(ctx.text(latexToUnicode(latex, r.inline.latex)), width);
 	return rows.flatMap(row => wrap(row, width));
 }
 
@@ -651,30 +689,33 @@ function createRenderer(tokens: readonly Token[], fullWidth: number, options: Ma
 	const styles = markdownStyles(options.theme, colorful);
 	const prose = proseContext(options.theme, options.textStyle);
 	const leaf = options.stream ? lastLeaf(tokens) : undefined;
+	const latex: LatexOptions = { trueColor: options.theme.depth === "truecolor", italics: options.theme.italics };
 	return {
 		options,
 		styles,
 		inline: {
 			styles,
 			hyperlinks: options.hyperlinks ?? false,
+			linkUrls: drawsLinkUrls(options),
 			linkTarget: options.linkTarget,
 			extensionLink: extensionLinkTest(options.linkSchemes ?? []),
 			styledUnderlines: options.styledUnderlines,
 			marks: options.marks,
+			latex,
 		},
 		prose,
 		header:
 			colorful && options.textStyle
 				? proseContext(
-						options.theme,
-						options.textStyle
-							.split(" ")
-							.filter(token => ATTRIBUTE_TOKENS[token])
-							.join(" "),
-					)
+					options.theme,
+					options.textStyle
+						.split(" ")
+						.filter(token => ATTRIBUTE_TOKENS[token])
+						.join(" "),
+				)
 				: prose,
 		growing: growingTable(leaf),
-		openCode: open && options.boxedCode ? leaf : undefined,
+		openCode: open ? leaf : undefined,
 		fullWidth,
 	};
 }
@@ -853,12 +894,17 @@ function settledCount(tokens: readonly Token[], source: string): number {
 		}
 		next += token.raw.length;
 	}
-	for (;;) {
+	for (; ;) {
 		let settled = cut;
 		while (settled > 0 && tokens[settled - 1]!.type === "space") settled--;
 		if (settled === 0) return 0;
 		const before = tokens[settled - 1]!;
-		const separated = settled < cut || SELF_TERMINATING[before.type] === true || isClosedFence(before);
+		// A fence that interrupts a paragraph ends it as surely as a blank line.
+		const separated =
+			settled < cut ||
+			SELF_TERMINATING[before.type] === true ||
+			isClosedFence(before) ||
+			(before.type === "paragraph" && opensFence(tokens[settled]));
 		if (!separated) return 0;
 		// What the block after the head (past the blank lines) may still turn into decides: a block it may
 		// still join stays out of the head too.
@@ -917,8 +963,10 @@ function blockKey(width: number, options: MarkdownOptions, links: string): strin
 		options.paddingX ?? 0,
 		options.colorful ?? true,
 		options.hyperlinks ?? false,
+		drawsLinkUrls(options),
 		options.textSizing ?? false,
 		options.mermaid ?? true,
+		options.codeFrame ?? false,
 		options.textStyle ?? "",
 		options.codeIndent ?? 2,
 		options.boxedCode ?? false,
@@ -926,6 +974,11 @@ function blockKey(width: number, options: MarkdownOptions, links: string): strin
 		options.linkSchemes?.length ? (options.styledUnderlines ?? false) : false,
 		links,
 	].join("|");
+}
+
+/** Whether named links draw their ` (href)` suffix: always without OSC 8, where the label alone loses the target. */
+function drawsLinkUrls(options: MarkdownOptions): boolean {
+	return options.linkUrls !== false || options.hyperlinks !== true;
 }
 
 /** The reference definitions of a lexed document, as a key part ("" when there are none). */
@@ -1039,10 +1092,17 @@ function renderPriorDefinitions(
 	return renderPart(lexed.tokens, inner, width, options, blockKeys, open, copy, tables);
 }
 
-/**
- * An isolated open fence can publish completed lines before it closes. A
- * diagram, however, can change any row and stays in the ordinary live tail.
- */
+/** An info-bearing opener cannot become prose or be discarded as an orphan closing fence. */
+function opensFence(token: Token | undefined): token is Tokens.Code {
+	return (
+		token?.type === "code" &&
+		(token as Tokens.Code).codeBlockStyle !== "indented" &&
+		fenceLanguage(token as Tokens.Code) !== undefined &&
+		token.raw.includes("\n")
+	);
+}
+
+/** An isolated open fence can publish completed lines. Figures stay wholly in the live tail. */
 function streamingFence(
 	tokens: readonly Token[],
 	start: number,
@@ -1050,7 +1110,6 @@ function streamingFence(
 	width: number,
 	options: MarkdownOptions,
 ): MarkdownFrame | undefined {
-	if (!options.boxedCode) return undefined;
 	let fence: Tokens.Code | undefined;
 	for (let i = start; i < tokens.length; i++) {
 		const token = tokens[i]!;
@@ -1061,7 +1120,10 @@ function streamingFence(
 	if (!fence || fence.codeBlockStyle === "indented" || isClosedFence(fence)) return undefined;
 	if (!fence.raw.includes("\n")) return undefined;
 	if (options.codeFigure && isFigureFence(fence, options.codeFigure.language)) return undefined;
-	if (fenceLanguage(fence) === "mermaid" && options.mermaid !== false) return undefined;
+	const lang = fenceLanguage(fence);
+	// A bare fence can turn out to be an orphan close. Boxed mode retains its prior streaming look.
+	if ((!options.boxedCode && !lang) || lang === "svg" || (lang === "mermaid" && options.mermaid !== false))
+		return undefined;
 	const r = createRenderer([fence], width, options, true);
 	const complete = { lines: 0, rows: 0 };
 	const rows = renderCode(r, fence, inner, complete);
@@ -1108,14 +1170,35 @@ function publishedTable(
 	};
 }
 
+/** `options` with the host's look where they leave `colorful`, `mermaid`, `linkUrls` or `codeFrame` unset. */
+function withHostLook(options: MarkdownOptions): MarkdownOptions {
+	if (
+		options.colorful !== undefined &&
+		options.mermaid !== undefined &&
+		options.linkUrls !== undefined &&
+		options.codeFrame !== undefined
+	)
+		return options;
+	const look = markdownLook();
+	return {
+		...options,
+		colorful: options.colorful ?? look.colorful,
+		mermaid: options.mermaid ?? look.mermaid,
+		linkUrls: options.linkUrls ?? look.linkUrls,
+		codeFrame: options.codeFrame ?? look.codeFrame,
+	};
+}
+
 /**
  * Rows of `source` at `width` and the stable prefix among them: the rows of
  * every block before the last one being written (and the blank row after
- * them), plus the top padding. With `stream` off nothing is stable: the
- * caller owns the whole document.
+ * them), plus the top padding, plus the finished lines when that last block
+ * is a fenced code block ({@link streamingFence}). With `stream` off nothing is
+ * stable: the caller owns the whole document.
  */
-export function renderMarkdownFrame(source: string, width: number, options: MarkdownOptions): MarkdownFrame {
+export function renderMarkdownFrame(source: string, width: number, given: MarkdownOptions): MarkdownFrame {
 	if (!source.trim()) return { rows: [], stable: 0 };
+	const options = withHostLook(given);
 	const stream = options.stream ?? false;
 	const normalized = normalizeSource(source, stream);
 	const inner = Math.max(1, width - 2 * (options.paddingX ?? 0));

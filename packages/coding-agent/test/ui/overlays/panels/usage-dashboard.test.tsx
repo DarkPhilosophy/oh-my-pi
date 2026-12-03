@@ -68,15 +68,16 @@ const activity: DailyActivityPoint[] = [0, 1, 2, 5, 9, 40, 120, 300].map((back, 
 }));
 
 type Options = Omit<UsageDashboardOptions, "terminalRows" | "now" | "onClose">;
+const missing = [
+	{ provider: "openai", label: "x@test" },
+	{ provider: "zai", label: "z@test" },
+];
 const DASHBOARDS: Record<string, Partial<Options>> = {
 	full: {
-		refresh: async () => reports().slice(0, 2),
-		unavailableAccounts: [
-			{ provider: "openai", label: "x@test" },
-			{ provider: "zai", label: "z@test" },
-		],
+		refresh: async () => ({ reports: reports().slice(0, 2), unavailableAccounts: missing }),
+		unavailableAccounts: missing,
 	},
-	loading: { loadActivity: () => new Promise(() => {}) },
+	loading: { loadActivity: () => new Promise(() => { }) },
 	empty: { reports: [], loadActivity: async push => push([]) },
 	failed: { loadActivity: () => Promise.reject(new Error(`database locked at ${process.env.HOME}/x.db.`)) },
 	stale: {
@@ -117,16 +118,16 @@ function mountRow(props: UsageRowProps): Mounted {
 	return {
 		view: () => <UsageRow {...props} />,
 		// The recording described with its own clock both times (the steps' contexts never reached it).
-		steps: { "hour12 true": () => {}, "hour12 false": () => {} },
+		steps: { "hour12 true": () => { }, "hour12 false": () => { } },
 	};
 }
 
 function mountDashboard(options: Partial<Options>): Mounted {
 	const model = new UsageDashboardModel({
 		reports: reports(),
-		renderDetail: (width, shown) => `Detail ${width} ${shown.length}\n${"row\n".repeat(40)}end`,
+		renderDetail: (width, data) => `Detail ${width} ${data.reports.length}\n${"row\n".repeat(40)}end`,
 		loadActivity: async push => push(activity),
-		onClose: () => {},
+		onClose: () => { },
 		terminalRows: () => 30,
 		now: () => NOW,
 		...options,
@@ -167,6 +168,31 @@ panelSuite({
 	},
 });
 
+it("returns the mounted terminal Details view to its first row on Home", async () => {
+	const model = new UsageDashboardModel({
+		reports: [],
+		renderDetail: () => Array.from({ length: 40 }, (_, index) => `report row ${index}`).join("\n"),
+		loadActivity: async push => push([]),
+		onClose: () => { },
+		terminalRows: () => 20,
+	});
+	const surface = createSurface(() => ({ main: <UsageDashboard model={model} /> }));
+	const node = () => surface.main()[0]!;
+	const key = (id: string) => node().handlers.onKey?.({ id, kind: "press", raw: id });
+	const terminal = () => Bun.stripANSI(renderBlock(node(), 80, { theme: PLAIN_THEME, height: 20 }).rows.join("\n"));
+	try {
+		await model.loaded;
+		key("tab");
+		key("end");
+		expect(terminal()).not.toContain("report row 0");
+		expect(key("home")).toBe(true);
+		expect(terminal()).toContain("report row 0");
+	} finally {
+		model.close();
+		surface.dispose();
+	}
+});
+
 it("masks accounts and organizations in both native overview and details", async () => {
 	const emails = ["abc-one@example.test", "abc-two@example.test"];
 	const org = "Example Internal Organization";
@@ -183,7 +209,7 @@ it("masks accounts and organizations in both native overview and details", async
 		mergeAccounts: false,
 		renderDetail: () => "",
 		loadActivity: async push => push([]),
-		onClose: () => {},
+		onClose: () => { },
 		terminalRows: () => 30,
 		now: () => NOW,
 	});
@@ -228,9 +254,11 @@ it("keeps scoped quotas separate and uses the same opaque aliases in Overview an
 	];
 	const dashboard = new UsageDashboardModel({
 		reports: source,
-		refresh: async () => source.map((entry, index) =>
-			index === 0 ? { ...entry, metadata: { ...metadata, accountId: "private-routing-A", projectId: "p-b" } } : entry,
-		),
+		refresh: async () => ({
+			reports: source.map((entry, index) =>
+				index === 0 ? { ...entry, metadata: { ...metadata, accountId: "private-routing-A", projectId: "p-b" } } : entry,
+			),
+		}),
 		maskAccountLabels: true,
 		maskOrganizationNames: true,
 		mergeAccounts: false,
@@ -362,7 +390,9 @@ it("preserves distinguishing narrow account headings and organization aliases ac
 		maskOrganizationNames: true,
 		mergeAccounts: false,
 		renderDetail: () => "",
-		refresh: async () => source.map(r => ({ ...r, metadata: { ...r.metadata, orgName: "Renamed Example Team" } })),
+		refresh: async () => ({
+			reports: source.map(r => ({ ...r, metadata: { ...r.metadata, orgName: "Renamed Example Team" } })),
+		}),
 		loadActivity: async push => push([]),
 		onClose: () => { },
 		terminalRows: () => 30,

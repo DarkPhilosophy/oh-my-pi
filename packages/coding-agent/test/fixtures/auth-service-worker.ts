@@ -13,6 +13,11 @@ export interface AuthProbe {
 	key(provider: string, sessionId: string): Promise<string | undefined>;
 	keyError(provider: string, sessionId: string): Promise<{ missingApiKey: boolean; message: string }>;
 	accountId(provider: string, sessionId: string): Promise<string | undefined>;
+	reserveThenReject(
+		provider: string,
+		route: { model: string; tier: string },
+		excludeCredentialIds: ReadonlySet<number>,
+	): Promise<{ selected?: number; afterRejection?: number }>;
 	restrict(provider: string, sessionId: string, identityKeys: string[]): Promise<number>;
 	unrestrict(provider: string, sessionId: string, handle: number): Promise<void>;
 	sameStorage(storage: AuthStorage): Promise<boolean>;
@@ -65,6 +70,13 @@ function buildProbe(storage: AuthStorage): AuthProbe {
 			}
 		},
 		accountId: async (provider, sessionId) => storage.oauth.identity(provider, sessionId)?.accountId,
+		reserveThenReject: async (provider, route, excludeCredentialIds) => {
+			const options = { excludeCredentialIds };
+			const selected = await storage.oauth.reserveCredential(provider, route, options);
+			if (selected) storage.oauth.rejectReserveCredential(provider, route, selected);
+			const afterRejection = await storage.oauth.reserveCredential(provider, route, options);
+			return { selected: selected?.credentialId, afterRejection: afterRejection?.credentialId };
+		},
 		restrict: async (provider, sessionId, identityKeys) =>
 			leases.push(storage.sessions.restrict(provider, sessionId, identityKeys)) - 1,
 		unrestrict: async (provider, sessionId, handle) => {

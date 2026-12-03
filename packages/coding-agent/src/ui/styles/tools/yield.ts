@@ -1,8 +1,4 @@
-/**
- * `yield`: a status box (see `tintBox`): `⢿ Submit Result: target ⟦badge⟧
- * meta`, then the error in full, the data (a JSON tree, or the Markdown
- * source as muted lines, four while collapsed) and a note.
- */
+/** `yield`: a status box with the error, the data (JSON tree or Markdown source) and a note. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
@@ -10,7 +6,7 @@ import { displayLines } from "@oh-my-pi/pi-tui/text/sanitize";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { boxTint, liveMark, nodePlain, nodeStyle, styledLines, tintBox } from "./agent-common";
-import { expandHint, moreLinesHint } from "./frame";
+import { bracketed, expandHint, moreLinesHint } from "./frame";
 import { COLLAPSED_TREE, EXPANDED_TREE, jsonTreeRows } from "./json-tree";
 import { defineToolLook, isExpanded, type ToolProps, toolProps } from "./look";
 
@@ -22,7 +18,7 @@ export function statusHead(cx: PaintContext, props: ToolProps, mark = liveMark(c
 	const theme = cx.theme;
 	let head = `${mark} ${theme.fg("accent", styledText(theme, props.title))}`;
 	if (props.target !== undefined) head += `: ${theme.fg("muted", styledText(theme, props.target))}`;
-	for (const badge of props.badges ?? []) head += ` ${theme.fg(badge.tone ?? "muted", `⟦${badge.text}⟧`)}`;
+	for (const badge of props.badges ?? []) head += ` ${theme.fg(badge.tone ?? "muted", bracketed(theme, badge.text))}`;
 	if (props.meta && props.meta.length > 0)
 		head += ` ${theme.fg("dim", props.meta.map(fact => styledText(theme, fact)).join(" "))}`;
 	return head;

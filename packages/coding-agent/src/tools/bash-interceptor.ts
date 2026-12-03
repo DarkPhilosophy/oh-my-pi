@@ -1,12 +1,17 @@
-/**
- * Bash intent interceptor - redirects common shell patterns to proper tools.
- *
- * When an LLM calls bash with patterns like `grep`, `cat`, `find`, etc.,
- * this interceptor provides helpful error messages directing them to use
- * the specialized tools instead.
- */
-import { extractFlatShellCommandSegments, withoutLeadingEnvironmentAssignments } from "./shell-tokenize";
-import { type BashInterceptorRule, DEFAULT_BASH_INTERCEPTOR_RULES } from "../exec/settings";
+/** Bash intent interceptor: blocks shell patterns (`grep`, `cat`, …) that a dedicated tool should handle. */
+import {
+	extractFlatShellCommandSegments,
+	tokenizeShellSegments,
+	withoutLeadingEnvironmentAssignments,
+} from "./shell-tokenize";
+import type { Settings } from "../config/settings";
+import {
+	type BashInterceptorRule,
+	cfgBashInterceptorEnabled,
+	cfgBashInterceptorForwardSimpleCommands,
+	cfgBashInterceptorPatterns,
+	DEFAULT_BASH_INTERCEPTOR_RULES,
+} from "../exec/settings";
 
 export interface BuiltinForward {
 	/** Hardcoded built-in name; never taken from a user-configured rule. */
@@ -28,29 +33,10 @@ export interface InterceptionResult {
 	forward?: BuiltinForward;
 }
 
-/**
- * Compile bash interceptor rules into regexes, skipping invalid patterns.
- */
-function compileRules(rules: BashInterceptorRule[]): Array<{ rule: BashInterceptorRule; regex: RegExp }> {
-	const compiled: Array<{ rule: BashInterceptorRule; regex: RegExp }> = [];
-	for (const rule of rules) {
-		const flags = rule.flags ?? "";
-		try {
-			compiled.push({ rule, regex: new RegExp(rule.pattern, flags) });
-		} catch {
-			// Skip invalid regex patterns
-		}
-	}
-	return compiled;
-}
-
 function interceptionCandidates(command: string): string[] {
 	const candidates = [command.trim()];
 	for (const segment of extractFlatShellCommandSegments(command)) {
-		// A segment that consumes the previous stage's stdout via `|` reads piped
-		// stdin, which no path-based dedicated tool (read/grep/glob) — nor any
-		// other dedicated tool — can replace, so it is not an interception
-		// candidate. Standalone and first-stage commands still match.
+		// A stage reading piped stdin cannot be replaced by any dedicated tool.
 		if (segment.pipedStdin) continue;
 		candidates.push(segment.text);
 		const withoutAssignments = withoutLeadingEnvironmentAssignments(segment.text);
@@ -181,45 +167,68 @@ function parseSimpleForward(command: string, tool: string): BuiltinForward | und
 	return undefined;
 }
 
-/**
- * Check if a bash command should be intercepted.
- *
- * @param command The bash command to check
- * @param availableTools Set of tool names that are available
- * @returns InterceptionResult indicating if the command should be blocked
- */
+/** Check whether a bash command matches a rule whose suggested tool is available. */
 export function checkBashInterception(
 	command: string,
 	availableTools: string[],
 	rules: BashInterceptorRule[] = DEFAULT_BASH_INTERCEPTOR_RULES,
 	originalCommand = command,
+	planForward = true,
 ): InterceptionResult {
-	const compiled = compileRules(rules);
 	const candidates = interceptionCandidates(command);
-
-	for (const { rule, regex } of compiled) {
-		// Only block if the suggested tool is actually available
-		if (!availableTools.includes(rule.tool)) {
+	for (const rule of rules) {
+		if (!availableTools.includes(rule.tool)) continue;
+		let regex: RegExp;
+		try {
+			regex = new RegExp(rule.pattern, rule.flags ?? "");
+		} catch {
 			continue;
 		}
-
 		for (const candidate of candidates) {
 			// A configured global or sticky regex carries state across calls.
 			regex.lastIndex = 0;
-			if (regex.test(candidate)) {
-				return {
-					block: true,
-					message: `Blocked: ${rule.message}\n\nOriginal command: ${originalCommand}`,
-					suggestedTool: rule.tool,
-					// Only the full command may re-forward. Segment candidates
-					// (pipeline stages, `a && b`, stripped `VAR=1` prefixes) stay
-					// block-only: their semantics cannot be reproduced by a
-					// single built-in tool call.
-					forward: candidate === command.trim() ? parseSimpleForward(candidate, rule.tool) : undefined,
-				};
-			}
+			if (!regex.test(candidate)) continue;
+			return {
+				block: true,
+				message: `Blocked: ${rule.message}\n\nOriginal command: ${originalCommand}`,
+				suggestedTool: rule.tool,
+				// Pipeline stages, chains, and stripped assignments cannot be replaced
+				// by a single tool without changing what the shell would do.
+				forward: planForward && candidate === command.trim() ? parseSimpleForward(candidate, rule.tool) : undefined,
+			};
 		}
 	}
-
 	return { block: false };
+}
+
+/**
+ * Check the raw and cwd-normalized forms. A leading session tool command is
+ * not intercepted, and a named service cannot be redirected to Bash. With
+ * forwarding enabled, prefer an eligible normalized command over a wrapper
+ * match; retain the block if there is no safe built-in replacement.
+ */
+export function bashInterception(
+	settings: Settings,
+	rawCommand: string,
+	command: string,
+	name: string | undefined,
+	toolNames: string[],
+	toolCommands: ReadonlySet<string>,
+	supportsForward: boolean,
+): InterceptionResult | undefined {
+	if (!cfgBashInterceptorEnabled.get(settings)) return undefined;
+	const configuredRules = cfgBashInterceptorPatterns.get(settings);
+	const rules = name === undefined ? configuredRules : configuredRules.filter(rule => rule.tool !== "bash");
+	const canForward =
+		name === undefined && supportsForward && cfgBashInterceptorForwardSimpleCommands.get(settings);
+	let deferred: InterceptionResult | undefined;
+	for (const commandToCheck of rawCommand === command ? [command] : [rawCommand, command]) {
+		const first = tokenizeShellSegments(commandToCheck)[0]?.[0];
+		if (first !== undefined && toolCommands.has(first)) continue;
+		const interception = checkBashInterception(commandToCheck, toolNames, rules, rawCommand, canForward);
+		if (!interception.block) continue;
+		if (!canForward || interception.forward || commandToCheck === command) return interception;
+		deferred = interception;
+	}
+	return deferred;
 }

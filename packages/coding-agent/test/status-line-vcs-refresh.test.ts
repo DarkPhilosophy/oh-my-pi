@@ -1,51 +1,46 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it, setSystemTime, vi } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
+import { EventEmitter } from "node:events";
+import * as fsWatch from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ForgeCliResult } from "@oh-my-pi/pi-coding-agent/utils/forge-cli";
 import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
 import type { VcsGitRepo, VcsHeadState, VcsRepo, VcsStatusSummary } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { disposeStatusLines, flushStatus, lineText, statusLine, statusSession } from "./helpers/session-status-line";
+import { bar, type GitStatus, refHead, useInMemorySettings } from "./helpers/ucodingagen13";
 
 const clean: VcsStatusSummary = { staged: 0, unstaged: 0, untracked: 0 };
-
-beforeAll(async () => {
-	resetSettingsForTest();
-	await Settings.init({ inMemory: true });
-});
-
-afterAll(() => resetSettingsForTest());
+const READ_INTERVAL_MS = 5_000;
+useInMemorySettings();
 
 afterEach(() => {
 	disposeStatusLines();
 	vi.restoreAllMocks();
+	vi.useRealTimers();
 	setSystemTime();
 });
 
-function branch(name: string): VcsHeadState {
-	return { kind: "ref", branch: name, refName: `refs/heads/${name}` };
-}
 
 function checkout(root: string, initialBranch = "main") {
-	const head = vi.fn(async (_signal?: AbortSignal) => branch(initialBranch));
-	const headSync = vi.fn(() => branch(initialBranch));
-	const statusSummary = vi.fn(async (_signal?: AbortSignal) => clean);
+	const head = vi.fn(async (_signal?: AbortSignal) => refHead(initialBranch));
+	const headSync = vi.fn(() => refHead(initialBranch));
+	const statusSummary = vi.fn(async (_signal?: AbortSignal): Promise<VcsStatusSummary | null> => clean);
 	const git = {
 		head,
 		headSync,
 		linkedWorktree: () => null,
 		defaultBranch: async () => "main",
 	} as unknown as VcsGitRepo;
-	const repo = { root: () => root, kind: () => "git", asGit: () => git, statusSummary } as unknown as VcsRepo;
+	const repo = { root: () => root, kind: () => "git", asGit: () => git, statusSummary, watchTarget: () => path.join(root, "HEAD") } as unknown as VcsRepo;
 	return { git, repo, head, headSync, statusSummary };
 }
 
 function jjWorkspace(root: string) {
 	const label = vi.fn(async (_signal?: AbortSignal) => "jj-bookmark");
 	const statusSummary = vi.fn(async (_signal?: AbortSignal) => clean);
-	const repo = { root: () => root, kind: () => "jj", asGit: () => null, label, statusSummary } as unknown as VcsRepo;
+	const repo = { root: () => root, kind: () => "jj", asGit: () => null, label, statusSummary, watchTarget: () => path.join(root, "HEAD") } as unknown as VcsRepo;
 	return { repo, label, statusSummary };
 }
 
@@ -54,31 +49,42 @@ function mockRepos(find: (cwd: string) => VcsRepo | null) {
 	const discover = vi.spyOn(vcs, "repoForDisplay").mockImplementation(find);
 	vi.spyOn(vcs, "repo").mockImplementation(find);
 	vi.spyOn(vcs, "git").mockImplementation(cwd => find(cwd)?.asGit() ?? null);
-	const watchers: { root: string; changed: () => void; stop: () => void }[] = [];
-	const watch = vi.spyOn(vcs, "watch").mockImplementation((repo, changed) => {
+	const watchers: { root: string; changed: (name?: string) => void; stop: () => void }[] = [];
+	const watch = vi.spyOn(fsWatch, "watch").mockImplementation((directory, _options?, changed?) => {
 		const stop = vi.fn();
-		watchers.push({ root: repo.root(), changed, stop });
-		return stop;
+		const watcher = Object.assign(new EventEmitter(), { close: stop });
+		if (changed) watcher.on("change", changed);
+		watchers.push({ root: String(directory), changed: (file = "HEAD") => watcher.emit("change", "rename", file), stop });
+		return watcher as unknown as fsWatch.FSWatcher;
 	});
 	return { discover, watch, watchers };
 }
 
 function footer(cwd: () => string, streaming = () => false, showPr = false) {
-	const session = statusSession({ sessionManager: { getCwd: cwd } });
-	Object.defineProperty(session, "isStreaming", { get: streaming });
-	const line = statusLine(session, {
-		preset: "custom",
-		leftSegments: showPr ? ["git", "pr"] : ["git"],
-		rightSegments: [],
+	let listener: (event: { type: string }) => void = () => { };
+	const session = statusSession({
+		sessionManager: { getCwd: cwd },
+		subscribe: (next: typeof listener) => {
+			listener = next;
+			return () => { };
+		},
 	});
+	Object.defineProperty(session, "isStreaming", { get: streaming });
+	const line = statusLine(session, bar(showPr ? ["git", "pr"] : ["git"]));
+	const repaint = async (): Promise<string> => {
+		line.refresh();
+		lineText(line);
+		await flushStatus();
+		return lineText(line);
+	};
 	return {
 		line,
 		paint: () => lineText(line),
-		async repaint() {
-			line.refresh();
-			lineText(line);
+		repaint,
+		async emit(type: string) {
+			listener({ type });
 			await flushStatus();
-			return lineText(line);
+			return repaint();
 		},
 	};
 }
@@ -87,6 +93,20 @@ function clock() {
 	let now = Date.now();
 	setSystemTime(now);
 	return (ms: number) => setSystemTime((now += ms));
+}
+
+/** Event-driven fixture, with the same asynchronous native reads as the watcher tests. */
+function gitLine(cwd: string, branch: string, counts?: () => Promise<GitStatus | null>) {
+	const git = checkout(cwd, branch);
+	if (counts) git.statusSummary.mockImplementation(counts);
+	mockRepos(() => git.repo);
+	return { ...footer(() => cwd), git };
+}
+
+function statuses(...results: GitStatus[]) {
+	const fn = vi.fn<() => Promise<GitStatus | null>>();
+	for (const result of results) fn.mockResolvedValueOnce(result);
+	return fn;
 }
 
 describe("status line VCS refresh", () => {
@@ -213,10 +233,10 @@ describe("status line VCS refresh", () => {
 		expect(oldSignal?.aborted).toBe(true);
 		expect(git.head).toHaveBeenCalledTimes(2);
 		expect(git.headSync).not.toHaveBeenCalled();
-		newer.resolve(branch("new-head"));
+		newer.resolve(refHead("new-head"));
 		await flushStatus();
 		expect(view.paint()).toContain("new-head");
-		old.resolve(branch("stale-head"));
+		old.resolve(refHead("stale-head"));
 		await flushStatus();
 		expect(view.paint()).toContain("new-head");
 		expect(view.paint()).not.toContain("stale-head");
@@ -228,7 +248,7 @@ describe("status line VCS refresh", () => {
 		const { watchers } = mockRepos(() => git.repo);
 		const view = footer(() => cwd);
 		expect(await view.repaint()).toContain("before-change");
-		git.head.mockResolvedValue(branch("after-change"));
+		git.head.mockResolvedValue(refHead("after-change"));
 		git.statusSummary.mockResolvedValue({ ...clean, untracked: 4 });
 		watchers[0]!.changed();
 		view.paint();
@@ -237,7 +257,7 @@ describe("status line VCS refresh", () => {
 		expect(view.line.facts().git?.status?.untracked).toBe(4);
 	});
 
-	it("falls back to bounded HEAD refresh without polling idle Git counts when the watch fails", async () => {
+	it("refreshes on an explicit command when the watch fails, without reading while idle", async () => {
 		const cwd = "/repo/watch-failure";
 		const git = checkout(cwd, "before-change");
 		const { watch } = mockRepos(() => git.repo);
@@ -247,12 +267,76 @@ describe("status line VCS refresh", () => {
 		const view = footer(() => cwd);
 		const tick = clock();
 		expect(await view.repaint()).toContain("before-change");
-		git.head.mockResolvedValue(branch("after-change"));
-		tick(1_000);
+		git.head.mockResolvedValue(refHead("after-change"));
+		tick(60_000);
 		expect(await view.repaint()).toContain("before-change");
-		tick(4_001);
-		expect(await view.repaint()).toContain("after-change");
 		expect(git.statusSummary).toHaveBeenCalledTimes(1);
+		view.line.refreshVcs();
+		expect(await view.repaint()).toContain("after-change");
+		expect(git.statusSummary).toHaveBeenCalledTimes(2);
+	});
+	it("reads nothing while the terminal shows the checkout itself", async () => {
+		const statusSummary = statuses({ staged: 1, unstaged: 0, untracked: 0 });
+		const { line, repaint } = gitLine("/repo/homed", "homed-branch", statusSummary);
+		line.setCheckoutHomed(true);
+		expect(await repaint()).not.toContain("homed-branch");
+		expect(statusSummary).not.toHaveBeenCalled();
+		line.setCheckoutHomed(false);
+		expect(await repaint()).toContain("homed-branch");
+		expect(statusSummary).toHaveBeenCalledTimes(1);
+	});
+
+	it("re-reads working-tree counts when a run starts and when a turn ends, not on repaints", async () => {
+		vi.useFakeTimers();
+		const statusSummary = statuses(
+			{ staged: 1, unstaged: 0, untracked: 0 },
+			{ staged: 0, unstaged: 7, untracked: 0 },
+			{ staged: 0, unstaged: 0, untracked: 3 },
+		);
+		const { line, emit, repaint } = gitLine("/repo/turns", "main", statusSummary);
+		expect(await repaint()).toContain("+1");
+
+		// Repaints and other session events reuse the facts.
+		line.refresh();
+		await emit("message_end");
+		expect(statusSummary).toHaveBeenCalledTimes(1);
+
+		vi.advanceTimersByTime(READ_INTERVAL_MS);
+		expect(await emit("turn_end")).toContain("*7");
+		vi.advanceTimersByTime(READ_INTERVAL_MS);
+		expect(await emit("agent_start")).toContain("?3");
+		expect(statusSummary).toHaveBeenCalledTimes(3);
+	});
+
+	it("reads at most once per interval and runs a skipped read once the run yields", async () => {
+		vi.useFakeTimers();
+		const statusSummary = statuses(
+			{ staged: 1, unstaged: 0, untracked: 0 },
+			{ staged: 0, unstaged: 4, untracked: 0 },
+		);
+		const { emit, repaint } = gitLine("/repo/busy", "main", statusSummary);
+		await repaint();
+
+		// A turn ending right after the last read does not read again.
+		await emit("turn_end");
+		expect(statusSummary).toHaveBeenCalledTimes(1);
+
+		// The run yields: the skipped read runs once the interval is up.
+		await emit("agent_end");
+		vi.advanceTimersByTime(READ_INTERVAL_MS);
+		expect(await repaint()).toContain("*4");
+		expect(statusSummary).toHaveBeenCalledTimes(2);
+	});
+
+	it("re-reads git facts after a user command", async () => {
+		vi.useFakeTimers();
+		const { line, git, repaint } = gitLine("/repo/head", "before");
+		expect(await repaint()).toContain("before");
+		git.head.mockResolvedValue(refHead("after"));
+		line.refreshVcs();
+		expect(await repaint()).toContain("before");
+		vi.advanceTimersByTime(READ_INTERVAL_MS);
+		expect(await repaint()).toContain("after");
 	});
 
 	it("does not query an ancestor Jujutsu workspace while nested Git HEAD is pending or after it fails", async () => {
@@ -277,11 +361,12 @@ describe("status line VCS refresh", () => {
 		const cwd = "/repo/later";
 		const git = checkout(cwd, "created-later");
 		let exists = false;
-		const { discover } = mockRepos(() => (exists ? git.repo : null));
+		const { discover, watchers } = mockRepos(() => (exists ? git.repo : null));
 		const view = footer(() => cwd);
 		const tick = clock();
 		expect(await view.repaint()).not.toContain("created-later");
 		exists = true;
+		watchers[0]!.changed(".git");
 		tick(1_000);
 		await view.repaint();
 		expect(discover).toHaveBeenCalledTimes(1);
@@ -291,7 +376,7 @@ describe("status line VCS refresh", () => {
 		await view.repaint();
 		await view.repaint();
 		expect(git.head).toHaveBeenCalledTimes(1);
-		pending.resolve(branch("created-later"));
+		pending.resolve(refHead("created-later"));
 		await flushStatus();
 		expect(view.paint()).toContain("created-later");
 		expect(discover).toHaveBeenCalledTimes(2);
@@ -334,7 +419,7 @@ describe("status line VCS refresh", () => {
 		await view.repaint();
 		const oldSignal = a.head.mock.calls[1]?.[0];
 		cwd = "/repo/b";
-		view.line.applyCwdChange();
+		view.line.invalidateVcs();
 		expect(watchers[0]!.stop).toHaveBeenCalledTimes(1);
 		expect(view.paint()).not.toContain("branch-a");
 		expect(await view.repaint()).toContain("branch-b");
@@ -342,16 +427,19 @@ describe("status line VCS refresh", () => {
 		await view.repaint();
 		expect(b.head).toHaveBeenCalledTimes(1);
 		cwd = "/no/repo";
-		view.line.applyCwdChange();
+		view.line.invalidateVcs();
 		expect(await view.repaint()).not.toContain("branch-b");
-		expect(watchers.map(w => w.root)).toEqual(["/repo/a", "/repo/b"]);
+		expect(watchers.map(w => w.root)).toEqual(["/repo/a", "/repo/b", "/no/repo"]);
 		expect(oldSignal?.aborted).toBe(true);
-		oldHead.resolve(branch("obsolete-head"));
+		oldHead.resolve(refHead("obsolete-head"));
 		await flushStatus();
 		expect(view.paint()).not.toContain("obsolete-head");
-		expect(watchers).toHaveLength(2);
+		expect(watchers).toHaveLength(3);
 		expect(watchers[1]!.stop).toHaveBeenCalledTimes(1);
 		tick(5_001);
+		await view.repaint();
+		expect(discover.mock.calls.filter(([dir]) => dir === cwd)).toHaveLength(1);
+		watchers[2]!.changed(".jj");
 		await view.repaint();
 		expect(discover.mock.calls.filter(([dir]) => dir === cwd)).toHaveLength(2);
 	});
@@ -367,7 +455,7 @@ describe("status line VCS refresh", () => {
 		view.line.setSession(statusSession({ sessionManager: { getCwd: () => childCwd } }), "child");
 		expect(await view.repaint()).toContain("child-branch");
 		expect(watchers[0]!.stop).toHaveBeenCalledTimes(1);
-		child.head.mockResolvedValue(branch("child-moved"));
+		child.head.mockResolvedValue(refHead("child-moved"));
 		watchers[1]!.changed();
 		expect(await view.repaint()).toContain("child-moved");
 		view.line.previewSettings({ preset: "custom", leftSegments: ["session_name"], rightSegments: [] });
@@ -391,7 +479,7 @@ describe("status line VCS refresh", () => {
 		await view.repaint();
 		await flushStatus();
 		expect(run).toHaveBeenCalledTimes(1);
-		git.head.mockResolvedValue(branch("new-feature"));
+		git.head.mockResolvedValue(refHead("new-feature"));
 		watchers[0]!.changed();
 		await view.repaint();
 		await flushStatus();
@@ -417,8 +505,6 @@ describe("status line VCS refresh", () => {
 		};
 		try {
 			await see("origin-branch");
-			// Give the native watchFile subscription its initial stat before moving the inode.
-			await Bun.sleep(vcs.HEAD_WATCH_INTERVAL_MS);
 			for (const name of ["first-switch", "second-switch"]) {
 				await Bun.write(`${head}.lock`, `ref: refs/heads/${name}\n`);
 				await fs.rename(`${head}.lock`, head);

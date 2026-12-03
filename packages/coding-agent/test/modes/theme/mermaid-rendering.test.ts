@@ -11,14 +11,6 @@ import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 const restoreTheme = currentTheme();
 afterAll(() => setCurrentTheme(restoreTheme));
 
-const workspaceTree = {
-	rootPath: "/tmp/project",
-	rendered: "",
-	truncated: false,
-	totalLines: 0,
-	agentsMdFiles: [],
-};
-
 await Settings.init({ inMemory: true });
 
 describe("Mermaid rendering setting", () => {
@@ -29,7 +21,7 @@ describe("Mermaid rendering setting", () => {
 			contextFiles: [],
 			skills: [],
 			toolNames: [],
-			workspaceTree,
+			workspaceTree: { rootPath: "/tmp/project", rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
 		};
 		const disabled = await buildSystemPrompt({ ...options, renderMermaid: false });
 		const enabled = await buildSystemPrompt({ ...options, renderMermaid: true });
@@ -64,9 +56,7 @@ describe("Mermaid rendering setting", () => {
 
 		const rendered = mermaidRows("stateDiagram-v2\n  [*] --> Capture\n  Capture --> [*]", 80, titanium)?.join("\n");
 		if (rendered === undefined) throw new Error("Mermaid diagram did not render");
-		expect(rendered).toContain(`${muted}╔`);
-		expect(rendered).toContain(`${muted}║`);
-		expect(rendered).toContain(`${muted}╚`);
+		for (const glyph of "╔║╚") expect(rendered).toContain(`${muted}${glyph}`);
 		for (const glyph of "╔═╗║╚╝") expect(rendered).not.toContain(`${text}${glyph}`);
 		expect(rendered).not.toContain(sgr("border"));
 		expect(rendered).not.toContain(sgr("borderMuted"));

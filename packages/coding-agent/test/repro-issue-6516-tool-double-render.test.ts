@@ -429,28 +429,26 @@ describe("issue #6516 — tool output appears twice", () => {
 			buildSessionContext(entries, undefined, undefined, { transcript: true }),
 		);
 
-		const live = new ToolExecutionComponent(
-			"task",
-			{ description: "historical task", prompt: "go" },
-			{},
-			undefined,
-			mode.ui,
-			tempDir.path(),
-			"call-1",
-		);
+		const live = mode.presentToolCall({
+			name: "task",
+			args: { description: "historical task", prompt: "go" },
+			tool: undefined,
+			cwd: tempDir.path(),
+			id: "call-1",
+		});
 		live.updateResult(
 			{ content: [{ type: "text", text: "historical task is running" }], details: runningDetails, isError: false },
 			true,
 			"call-1",
 		);
-		created.push(live);
-		mode.chatContainer.addChild(live);
 		mode.pendingTools.set("call-1", live);
 
 		mode.rebuildChatFromMessages();
 
-		const rendered = Bun.stripANSI(mode.chatContainer.render(120).join("\n"));
+		const rendered = transcriptText(mode.shell);
 		expect(mode.pendingTools.get("call-1")).toBe(live);
+		expect(rendered).toContain(laterText);
+		expect(rendered.indexOf("historical task")).toBeGreaterThanOrEqual(0);
 		expect(rendered.indexOf("historical task")).toBeLessThan(rendered.indexOf(laterText));
 	});
 });

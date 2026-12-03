@@ -28,7 +28,7 @@ import { toolCapability } from "@oh-my-pi/pi-coding-agent/capability/tool";
 import type { LoadContext, Provider } from "@oh-my-pi/pi-coding-agent/capability/types";
 // Register all discovery providers as a side effect.
 import "@oh-my-pi/pi-coding-agent/discovery";
-import { getPreloadedPluginRoots, injectPluginDirRoots } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
+import { getPreloadedPluginRoots, injectPluginDirRoots, listClaudePluginRoots } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import {
 	clearOmpExtensionCliRoots,
 	getInjectedOmpExtensionCliRoots,
@@ -248,19 +248,27 @@ test("keeps CLI extension and plugin roots isolated between concurrent session c
 
 	const firstScope = createProjectDirScope(project);
 	const secondScope = createProjectDirScope(otherProject);
-	await firstScope.run(async () => {
-		injectOmpExtensionCliRoots([ext], home, project);
-		await injectPluginDirRoots(home, [path.relative(project, ext)], project);
-	});
-	await secondScope.run(async () => {
-		injectOmpExtensionCliRoots([otherExtension], home, otherProject);
-		await injectPluginDirRoots(home, [path.relative(otherProject, otherExtension)], otherProject);
-	});
+	await Promise.all([
+		firstScope.run(async () => {
+			injectOmpExtensionCliRoots([ext], home, project);
+			await injectPluginDirRoots(home, [path.relative(project, ext)], project);
+		}),
+		secondScope.run(async () => {
+			injectOmpExtensionCliRoots([otherExtension], home, otherProject);
+			await injectPluginDirRoots(home, [path.relative(otherProject, otherExtension)], otherProject);
+		}),
+	]);
 
 	expect(firstScope.run(() => getInjectedOmpExtensionCliRoots().map(root => root.path))).toEqual([ext]);
 	expect(secondScope.run(() => getInjectedOmpExtensionCliRoots().map(root => root.path))).toEqual([otherExtension]);
 	expect(firstScope.run(() => getPreloadedPluginRoots().map(root => root.path))).toEqual([ext]);
 	expect(secondScope.run(() => getPreloadedPluginRoots().map(root => root.path))).toEqual([otherExtension]);
+	const [first, second] = await Promise.all([
+		firstScope.run(() => listClaudePluginRoots(home, project)),
+		secondScope.run(() => listClaudePluginRoots(home, otherProject)),
+	]);
+	expect(first.roots.map(root => root.path)).toEqual([ext]);
+	expect(second.roots.map(root => root.path)).toEqual([otherExtension]);
 });
 
 test("relative CLI roots rebind when resume switches projects", async () => {

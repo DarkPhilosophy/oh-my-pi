@@ -13,12 +13,12 @@ function report(email: string, orgName: string, orgId: string, accountId: string
 		resetCredits: { availableCount: 2, redeemableCount: 0, reason: `Reset unavailable for ${orgName}` },
 		limits: limits
 			? ["weekly", "daily"].map(windowId => ({
-					id: windowId,
-					label: windowId,
-					scope: { provider: "anthropic", accountId, windowId },
-					amount: { unit: "percent", usedFraction: 0.25 },
-					notes: [`Limit note for ${orgName}`],
-				}))
+				id: windowId,
+				label: windowId,
+				scope: { provider: "anthropic", accountId, windowId },
+				amount: { unit: "percent", usedFraction: 0.25 },
+				notes: [`Limit note for ${orgName}`],
+			}))
 			: [],
 	};
 }
@@ -29,7 +29,7 @@ function render(reports: UsageReport[], maskAccountLabels: boolean, maskOrganiza
 			"usage.maskAccountLabels": maskAccountLabels,
 			"usage.maskOrganizationNames": maskOrganizationNames,
 		}),
-		session: { model: undefined, fetchUsageReports: async () => reports },
+		session: { model: undefined, fetchUsageReports: async () => reports, getSessionStats: () => ({}) },
 	} as unknown as SlashCommandRuntime;
 	return buildUsageReportText(runtime);
 }

@@ -1,4 +1,4 @@
-import { expect, it } from "bun:test";
+import { afterAll, beforeAll, expect, it } from "bun:test";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import type { GitTuiHost } from "../../../../src/cli/git-tui/model/git-tui";
 import type {
@@ -10,12 +10,17 @@ import type {
 } from "../../../../src/cli/git-tui/model/state";
 import { GitApp, GitAppModel } from "../../../../src/ui/apps/git";
 import { presentGitApp } from "../../../../src/cli/git-tui";
+import { setKeyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
 import { ensureTheme } from "../../../../src/ui/theme/service";
 import { createModeTerminal, type ModeTerminal } from "../../../helpers/mode-terminal";
 import { nativeShell } from "../../../helpers/native-shell";
 import { type AppDriver, appSuite } from "../harness";
 
 process.env.TZ = "UTC";
+
+// Key hints draw macOS modifier glyphs (`⌥↑`) here on every host; Linux spells them out (`Alt+↑`).
+beforeAll(() => setKeyHintPlatform("darwin"));
+afterAll(() => setKeyHintPlatform(undefined));
 
 interface AppInputs {
 	readonly model: GitViewState;
@@ -45,7 +50,7 @@ function fakeModel(inputs: Pick<AppInputs, "model" | "contents">): GitTuiModel {
 		state[to] = [...state[to], ...moving.map(file => ({ ...file, area: to }))];
 		dirty = true;
 	};
-	return {
+	const model: GitTuiModel = {
 		get cwd() {
 			return state.cwd;
 		},
@@ -98,6 +103,30 @@ function fakeModel(inputs: Pick<AppInputs, "model" | "contents">): GitTuiModel {
 		},
 		applyPatch: async () => {},
 	};
+	return model;
+}
+
+/** A dirty tree with one unstaged file whose diff is `contents`, or a clean tree at `headCommit`. */
+function fixtureModel(contents: AppInputs["contents"], headCommit: GitViewState["headCommit"] = null): GitTuiModel {
+	const unstaged: ChangedFile[] = headCommit ? [] : [{ path: "fixture.txt", kind: "modified", area: "unstaged" }];
+	return fakeModel({
+		model: { cwd: "/fixture", branch: "test", clean: !!headCommit, unstaged, staged: [], headCommit },
+		contents,
+	});
+}
+
+/** A host whose AI features must not run. */
+function offlineHost(model: GitTuiModel): GitTuiHost {
+	return {
+		model,
+		createAvatarSource: () => ({ get: () => null }),
+		aiStage: async () => {
+			throw new Error("unexpected AI stage");
+		},
+		generateCommitMessage: async () => {
+			throw new Error("unexpected commit generation");
+		},
+	};
 }
 
 /** The real fullscreen entry on a memory terminal; no repository operation can reach live Git. */
@@ -107,27 +136,8 @@ async function withGitScreen(run: (term: ModeTerminal, app: GitAppModel, closed:
 	const shell = term.frame.shell;
 	await term.start();
 	shell.setInlineMouse("any");
-	const model = fakeModel({
-		model: {
-			cwd: "/fixture",
-			branch: "test",
-			clean: false,
-			unstaged: [{ path: "fixture.txt", kind: "modified", area: "unstaged" }],
-			staged: [],
-			headCommit: null,
-		},
-		contents: { kind: "asset", old: { kind: "empty" }, new: { kind: "binary", byteLength: 1 } },
-	});
-	const closed = presentGitApp(shell, {
-		model,
-		createAvatarSource: () => ({ get: () => null }),
-		aiStage: async () => {
-			throw new Error("unexpected AI stage");
-		},
-		generateCommitMessage: async () => {
-			throw new Error("unexpected commit generation");
-		},
-	});
+	const model = fixtureModel({ kind: "asset", old: { kind: "empty" }, new: { kind: "binary", byteLength: 1 } });
+	const closed = presentGitApp(shell, offlineHost(model));
 	const view = shell.overlays.top()!.node.children()[0]!;
 	const app = (view.props() as { term: { app: GitAppModel } }).term.app;
 	try {
@@ -205,6 +215,8 @@ it("routes bracketed paste to the active Git field only", () =>
 		expect(app.sidebar.summary()).toEqual({ text: "afixitb", cursor: 6 });
 		term.press("enter");
 		term.paste("first\r\nsecond");
+		// Input behind an Enter is delivered on the next event-loop turn, to whatever the Enter focused.
+		await Bun.sleep(5);
 		expect(app.sidebar.description().text).toBe("first\nsecond");
 
 		const section = term.screen().findIndex(row => row.includes("Unstaged Files"));
@@ -219,27 +231,8 @@ it("routes bracketed paste to the active Git field only", () =>
 it("sends Tern the toolbar and sidebar as buttons whose clicks stage and close", async () => {
 	ensureTheme();
 	await using ui = await nativeShell();
-	const model = fakeModel({
-		model: {
-			cwd: "/fixture",
-			branch: "test",
-			clean: false,
-			unstaged: [{ path: "fixture.txt", kind: "modified", area: "unstaged" }],
-			staged: [],
-			headCommit: null,
-		},
-		contents: { kind: "text", oldText: "a\n", newText: "b\n" },
-	});
-	const closed = presentGitApp(ui.shell, {
-		model,
-		createAvatarSource: () => ({ get: () => null }),
-		aiStage: async () => {
-			throw new Error("unexpected AI stage");
-		},
-		generateCommitMessage: async () => {
-			throw new Error("unexpected commit generation");
-		},
-	});
+	const model = fixtureModel({ kind: "text", oldText: "a\n", newText: "b\n" });
+	const closed = presentGitApp(ui.shell, offlineHost(model));
 	await settle();
 	expect(ui.node("button", "prev-hunk").p).toEqual({
 		role: "omp.app.ibtn",
@@ -275,6 +268,63 @@ it("sends Tern the toolbar and sidebar as buttons whose clicks stage and close",
 	ui.click("button", "close");
 	await closed;
 	expect(ui.shell.overlays.open()).toBe(false);
+});
+
+it("scrolls the focused Git commit diff with arrow and page keys without switching files", async () => {
+	ensureTheme();
+	await using ui = await nativeShell();
+	ui.send({ ev: "features", features: ["aside", "settle", "scroll"] });
+	const model = fixtureModel(
+		{
+			kind: "text",
+			oldText: "",
+			newText: Array.from({ length: 100 }, (_, line) => `Added line ${line + 1}\n`).join(""),
+		},
+		{
+			sha: "0123456789",
+			shortSha: "0123456",
+			subject: "Change two files",
+			body: "",
+			authorName: "Test",
+			authorEmail: "test@example.com",
+			authorDate: "2026-01-01T00:00:00Z",
+			parents: ["1234567890"],
+			files: [
+				{ path: "a.txt", kind: "added", area: "commit" },
+				{ path: "b.txt", kind: "added", area: "commit" },
+			],
+			filesLoaded: true,
+		},
+	);
+	const closed = presentGitApp(ui.shell, offlineHost(model));
+	await settle();
+	const diff = ui.node("diff");
+	expect(diff.p.path).toBe("a.txt");
+	ui.type("\x1b[A");
+	expect(ui.scrolls()).toEqual([]);
+
+	ui.type("\r");
+	await settle();
+	for (const key of ["\x1b[B", "\x1b[A", "\x1b[6~", "\x1b[6~", "\x1b[5~", "G", "g"]) {
+		ui.type(key);
+		await settle();
+	}
+	expect(ui.scrolls()).toEqual([
+		[diff.id, "line-down"],
+		[diff.id, "line-up"],
+		[diff.id, "page-down"],
+		[diff.id, "page-down"],
+		[diff.id, "page-up"],
+		[diff.id, "end"],
+		[diff.id, "start"],
+	]);
+	expect(ui.node("diff").p.path).toBe("a.txt");
+
+	ui.type("]");
+	await settle();
+	expect(ui.node("diff").p.path).toBe("b.txt");
+	ui.type("q");
+	await closed;
 });
 
 /** SGR mouse bytes as a pointer event (0-based cells). */

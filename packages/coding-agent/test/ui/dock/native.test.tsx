@@ -85,22 +85,15 @@ const working: WorkingSpec = {
 };
 
 describe("working row", () => {
-	test("turn", () =>
-		expectTree(
-			fixtures.working,
-			described(() => <WorkingRow spec={working} now={() => NOW} />),
-		));
-	test("session accent", () =>
-		expectTree(
-			fixtures.workingAccent,
-			described(() => (
-				<WorkingRow spec={{ ...working, accent: { main: "#00b4ff", dim: "#0082b3" } }} now={() => NOW} />
-			)),
-		));
-	test("compaction", () =>
-		expectTree(
-			fixtures.compaction,
-			described(() => (
+	const cases: [keyof typeof fixtures, () => JSXNode][] = [
+		["working", () => <WorkingRow spec={working} now={() => NOW} />],
+		[
+			"workingAccent",
+			() => <WorkingRow spec={{ ...working, accent: { main: "#00b4ff", dim: "#0082b3" } }} now={() => NOW} />,
+		],
+		[
+			"compaction",
+			() => (
 				<WorkingRow
 					spec={{
 						label: "Compacting context…",
@@ -110,29 +103,34 @@ describe("working row", () => {
 					}}
 					now={() => NOW}
 				/>
-			)),
-		));
-	test("retry countdown", () =>
-		expectTree(
-			fixtures.retry,
-			described(() => (
+			),
+		],
+		[
+			"retry",
+			() => (
 				<WorkingRow
 					spec={{
 						label: "",
 						startedAt: NOW - 1000,
-						variant: {
-							kind: "retry",
-							attempt: 1,
-							max: 3,
-							delayMs: 4000,
-							reason: "529 Overloaded",
-						},
+						variant: { kind: "retry", attempt: 1, max: 3, delayMs: 4000, reason: "529 Overloaded" },
 						interruptKey: "escape",
 					}}
 					now={() => NOW}
 				/>
-			)),
-		));
+			),
+		],
+		[
+			"noInterrupt",
+			() => (
+				<WorkingRow
+					spec={{ label: "Compacting context…", startedAt: NOW, variant: { kind: "compaction" } }}
+					now={() => NOW}
+				/>
+			),
+		],
+		["retryHint", () => <RetryHint retryKey="f5" />],
+	];
+	test.each(cases)("%s", (fixture, factory) => expectTree(fixtures[fixture], described(factory)));
 	test("a native peer without meters still sees retry activity and can cancel", async () => {
 		const shell = new Shell();
 		let cancelled = false;
@@ -155,25 +153,6 @@ describe("working row", () => {
 		ui.click("row", "stop");
 		expect(cancelled).toBe(true);
 	});
-	test("no stop control", () =>
-		expectTree(
-			fixtures.noInterrupt,
-			described(() => (
-				<WorkingRow
-					spec={{
-						label: "Compacting context…",
-						startedAt: NOW,
-						variant: { kind: "compaction" },
-					}}
-					now={() => NOW}
-				/>
-			)),
-		));
-	test("retry hint", () =>
-		expectTree(
-			fixtures.retryHint,
-			described(() => <RetryHint retryKey="f5" />),
-		));
 });
 
 function queueFixture(fixture: DescribedNode): DescribedNode {
@@ -183,42 +162,39 @@ function queueFixture(fixture: DescribedNode): DescribedNode {
 	return fixture.c ? { ...fixture, c: fixture.c.map(queueFixture) } : fixture;
 }
 
-describe("queued messages", () => {
-	test("two groups", () => {
-		const model = new QueueModel();
-		model.groups.set([
+test("keeps line breaks and indentation while leaving Edit reachable", () => {
+	const source = "first line\n\n    indented second\r\nthird\twith tab";
+	const model = new QueueModel();
+	model.groups.set([{ label: "Steering", messages: [source] }]);
+	const queue = described(() => <QueuedMessages model={model} />);
+	const pill = queue.c?.find(item => item.p?.role === "omp.queue.item");
+	const text = pill?.c?.find(item => item.k === "text");
+	expect(text?.p).toMatchObject({
+		text: "first line\n\n    indented second\nthird   with tab",
+		wrap: "word",
+		grow: 1,
+	});
+	expect(text?.p?.truncate).toBeUndefined();
+	expect(pill?.c?.find(item => item.p?.role === "omp.queue.edit")?.p?.actions).toEqual({ click: "queue.edit" });
+	expect(model.groups()[0]?.messages[0]).toBe(source);
+});
+
+test.each([
+	[
+		"queue",
+		[
 			{ label: "Steering", messages: ["also update the README"] },
 			{ label: "After yield", messages: ["then summarize\nthe diff"] },
-		]);
-		expectTree(
-			queueFixture(fixtures.queue),
-			described(() => <QueuedMessages model={model} />),
-		);
-	});
-	test("one message", () => {
-		const model = new QueueModel();
-		model.groups.set([{ label: "Steering", messages: ["one"] }]);
-		expectTree(
-			queueFixture(fixtures.queueOne),
-			described(() => <QueuedMessages model={model} />),
-		);
-	});
-	test("keeps line breaks and indentation while leaving Edit reachable", () => {
-		const source = "first line\n\n    indented second\r\nthird\twith tab";
-		const model = new QueueModel();
-		model.groups.set([{ label: "Steering", messages: [source] }]);
-		const queue = described(() => <QueuedMessages model={model} />);
-		const pill = queue.c?.find(item => item.p?.role === "omp.queue.item");
-		const text = pill?.c?.find(item => item.k === "text");
-		expect(text?.p).toMatchObject({
-			text: "first line\n\n    indented second\nthird   with tab",
-			wrap: "word",
-			grow: 1,
-		});
-		expect(text?.p?.truncate).toBeUndefined();
-		expect(pill?.c?.find(item => item.p?.role === "omp.queue.edit")?.p?.actions).toEqual({ click: "queue.edit" });
-		expect(model.groups()[0]?.messages[0]).toBe(source);
-	});
+		],
+	],
+	["queueOne", [{ label: "Steering", messages: ["one"] }]],
+] as const)("queued messages: %s", (fixture, groups) => {
+	const model = new QueueModel();
+	model.groups.set(groups.map(group => ({ ...group, messages: [...group.messages] })));
+	expectTree(
+		queueFixture(fixtures[fixture]),
+		described(() => <QueuedMessages model={model} />),
+	);
 });
 
 test("model cycle track", () => {
@@ -310,13 +286,17 @@ const agent: TrayAgentItem = {
 	ref: "Anna",
 	name: "Anna",
 	status: "running",
+	why: "",
 	aria: "Anna, running",
 	look: true,
 	acted: NOW - 100,
 	waiting: false,
 	unread: 2,
-	tool: "grep",
-	text: "greet(",
+	tool: "Edit",
+	text: "greet.ts",
+	added: 42,
+	removed: 12,
+	callFailed: false,
 	type: "explore",
 	model: "opus-4.5",
 	tools: 6,
@@ -338,6 +318,7 @@ const job: TrayJobItem = {
 	view: undefined,
 	output: "a\nb\nc",
 	command: "bun test --watch",
+	why: "exit 1",
 };
 const done: TrayDoneItem = {
 	item: "done",
@@ -412,9 +393,9 @@ describe("tray", () => {
 		model.peek.set(undefined);
 		model.main.set("working");
 		model.quiet.set(false);
-		expect(described(tray).p).toEqual({ main: "working", role: "omp.tray" });
+		expect(described(tray).p).toEqual({ hub: true, main: "working", role: "omp.tray" });
 		model.items.set([]);
-		expect(described(tray).p).toEqual({ hidden: true, role: "omp.tray" });
+		expect(described(tray).p).toEqual({ hidden: true, hub: true, role: "omp.tray" });
 	});
 });
 
@@ -540,6 +521,22 @@ describe("HUD pills", () => {
 		model.agentsRunning.set(2);
 		model.agentsInSession.set(3);
 		model.jobsRunning.set(1);
+		const segment = (key: string, aria: string, hint: string, icon: string, tone: string, count: string) => ({
+			k: "row",
+			key,
+			p: {
+				actions: { click: `${key}.open` },
+				align: "center",
+				aria,
+				gap: "xs",
+				role: "omp.hud.seg",
+				title: `${aria}  ${hint}`,
+			},
+			c: [
+				{ k: "icon", key: "icon", p: { name: icon, tone } },
+				{ k: "text", key: "count", p: { spans: [{ s: "num", t: count }], wrap: "none" } },
+			],
+		});
 		expectTree(
 			{
 				k: "row",
@@ -550,54 +547,8 @@ describe("HUD pills", () => {
 						key: "running",
 						p: { align: "center", role: "omp.hud.pill" },
 						c: [
-							{
-								k: "row",
-								key: "agents",
-								p: {
-									actions: { click: "agents.open" },
-									align: "center",
-									aria: "2 agents running",
-									gap: "xs",
-									role: "omp.hud.seg",
-									title: "2 agents running  ←←",
-								},
-								c: [
-									{
-										k: "icon",
-										key: "icon",
-										p: { name: "users", tone: "accent" },
-									},
-									{
-										k: "text",
-										key: "count",
-										p: { spans: [{ s: "num", t: "2" }], wrap: "none" },
-									},
-								],
-							},
-							{
-								k: "row",
-								key: "jobs",
-								p: {
-									actions: { click: "jobs.open" },
-									align: "center",
-									aria: "1 job running",
-									gap: "xs",
-									role: "omp.hud.seg",
-									title: "1 job running  /jobs",
-								},
-								c: [
-									{
-										k: "icon",
-										key: "icon",
-										p: { name: "job", tone: "warning" },
-									},
-									{
-										k: "text",
-										key: "count",
-										p: { spans: [{ s: "num", t: "1" }], wrap: "none" },
-									},
-								],
-							},
+							segment("agents", "2 agents running", "←←", "users", "accent", "2"),
+							segment("jobs", "1 job running", "/jobs", "job", "warning", "1"),
 						],
 					},
 				],

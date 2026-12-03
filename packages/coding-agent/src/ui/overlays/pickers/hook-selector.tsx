@@ -27,6 +27,7 @@ import {
 	signal,
 	type UiEvent,
 } from "@oh-my-pi/pi-tui";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import type { TspPickerItem, TspSpan } from "@oh-my-pi/pi-wire";
 import type { HookSelectorSlider } from "../../../modes/view-model/overlays/hook-selector";
@@ -34,7 +35,7 @@ import { fuzzyFilter } from "../../../utils/fuzzy";
 import { plainInlineMarkdown } from "../../styles/pickers/common";
 import "../../styles/pickers/hook";
 import type { HookLookOption, HookLookTerm } from "../../styles/pickers/hook";
-import { editLine, type LineState } from "../settings/line-edit";
+import { editSearchLine, type LineState } from "../settings/line-edit";
 import { menuCoerce, menuMove } from "./menu";
 import { closeAction, PICKER_KEY, pickerAction } from "./select-sheet";
 import { actionKbd, cancelKbd, confirmKbd } from "../../keys/hints";
@@ -250,13 +251,7 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 			return true;
 		}
 		if (!searchable || SEARCH_EXCLUDED_KEYS[key.id]) return true;
-		const line = search();
-		if (line.text.length === 0) {
-			// An empty search lets Backspace and a leading space through.
-			if (key.id === "backspace") return true;
-			if (key.text !== undefined && key.text.trim().length === 0) return true;
-		}
-		const next = editLine(line, key);
+		const next = editSearchLine(search(), key);
 		if (next) setQuery(next);
 		return true;
 	};
@@ -422,11 +417,13 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 			const text = plainInlineMarkdown(option.label);
 			if (radio) {
 				const filled = selectedIndex() === index;
-				return [{ t: `${filled ? "◉" : "○"} `, s: filled && !isDisabled ? "accent" : "dim" }, { t: text }];
+				const marker = currentTheme().symbols.symbol(filled ? "radio.selected" : "radio.unselected");
+				return [{ t: `${marker} `, s: filled && !isDisabled ? "accent" : "dim" }, { t: text }];
 			}
 			if (props.selectionMarker === "checkbox" && index < markable) {
 				const on = checked.has(index);
-				return [{ t: `${on ? "☑" : "☐"} `, s: on && !isDisabled ? "success" : "dim" }, { t: text }];
+				const marker = currentTheme().symbols.symbol(on ? "checkbox.checked" : "checkbox.unchecked");
+				return [{ t: `${marker} `, s: on && !isDisabled ? "success" : "dim" }, { t: text }];
 			}
 			return [{ t: text }];
 		};

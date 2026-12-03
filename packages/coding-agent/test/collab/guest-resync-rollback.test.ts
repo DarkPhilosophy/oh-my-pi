@@ -1,10 +1,7 @@
 /** A guest snapshot must atomically replace live cards, or freeze the intact cards when staging fails. */
-import { afterAll, afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fsp from "node:fs/promises";
-import { generateRoomKey, importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
 import { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
-import { COLLAB_PROTO, formatCollabLink } from "@oh-my-pi/pi-coding-agent/collab/protocol";
-import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import type { InteractiveModeContext, PendingTool } from "@oh-my-pi/pi-coding-agent/modes/types";
@@ -12,26 +9,24 @@ import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { attachTerminal, createInteractiveModeContext } from "../helpers/interactive-mode-context";
-import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { cleanupCollab, welcomingRoom } from "../helpers/ucodingagen12";
+import { installInMemoryRelay } from "./helpers/in-memory-relay";
 
 const restoreTheme = currentTheme();
 afterAll(() => setCurrentTheme(restoreTheme));
-
-let restoreSpies: (() => void)[] = [];
 
 beforeEach(async () => {
 	resetSettingsForTest();
 	await Settings.init({ inMemory: true });
 	installInMemoryRelay();
-	const write = spyOn(Bun, "write").mockResolvedValue(0);
-	const rename = spyOn(fsp, "rename").mockResolvedValue(undefined);
-	restoreSpies = [() => write.mockRestore(), () => rename.mockRestore()];
+	spyOn(Bun, "write").mockResolvedValue(0);
+	spyOn(fsp, "rename").mockResolvedValue(undefined);
 });
 
-afterEach(() => {
-	for (const restore of restoreSpies) restore();
-	uninstallInMemoryRelay();
+afterEach(async () => {
+	await cleanupCollab();
+	vi.restoreAllMocks();
 	resetSettingsForTest();
 });
 
@@ -45,7 +40,7 @@ function resyncContext(failReplay = false, beforeLocalRestore?: () => void): Int
 				beforeLocalRestore?.();
 				return true;
 			},
-			agent: { setModel: () => {}, setThinkingLevel: () => {}, setDisableReasoning: () => {} },
+			agent: { setModel: () => { }, setThinkingLevel: () => { }, setDisableReasoning: () => { } },
 			buildTranscriptSessionContext: () => buildSessionContext([]),
 		},
 		get collabGuest() {
@@ -54,8 +49,8 @@ function resyncContext(failReplay = false, beforeLocalRestore?: () => void): Int
 		setCollabGuest: guest => {
 			collabGuest = guest;
 		},
-		resetObserverRegistry: () => {},
-		syncRunningSubagentBadge: () => {},
+		resetObserverRegistry: () => { },
+		syncRunningSubagentBadge: () => { },
 		clearTransientSessionUi: () => ctx.pendingTools.clear(),
 		renderSessionContextIncrementally: async () => {
 			if (failReplay) {
@@ -72,45 +67,17 @@ function resyncContext(failReplay = false, beforeLocalRestore?: () => void): Int
 
 /** Drive the real welcome/replica handshake over the in-memory relay. */
 async function joinRoom(ctx: InteractiveModeContext, roomId: string, verify?: () => void): Promise<void> {
-	const roomKey = generateRoomKey();
-	const link = formatCollabLink("ws://localhost:8788", roomId, roomKey);
-	const hostSocket = new CollabSocket({
-		wsUrl: `ws://localhost:8788/r/${roomId}`,
-		role: "host",
-		key: await importRoomKey(roomKey),
-	});
-	const hostOpen = Promise.withResolvers<void>();
-	hostSocket.onOpen = () => hostOpen.resolve();
-	hostSocket.onFrame = frame => {
-		if (frame.t !== "hello") return;
-		hostSocket.send({
-			t: "welcome",
-			proto: COLLAB_PROTO,
-			header: { type: "session", id: `${roomId}-session`, timestamp: "2026-06-26T00:00:00Z", cwd: "/tmp" },
-			state: {
-				isStreaming: false,
-				queuedMessageCount: 0,
-				sessionName: "host session",
-				cwd: "/tmp",
-				participants: [{ name: "Host", role: "host" }],
-			},
-			agents: [],
-			entryCount: 0,
-		});
-	};
-	hostSocket.connect();
-	await hostOpen.promise;
+	const room = await welcomingRoom(roomId);
 	const guest = new CollabGuestLink(ctx);
 	try {
-		await guest.join(link);
+		await guest.join(room.link);
 		verify?.();
 	} finally {
-		hostSocket.close();
-		await guest.leave("test cleanup").catch(() => {});
+		room.socket.close();
+		await guest.leave("test cleanup").catch(() => { });
 	}
 }
 
-/** Start a `wait` whose result settles while its job still runs (a displaceable card). */
 async function settleRunningWait(controller: EventController): Promise<void> {
 	await controller.handleEvent({
 		type: "tool_execution_start",
@@ -127,7 +94,7 @@ async function settleRunningWait(controller: EventController): Promise<void> {
 			content: [{ type: "text", text: "" }],
 			details: {
 				op: "wait",
-				jobs: [{ id: "j0", type: "task", status: "running", label: "job 0", durationMs: 1_000 }],
+				jobs: [{ id: "j0", type: "task", status: "running", label: "job 0", durationMs: 1 }],
 			},
 		},
 	} as AgentSessionEvent);
@@ -189,11 +156,13 @@ describe("collab guest snapshot replacement", () => {
 			.find(entry => entry?.kind === "tool" && entry.tool !== pending);
 		if (entry?.kind !== "tool") throw new Error("expected the wait to present a card");
 		const wait = entry.tool;
+		const seals = [spyOn(pending, "seal"), spyOn(wait, "seal")];
 		const term = attachTerminal(ctx);
 		try {
 			expect(term.screen().join("\n")).toContain("job 0");
 			let checked = false;
 			verifyRollback = () => {
+				for (const seal of seals) expect(seal).toHaveBeenCalledTimes(1);
 				expect(controller.takeDisplaceableComponents()).toEqual([]);
 				expect(ctx.pendingTools.size).toBe(0);
 				expect(ctx.shell.transcript.blocks()).toContain(wait.block);

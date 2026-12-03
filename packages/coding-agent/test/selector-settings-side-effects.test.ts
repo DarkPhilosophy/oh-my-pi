@@ -72,6 +72,17 @@ function terminalUsage(settings: Settings, authStorage: AuthStorage) {
 	};
 }
 
+function renderUsageText(settings: Settings): Promise<string> {
+	return buildUsageReportText({
+		settings,
+		session: {
+			model: undefined,
+			fetchUsageReports: async () => reports,
+			getSessionStats: () => ({}),
+		},
+	} as Parameters<typeof buildUsageReportText>[0]);
+}
+
 describe("usage setting side effects", () => {
 	it("loads global privacy into the overlay and text report without persisting temporary toggles", async () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "usage-privacy-"));
@@ -98,10 +109,7 @@ describe("usage setting side effects", () => {
 				expect(await Bun.file(path.join(agentDir, "config.yml")).text()).toBe(config);
 				view.selector.showUsageDashboard(reports);
 				expect(view.render()).not.toContain(email);
-				const text = await buildUsageReportText({
-					settings,
-					session: { model: undefined, fetchUsageReports: async () => reports },
-				} as never);
+				const text = await renderUsageText(settings);
 				expect(text).not.toContain(email);
 				expect(text).toContain("Account pri***");
 				expect(text).toContain("saved rate-limit resets");
@@ -116,14 +124,9 @@ describe("usage setting side effects", () => {
 	it("lets one session mask usage without changing another session or the default report", async () => {
 		const normal = Settings.isolated({ "usage.maskAccountLabels": false });
 		const masked = Settings.isolated({ "usage.maskAccountLabels": true });
-		const render = (settings: Settings) =>
-			buildUsageReportText({
-				settings,
-				session: { model: undefined, fetchUsageReports: async () => reports },
-			} as never);
-		expect(await render(normal)).toContain(email);
-		expect(await render(masked)).not.toContain(email);
-		expect(await render(normal)).toContain(email);
+		expect(await renderUsageText(normal)).toContain(email);
+		expect(await renderUsageText(masked)).not.toContain(email);
+		expect(await renderUsageText(normal)).toContain(email);
 	});
 });
 
@@ -157,10 +160,7 @@ it("organization privacy seeds both reports and temporary overlay controls witho
 		ui.click("button", "close");
 		selector.showUsageDashboard(reports);
 		expect(screen()).not.toContain("Team");
-		const text = await buildUsageReportText({
-			settings,
-			session: { model: undefined, fetchUsageReports: async () => reports },
-		} as never);
+		const text = await renderUsageText(settings);
 		expect(text).not.toContain("Team");
 		expect(text).toContain(email);
 		expect(await Bun.file(path.join(agentDir, "config.yml")).text()).toBe(config);

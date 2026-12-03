@@ -1,11 +1,14 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, isSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, Usage } from "@oh-my-pi/pi-ai";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { providerActiveNotice } from "@oh-my-pi/pi-catalog/compat/auth";
 import { jsx } from "@oh-my-pi/pi-tui";
 import { logger } from "@oh-my-pi/pi-utils";
+import { logoIcon } from "../../config/provider-icons";
 import { InternalUrlRouter } from "../../internal-urls";
+import { toolExecutionStartTimes } from "../../session/exit-diagnostics";
 import type { CustomMessage } from "../../session/messages";
 import { isUserTurnInitiator } from "../../session/messages";
 import type { SessionContext, StrippedToolCallsMarker } from "../../session/session-context";
@@ -20,6 +23,7 @@ import { groupedReadUsageCallIds, readArgsCollapseIntoGroup } from "../../sessio
 import { replyDisplayMessage, toolResultReplies } from "../../session/transcript/reply-write";
 import { ServedModelTracker } from "../../session/transcript/served-model-marker";
 import {
+	followsViewportOnly,
 	isSettledJobFrame,
 	parksAsBackground,
 	readMediaPath,
@@ -36,7 +40,7 @@ import {
 import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
 import type { Shell, TranscriptBlock } from "../../ui/shell";
-import { NoticeLine, StatusNotice, StrippedToolCalls } from "../../ui/transcript/messages/notices";
+import { NoticeLine, StatusBlock, StatusNotice, StrippedToolCalls } from "../../ui/transcript/messages/notices";
 import { ToolActivity } from "../../ui/transcript/messages/panel";
 import { normalizeBlobExtension } from "../../utils/image-format";
 import { imageAttachmentSource } from "../../utils/image-source";
@@ -84,12 +88,13 @@ export type ReplayTarget = Pick<
 	| "statusLine"
 	| "updateEditorBorderColor"
 	| "settings"
-	| "hideToolActivity"
+	| "toolActivity"
 	| "transcriptBlocks"
 	| "present"
 	| "presentAssistant"
 	| "presentMessage"
 	| "presentToolCall"
+	| "presentFileChanges"
 	| "presentReadGroup"
 	| "presentExecRun"
 > & {
@@ -99,7 +104,13 @@ export type ReplayTarget = Pick<
 };
 
 /** What a history replay reads of a session context. */
-export type ReplayContext = Pick<SessionContext, "messages" | "cacheMissExplainedAt" | "nextCacheMissExplained">;
+export type ReplayContext = Pick<SessionContext, "messages" | "cacheMissExplainedAt" | "nextCacheMissExplained"> & {
+	/**
+	 * The messages are a later part of the session (a branch's tail, a sibling branch below its
+	 * fork): the run they open in may have started above them.
+	 */
+	readonly clipped?: boolean;
+};
 
 const TRANSCRIPT_RENDER_CHUNK_MESSAGES = 32;
 const TRANSCRIPT_RENDER_CHUNK_MS = 8;
@@ -243,8 +254,10 @@ export class UiHelpers {
 	#lastStatus: { readonly block: TranscriptBlock; readonly message: string } | undefined;
 	/** Status, warning and error lines: a keyed status updates in place only with these below it. */
 	readonly #notices = new WeakSet<TranscriptBlock>();
+	/** Session and model the last active-model notice named; cleared while no declaring provider serves. */
+	#activeModelNoticeKey: string | undefined;
 
-	constructor(private ctx: InteractiveModeContext) {}
+	constructor(private ctx: InteractiveModeContext) { }
 
 	/**
 	 * Show a status message in the chat.
@@ -264,11 +277,11 @@ export class UiHelpers {
 				...(options?.toast === false ? { toast: false } : {}),
 				...(action
 					? {
-							action: { act: action.act, label: action.label },
-							onAction: (act: string) => {
-								if (act === action.act) action.run();
-							},
-						}
+						action: { act: action.act, label: action.label },
+						onAction: (act: string) => {
+							if (act === action.act) action.run();
+						},
+					}
 					: {}),
 			});
 
@@ -283,12 +296,24 @@ export class UiHelpers {
 		}
 
 		const collapse = options?.collapse ?? true;
-		const last = this.#lastStatus;
-		if (collapse && last && transcript.blocks().at(-1) === last.block && !transcript.retired(last.block)) {
-			transcript.remove(last.block);
-		}
+		if (collapse) this.#withdrawLastStatus();
 		const block = this.#presentNotice(factory);
 		this.#lastStatus = collapse ? { block, message } : undefined;
+	}
+
+	/** Withdraw the last collapsible status (a progress line such as "Transcribing...") once it is moot. */
+	clearStatus(): void {
+		this.#withdrawLastStatus();
+		this.#lastStatus = undefined;
+	}
+
+	/** Remove the last collapsible status while nothing came after it in the transcript. */
+	#withdrawLastStatus(): void {
+		const transcript = this.ctx.shell.transcript;
+		const last = this.#lastStatus;
+		if (last && transcript.blocks().at(-1) === last.block && !transcript.retired(last.block)) {
+			transcript.remove(last.block);
+		}
 	}
 
 	#presentNotice(factory: () => ReturnType<typeof jsx>): TranscriptBlock {
@@ -340,10 +365,10 @@ export class UiHelpers {
 					artifactError: message.meta?.artifactError,
 					...(message.role === "bashExecution"
 						? {
-								minimized: message.meta?.minimized,
-								images: message.images,
-								showImages: cfgTerminalShowImages.get(ctx.settings),
-							}
+							minimized: message.meta?.minimized,
+							images: message.images,
+							showImages: cfgTerminalShowImages.get(ctx.settings),
+						}
 						: {}),
 				});
 				ctx.presentExecRun(run, { recorded: message });
@@ -375,7 +400,7 @@ export class UiHelpers {
 	 */
 	renderSessionContext(sessionContext: SessionContext, options: RenderSessionContextOptions = {}): void {
 		const steps = this.#renderSessionContextSteps(sessionContext, options);
-		while (!steps.next().done) {}
+		while (!steps.next().done) { }
 	}
 
 	/** Build a session context in bounded chunks so terminal input runs between event-loop turns. */
@@ -431,6 +456,8 @@ export class UiHelpers {
 		}
 
 		const linkTargets = getAssistantMessageLinkTargets(ctx);
+		// When each replayed call began running: with its result's time it dates the card's run, as live.
+		const toolStarts = toolExecutionStartTimes(ctx.viewSession.sessionManager.getEntries());
 		let readGroup: PendingTool | null = null;
 		const sealReadGroup = (): void => {
 			const group = readGroup;
@@ -452,6 +479,8 @@ export class UiHelpers {
 		};
 		const readToolCallArgs = new Map<string, Record<string, unknown>>();
 		const readToolCallAssistants = new Map<string, AssistantView>();
+		// Calls shown with their turn's error: one that ran inside the stream (Cursor) can still have a real result.
+		const erroredCalls = new Map<string, PendingTool>();
 		// Defer per-turn metrics until the turn's tool results have materialized.
 		// Read-only invisible turns attach the metrics to their shared compact
 		// group; every other turn keeps the standalone row below its tool blocks.
@@ -466,6 +495,9 @@ export class UiHelpers {
 		// a run gets the turn's totals, and with them the native footer under its
 		// answer (`⧉ · 12.4s · 19K tok this turn`) whose Copy copies the answer.
 		const turnUsage = new TurnUsageTally();
+		// A clipped replay can open partway through a run: until a run starts in view, the tally would
+		// cover only the replayed part, so that run gets no totals.
+		let runStartUnseen = sessionContext.clipped === true;
 		const flushPendingUsage = () => {
 			if (!pendingUsage) return;
 			const usage = pendingUsage;
@@ -523,7 +555,10 @@ export class UiHelpers {
 			if (nextToolName === "todo") {
 				todoSnapshot = null;
 				previous.seal();
-				transcript.remove(previous.block);
+				// One a live update found in scrollback stayed there as history: the rebuild keeps it too.
+				const kept =
+					previous.call !== undefined && ctx.eventController?.keptTodoSnapshot(previous.call.id) === true;
+				if (!kept) transcript.remove(previous.block);
 				return;
 			}
 			if (nextToolName !== undefined) return;
@@ -599,6 +634,7 @@ export class UiHelpers {
 					if (content.type !== "toolCall") continue;
 					const afterToolSegment = timeline.afterToolCalls.get(content.id);
 					if (options.preservedLiveToolCallIds?.has(content.id)) {
+						options.placePreservedTool?.(content.id);
 						appendAssistantSegment(content.id);
 						continue;
 					}
@@ -612,18 +648,19 @@ export class UiHelpers {
 						if (errorMessage) {
 							const group = ensureReadGroup();
 							readToolCallArgs.set(content.id, args);
-							group.updateArgs(args, content.id);
+							group.updateArgs(args, content.id, message.timestamp);
 							group.updateResult(
 								{ content: [{ type: "text", text: errorMessage }], isError: true },
 								false,
 								content.id,
 							);
 							options.capturePendingTool?.(content.id, group);
+							erroredCalls.set(content.id, group);
+							readToolCallAssistants.set(content.id, assistant);
 						} else if (afterToolSegment || !imageOnly) {
-							// Anchor the read at its call so even an out-of-order result keeps its
-							// original group. Pure image results can go directly to the assistant.
+							// Anchor non-image reads at their call, even when their results arrive out of order.
 							const group = ensureReadGroup();
-							group.updateArgs(args, content.id);
+							group.updateArgs(args, content.id, message.timestamp);
 							ctx.pendingTools.set(content.id, group);
 							options.capturePendingTool?.(content.id, group);
 							readToolCallAssistants.set(content.id, assistant);
@@ -647,10 +684,10 @@ export class UiHelpers {
 					const rawInput = content.customWireName !== undefined;
 					const renderArgs = partialJson
 						? decodeStreamedToolArgs(partialJson, {
-								rawInput,
-								fullArgs: content.arguments,
-								streamingStringKeys: streamingStringKeysForTool(renderToolName, rawInput),
-							})
+							rawInput,
+							fullArgs: content.arguments,
+							streamingStringKeys: streamingStringKeysForTool(renderToolName, rawInput),
+						})
 						: content.arguments;
 					const pending = ctx.presentToolCall({
 						name: renderToolName,
@@ -658,6 +695,7 @@ export class UiHelpers {
 						tool,
 						id: content.id,
 						cwd: ctx.viewSession.sessionManager.getCwd(),
+						timestamp: message.timestamp,
 					});
 					options.capturePendingTool?.(content.id, pending);
 					// Persisted args are final: settle a reply's text now. Cards keep their own args-complete timing.
@@ -668,6 +706,7 @@ export class UiHelpers {
 							false,
 							content.id,
 						);
+						erroredCalls.set(content.id, pending);
 					} else {
 						ctx.pendingTools.set(content.id, pending);
 					}
@@ -680,11 +719,14 @@ export class UiHelpers {
 				const strippedToolCalls = (message as AgentMessage & StrippedToolCallsMarker).strippedToolCalls ?? 0;
 				if (strippedToolCalls > 0) {
 					ctx.present(() =>
-						jsx(StrippedToolCalls, { count: strippedToolCalls, visible: () => !ctx.hideToolActivity }),
+						jsx(StrippedToolCalls, { count: strippedToolCalls, visible: () => ctx.toolActivity !== "hidden" }),
 					);
 				}
 				const turnSummary = turnUsage.add(message, turnStartedAt);
-				if (turnSummary) (lastSegment ?? assistant).turnUsage.set(turnSummary);
+				if (turnSummary && !runStartUnseen) (lastSegment ?? assistant).turnUsage.set(turnSummary);
+				// The tally starts over after a run's last reply, so the next run counts whole even when nothing
+				// marks its start (an agent-attributed custom message resets nothing below).
+				if (message.stopReason !== "toolUse") runStartUnseen = false;
 				pendingUsage =
 					cfgDisplayShowTokenUsage.get(ctx.settings) && assistantUsageIsBilled(message.usage)
 						? message.usage
@@ -698,6 +740,10 @@ export class UiHelpers {
 					: undefined;
 			} else if (message.role === "toolResult") {
 				if (options.preservedLiveToolCallIds?.has(message.toolCallId)) continue;
+				const errored = erroredCalls.get(message.toolCallId);
+				// The placeholder for a call that never ran keeps the turn's error.
+				if (errored && isSyntheticToolResultMessage(message)) continue;
+				if (errored) ctx.pendingTools.set(message.toolCallId, errored);
 				const pendingRead = ctx.pendingTools.get(message.toolCallId);
 				// Mirror the call side: resolve the wire toolName through the registry
 				// so aliased results route under the canonical name their call used.
@@ -710,8 +756,10 @@ export class UiHelpers {
 					const images: ImageContent[] = message.content.filter(
 						(content): content is ImageContent => content.type === "image",
 					);
-					if (assistant) assistant.setToolResultImages(message.toolCallId, images, readMediaPath(message.details));
-					if (images.length > 0 && assistant) {
+					const mediaPath = readMediaPath(message.details);
+					if (images.length > 0 || mediaPath)
+						assistant?.setToolResultMedia(message.toolCallId, { images, mediaPath });
+					if (assistant && images.length > 0) {
 						const hasText = message.content.some(content => content.type === "text");
 						if (!hasText && showReadImages) {
 							if (pendingRead) {
@@ -727,7 +775,8 @@ export class UiHelpers {
 					if (!pending) {
 						const group = ensureReadGroup();
 						const args = readToolCallArgs.get(message.toolCallId);
-						if (args) group.updateArgs(args, message.toolCallId);
+						// The read joins the group with its result: dated by the result.
+						if (args) group.updateArgs(args, message.toolCallId, message.timestamp);
 						pending = group;
 					}
 					pending.updateResult(message, false, message.toolCallId);
@@ -744,23 +793,32 @@ export class UiHelpers {
 					const frame = activeToolExecutionUpdates.find(
 						event => event.toolCallId === message.toolCallId,
 					)?.partialResult;
+					// A viewport-only card that froze in scrollback is redrawn from the job's latest frame too:
+					// the rebuild replays history, so no row of the old card remains to match.
 					const isBackground =
 						parksAsBackground(message.toolName, message.details, native) &&
 						(frame !== undefined || runningAsyncJobs.some(job => job.id === jobId));
 					const settled = isBackground && isSettledJobFrame(frame?.details);
+					const partial = isBackground && !followsViewportOnly(message.toolName, native);
 					// A background job call's persisted result is only its "still running"
 					// snapshot; the job's latest frame supersedes it. Until that frame
-					// settles, keep the card partial, parked, and in `pendingTools` so
-					// later live progress frames land on it (#10447).
+					// settles, keep the card parked and in `pendingTools` so later live
+					// progress frames land on it (#10447).
 					if (settled) {
 						settleWithJobFrame(pending, frame, message.toolCallId);
 					} else if (frame && isBackground) {
-						pending.updateResult(frame, true, message.toolCallId);
+						pending.updateResult(frame, partial, message.toolCallId);
 					} else {
-						pending.updateResult(message, isBackground, message.toolCallId);
+						// History dates the run, from its persisted start to its result (a call shown with its
+						// turn's error settled when it was drawn).
+						const startedAt = errored ? undefined : toolStarts.get(message.toolCallId);
+						if (startedAt !== undefined) pending.setExecutionStarted(message.toolCallId, startedAt);
+						pending.updateResult(message, partial, message.toolCallId, message.timestamp);
 					}
 					if (isBackground && !settled) {
 						pending.parkAsBackground();
+						// The call has returned; only the job is still running.
+						transcript.settle(pending.block);
 						backgroundCallIds.add(message.toolCallId);
 					} else {
 						ctx.pendingTools.delete(message.toolCallId);
@@ -777,6 +835,7 @@ export class UiHelpers {
 				for (const reply of toolResultReplies(message.details)) {
 					ctx.presentAssistant(replyDisplayMessage(reply));
 				}
+				ctx.presentFileChanges(message.toolCallId, message.toolName, message.details, message.timestamp);
 			} else {
 				sealReadGroup();
 				// A user prompt closes the displacement window, same as the live path.
@@ -789,6 +848,7 @@ export class UiHelpers {
 				if (message.role === "user" && message.attribution !== "agent") {
 					turnStartedAt = message.timestamp;
 					turnUsage.reset();
+					runStartUnseen = false;
 				}
 				// A synthetic developer message initiates a fresh run (auto-continue,
 				// /goal, approved plan): replay must not inherit the preceding user
@@ -800,10 +860,12 @@ export class UiHelpers {
 					// turn's own prompt: anchor the delta to it instead of clearing.
 					turnStartedAt = message.userInitiated ? message.timestamp : undefined;
 					turnUsage.reset();
+					runStartUnseen = false;
 				}
 				if (message.role === "custom" && isUserTurnInitiator(message as CustomMessage)) {
 					turnStartedAt = message.timestamp;
 					turnUsage.reset();
+					runStartUnseen = false;
 				}
 				this.addMessageToChat(message, undefined, ctx);
 			}
@@ -815,10 +877,10 @@ export class UiHelpers {
 		sealReadGroup();
 		// A trailing waiting poll is final history on rebuild.
 		resolveWaitingPoll();
-		// A trailing todo snapshot is live state, not history: when the rebuild
-		// runs mid-turn, hand it back to the controller so a follow-up `todo`
-		// update keeps displacing instead of stacking. Idle rebuilds (resume /
-		// compaction) seal it so it retires as history.
+		// A trailing todo snapshot may still be replaced: when the rebuild runs
+		// mid-turn, hand it back to the controller so a follow-up `todo` update
+		// keeps displacing instead of stacking. Idle rebuilds (resume /
+		// compaction) seal it as final.
 		if (todoSnapshot && ctx.viewSession.isStreaming) {
 			ctx.eventController?.inheritDisplaceableTodo(todoSnapshot);
 			todoSnapshot = null;
@@ -858,7 +920,8 @@ export class UiHelpers {
 		if (ctx.viewSession.isStreaming) {
 			for (const [toolCallId, pending] of ctx.pendingTools) {
 				pending.setArgsComplete(toolCallId);
-				if (ctx.eventController?.hasToolExecutionStarted(toolCallId)) pending.setExecutionStarted(toolCallId);
+				if (ctx.eventController?.hasToolExecutionStarted(toolCallId))
+					pending.setExecutionStarted(toolCallId, toolStarts.get(toolCallId));
 			}
 		} else {
 			for (const [toolCallId, pending] of ctx.pendingTools) {
@@ -937,7 +1000,7 @@ export class UiHelpers {
 			.finally(() => {
 				this.#replaysInFlight--;
 			});
-		this.#replayTail = run.catch(() => {});
+		this.#replayTail = run.catch(() => { });
 		return run;
 	}
 
@@ -1037,16 +1100,6 @@ export class UiHelpers {
 			this.#lastStatus = undefined;
 			committed = true;
 			options.onCommit?.(context);
-
-			// Show compaction info if session was compacted.
-			let compactionCount = 0;
-			for (const entry of ctx.viewSession.sessionManager.getEntries()) {
-				if (entry.type === "compaction") compactionCount++;
-			}
-			if (compactionCount > 0) {
-				const times = compactionCount === 1 ? "1 time" : `${compactionCount} times`;
-				ctx.showStatus(`Session compacted ${times}`);
-			}
 		} finally {
 			if (!committed) {
 				transcript.abort();
@@ -1069,11 +1122,37 @@ export class UiHelpers {
 		this.#presentNotice(() => jsx(NoticeLine, { tone: "error", message: errorMessage }));
 	}
 
+	/**
+	 * The line a provider declares for its models (`active-notice`), such as "Using your Acme Pro
+	 * plan · Acme 2", once per model the viewed session switches to or first runs.
+	 */
+	showActiveModelNotice(): void {
+		const session = this.ctx.viewSession;
+		const model = session.model;
+		const notice = model ? providerActiveNotice(model.provider) : undefined;
+		const key =
+			model && notice ? `${session.sessionManager.getSessionId()}\n${model.provider}/${model.id}` : undefined;
+		if (key === this.#activeModelNoticeKey) return;
+		this.#activeModelNoticeKey = key;
+		if (!model || !notice) return;
+		const text = `${notice} · ${model.name}`;
+		this.#presentNotice(() =>
+			jsx(StatusBlock, {
+				rows: [
+					{
+						parts: [{ text, color: "dim" }],
+						native: { tone: "info", icon: logoIcon(model.provider), message: [{ t: text, s: "dim" }] },
+					},
+				],
+			}),
+		);
+	}
+
 	showWarning(warningMessage: string, options?: { hideWithToolActivity?: boolean }): void {
 		const line = () => jsx(NoticeLine, { tone: "warning", message: warningMessage });
 		this.#presentNotice(
 			options?.hideWithToolActivity
-				? () => jsx(ToolActivity, { visible: () => !this.ctx.hideToolActivity, children: line() })
+				? () => jsx(ToolActivity, { visible: () => this.ctx.toolActivity !== "hidden", children: line() })
 				: line,
 		);
 	}
@@ -1251,8 +1330,7 @@ export class UiHelpers {
 		const reportFailure = (count: number, error: unknown) => {
 			this.ctx.updatePendingMessagesDisplay();
 			this.ctx.showError(
-				`Failed to send queued message${count > 1 ? "s" : ""}: ${
-					error instanceof Error ? error.message : String(error)
+				`Failed to send queued message${count > 1 ? "s" : ""}: ${error instanceof Error ? error.message : String(error)
 				}`,
 			);
 		};
@@ -1359,14 +1437,14 @@ export class UiHelpers {
 				const built = await buildSkillCommandPrompt(this.ctx, first.text, first.mode, first.images);
 				promptPromise = built
 					? this.ctx.session
-							.promptCustomMessage(built.message, {
-								...built.options,
-								onPromptQueued: onFirstQueued,
-								onPromptAdmitted: onFirstAdmitted,
-							})
-							.then(sent => {
-								if (sent === false) onFirstDropped();
-							}, onFirstFailed)
+						.promptCustomMessage(built.message, {
+							...built.options,
+							onPromptQueued: onFirstQueued,
+							onPromptAdmitted: onFirstAdmitted,
+						})
+						.then(sent => {
+							if (sent === false) onFirstDropped();
+						}, onFirstFailed)
 					: Promise.resolve();
 			} else {
 				const disposeFirstPrompt = this.ctx.recordLocalSubmission(first.text, first.images?.length ?? 0);

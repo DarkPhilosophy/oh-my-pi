@@ -74,6 +74,13 @@ export interface ImageRequest extends ImageBounds {
 	readonly overlay?: boolean;
 	/** Optional clickable text image, drawn under Kitty pixels or in their place. */
 	readonly underlay?: (columns: number, rows: number) => readonly string[];
+
+	/**
+	 * Draw only as cells of text (kitty Unicode placeholders), which other text may share a row
+	 * with (a thumbnail inside a border). A terminal that draws images any other way gets the
+	 * one-row fallback, and the image is neither held nor transmitted.
+	 */
+	readonly cells?: boolean;
 }
 
 /** What the rows show. */
@@ -104,6 +111,11 @@ export interface TerminalImagesOptions {
 	 * (Ghostty drops graphics commands sent right after it starts). Read reactively. Default: always.
 	 */
 	readonly kittyReady?: Accessor<boolean>;
+	/**
+	 * Rows of the screen, read reactively. SIXEL and iTerm2 images are fitted within them: they are
+	 * drawn from their first row, which must still be on screen (see `anchor.ts`). Default: unbounded.
+	 */
+	readonly screenRows?: Accessor<number>;
 }
 
 /** Converts image bytes (any format the runtime decodes) to base64 PNG. */
@@ -158,8 +170,11 @@ export class TerminalImages {
 	#queued: Record<Screen, string> = { main: "", alternate: "" };
 	readonly #convertPng: PngConverter;
 	readonly #kittyReady: Accessor<boolean>;
+	readonly #screenRows: Accessor<number>;
 	readonly #encoding = new Set<Promise<unknown>>();
 	readonly #historyFlush = signal(false);
+	/** `#encoding`'s size, reactive (see {@link pending}). */
+	readonly #encodingCount = signal(0);
 
 	constructor(options: TerminalImagesOptions) {
 		this.#capabilities = options.capabilities;
@@ -167,6 +182,7 @@ export class TerminalImages {
 		this.#encodeSixel = options.encodeSixel ?? encodeSixelAsync;
 		this.#convertPng = options.convertPng ?? bunPng;
 		this.#kittyReady = options.kittyReady ?? (() => true);
+		this.#screenRows = options.screenRows ?? (() => Number.POSITIVE_INFINITY);
 		this.#budget = options.budget ?? DEFAULT_IMAGE_BUDGET;
 		// A random base keeps two programs sharing one terminal (tmux panes) off each other's ids.
 		this.#idBase = 1 + Math.floor(Math.random() * (KITTY_MAX_ID - ID_RANGE));
@@ -205,8 +221,20 @@ export class TerminalImages {
 			request.maxColumns === undefined ? request.fallback : truncate(request.fallback, request.maxColumns);
 		const protocol = caps.images;
 		const underlay = request.underlay;
-		if (protocol === null && !underlay) return { rows: [label], columns: visibleWidth(label), state: "fallback" };
-		const box = fitImage(source.widthPx, source.heightPx, request, caps.cell ?? DEFAULT_CELL);
+		const labelFallback = (): ImageRows => ({ rows: [label], columns: visibleWidth(label), state: "fallback" });
+		if (protocol === null && (!underlay || request.cells)) return labelFallback();
+		const cell = caps.cell ?? DEFAULT_CELL;
+		let box = fitImage(source.widthPx, source.heightPx, request, cell);
+		if (protocol === "sixel" || protocol === "iterm") {
+			// The final row draws from the first; that anchor must fit on this screen.
+			const screenRows = this.#screenRows();
+			if (box.rows > screenRows) {
+				box = fitImage(source.widthPx, source.heightPx, { ...request, maxRows: screenRows }, cell);
+			}
+		}
+		const placeholders =
+			!underlay && protocol === "kitty" && this.#placeholders() && kittyPlaceholdersFit(box.columns, box.rows);
+		if (request.cells && !placeholders) return labelFallback();
 		const textImage = (): ImageRows | undefined =>
 			underlay && { rows: underlay(box.columns, box.rows), columns: box.columns, state: "fallback" };
 		if (protocol === null) return textImage()!;
@@ -229,7 +257,7 @@ export class TerminalImages {
 						state: "pending",
 					};
 				}
-				if (!underlay && this.#placeholders() && kittyPlaceholdersFit(box.columns, box.rows)) {
+				if (placeholders) {
 					const slot = this.#slot(entry, box);
 					const rows = kittyPlaceholderRows({
 						id: entry.id,
@@ -400,6 +428,25 @@ export class TerminalImages {
 		while (this.#encoding.size > 0) await Promise.allSettled(this.#encoding);
 	}
 
+	/**
+	 * Whether a kitty PNG conversion or SIXEL encode is running, so rows painted now may show an
+	 * image pending (reactive). The terminal backend keeps settled blocks out of history meanwhile:
+	 * rows written there are never painted again.
+	 */
+	pending(): boolean {
+		return this.#encodingCount() > 0;
+	}
+
+	/** Count `work` as running until it settles (see {@link pending}, {@link whenEncoded}). */
+	#track(work: Promise<unknown>): void {
+		this.#encoding.add(work);
+		this.#encodingCount.set(this.#encoding.size);
+		void work.finally(() => {
+			this.#encoding.delete(work);
+			this.#encodingCount.set(this.#encoding.size);
+		});
+	}
+
 	#acquire(source: ImageSource, screen: Screen, { order, overlay }: ImageRequest): Entry {
 		let entry = this.#entries.get(source.key);
 		if (!entry) {
@@ -486,8 +533,7 @@ export class TerminalImages {
 			return result;
 		}
 		const encoding = this.#encodeSixel(bytes, box.widthPx, box.heightPx, background).then(finish, fail);
-		this.#encoding.add(encoding);
-		void encoding.finally(() => this.#encoding.delete(encoding));
+		this.#track(encoding);
 		return result;
 	}
 
@@ -518,8 +564,7 @@ export class TerminalImages {
 					result.set(null);
 				},
 			);
-			this.#encoding.add(converting);
-			void converting.finally(() => this.#encoding.delete(converting));
+			this.#track(converting);
 		}
 		return track ? entry.png() : entry.png.peek();
 	}

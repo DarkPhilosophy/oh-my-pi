@@ -12,8 +12,8 @@ import securityReviewerPrompt from "../prompts/agents/security-reviewer.md" with
 import securityCoordinatorPrompt from "../prompts/security/scan-coordinator.md" with { type: "text" };
 import securityRequestPrompt from "../prompts/security/scan-request.md" with { type: "text" };
 import securityPublishDescription from "../prompts/tools/security-publish.md" with { type: "text" };
-import { createAgentSession } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
+import type { AiuTotals } from "../session/aiu-billing";
 import type { AdvisorScope } from "../session/session-advisors";
 import type { AuthStorage } from "../session/auth-storage";
 import { SessionManager } from "../session/session-manager";
@@ -126,6 +126,7 @@ export interface SecurityScanSession {
 		};
 		cost: number;
 		premiumRequests: number;
+		aiu?: AiuTotals;
 	};
 	abort(options?: { reason?: string }): Promise<void>;
 	dispose(): Promise<void>;
@@ -250,6 +251,7 @@ async function createDefaultSecuritySession(input: SecurityScanSessionFactoryInp
 		"security-reviewer": "off",
 	});
 	const providerSessionId = `security:${input.scanId}`;
+	const { createAgentSession } = await import("../sdk");
 	const { session } = await createAgentSession({
 		cwd: input.executionRoot,
 		authStorage: input.host.authStorage,
@@ -669,10 +671,11 @@ export class SecurityCoordinator {
 						runtimeMs: Math.max(0, this.#now().getTime() - new Date(startedAt).getTime()),
 						...(stats
 							? {
-									tokenUsage: { ...stats.tokens },
-									cost: stats.cost,
-									premiumRequests: stats.premiumRequests,
-								}
+								tokenUsage: { ...stats.tokens },
+								cost: stats.cost,
+								premiumRequests: stats.premiumRequests,
+								...(stats.aiu ? { aiuNano: stats.aiu.nano, aiuUnknownCalls: stats.aiu.unknownCalls } : {}),
+							}
 							: {}),
 					};
 					await writeSecurityBundleToDirectory(plan.output.root, publishedBundle);

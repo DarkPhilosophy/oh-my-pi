@@ -3,7 +3,9 @@ import * as path from "node:path";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgMagicKeywordsEnabled } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { imageLinksForMessage } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { presetSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
 import { chipLabel } from "../../../src/ui/composer/attachments";
 import { enabledMagicKeywords } from "../../../src/ui/composer/magic-keywords";
 import { printRows } from "../../../src/ui/print-rows";
@@ -44,15 +46,12 @@ describe("user message magic-keyword highlighting", () => {
 		expect(raw).not.toContain("orchestrate");
 	});
 
-	it("does not paint a keyword inside an inline code span", () => {
-		const raw = bubbleRaw({ text: "ship the `orchestrate` helper" });
-		expect(raw).toContain("orchestrate");
-	});
-
-	it("does not paint a keyword inside a fenced code block", () => {
-		const raw = bubbleRaw({ text: "intro\n```\norchestrate\n```" });
-		expect(raw).toContain("orchestrate");
-	});
+	it.each(["ship the `orchestrate` helper", "intro\n```\norchestrate\n```"])(
+		"does not paint a keyword inside code: %p",
+		text => {
+			expect(bubbleRaw({ text })).toContain("orchestrate");
+		},
+	);
 });
 
 describe("user message bubble", () => {
@@ -66,6 +65,34 @@ describe("user message bubble", () => {
 		const text = bubbleText({ text: "please inspect [Image #1, 800x600] before continuing" });
 		expect(text).toContain(`${chipLabel("image", 1)} before continuing`);
 		expect(text).not.toContain("[Image #1");
+	});
+
+	it("collapses mention URLs to the chips the composer drew, never leaving them raw", () => {
+		const symbols = currentTheme().symbols;
+		const text = bubbleText({
+			text: "review git://branch/feat/auth and git://diff/main then ssh://prod-db/var/log",
+		});
+		expect(text).toContain(`${symbols.symbol("mention.branch")} feat/auth`);
+		expect(text).toContain(`${symbols.symbol("mention.diff")} vs main`);
+		expect(text).toContain(`${symbols.symbol("mention.ssh")} prod-db:var/log`);
+		expect(text).not.toContain("git://branch/feat/auth");
+		expect(text).not.toContain("ssh://prod-db/var/log");
+	});
+
+	it("draws chips in the symbol preset's glyphs, the ones the composer drew them with", () => {
+		// A Nerd Font session (every Tern session is one) must not fall back to the unicode preset's emoji.
+		const nerd = presetSymbols("nerd");
+		setCurrentTheme(loadThemeSync("dark", { symbolPreset: "nerd" }));
+		try {
+			const text = bubbleText({
+				text: 'ask <model agent="m1" name="Fast"/> about [Image #1, 800x600] and [Video #2]',
+			});
+			expect(text).toContain(
+				`${nerd["mention.model"]} Fast about ${nerd["chip.image"]} #1 and ${nerd["chip.video"]} #2`,
+			);
+		} finally {
+			setCurrentTheme(restoreTheme);
+		}
 	});
 });
 

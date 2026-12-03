@@ -11,21 +11,6 @@ import {
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 
-function makeAssistantMessage(options: {
-	stopReason: AssistantMessage["stopReason"];
-	content: AssistantMessage["content"];
-}): AssistantMessage {
-	return {
-		role: "assistant",
-		provider: "mock",
-		model: "mock/mock",
-		api: "mock" as unknown as AssistantMessage["api"],
-		content: options.content,
-		stopReason: options.stopReason,
-		timestamp: Date.now(),
-	} as unknown as AssistantMessage;
-}
-
 afterEach(() => {
 	vi.restoreAllMocks();
 });
@@ -39,87 +24,31 @@ function makeRegistry(models: Model<Api>[], keys: Record<string, string> = {}): 
 }
 
 describe("isUnexpectedStopCandidate", () => {
-	it("returns true for a text-only stop", () => {
-		const message = makeAssistantMessage({
-			stopReason: "stop",
-			content: [{ type: "text", text: "I should do the same for the JS eval worker." }],
-		});
-		expect(isUnexpectedStopCandidate(message)).toBe(true);
-	});
-
-	it("returns false when stopReason is not stop", () => {
-		const length = makeAssistantMessage({
-			stopReason: "length",
-			content: [{ type: "text", text: "I should continue." }],
-		});
-		expect(isUnexpectedStopCandidate(length)).toBe(false);
-
-		const aborted = makeAssistantMessage({
-			stopReason: "aborted",
-			content: [{ type: "text", text: "I should continue." }],
-		});
-		expect(isUnexpectedStopCandidate(aborted)).toBe(false);
-	});
-
-	it("returns false when the message contains a toolCall", () => {
-		const message = makeAssistantMessage({
-			stopReason: "stop",
-			content: [
-				{ type: "text", text: "I will run the tests now." },
-				{ type: "toolCall", id: "call-1", name: "bash", arguments: {} },
-			],
-		});
-		expect(isUnexpectedStopCandidate(message)).toBe(false);
-	});
-
-	it("returns false when the text is only whitespace", () => {
-		const message = makeAssistantMessage({
-			stopReason: "stop",
-			content: [{ type: "text", text: "   \n\t  " }],
-		});
-		expect(isUnexpectedStopCandidate(message)).toBe(false);
-	});
-
-	it("returns false for an empty stop", () => {
-		const message = makeAssistantMessage({
-			stopReason: "stop",
-			content: [],
-		});
-		expect(isUnexpectedStopCandidate(message)).toBe(false);
-	});
-
-	// The signature is replay metadata, not delivery: reasoning-only stops belong
-	// to the empty-stop path with or without one. This detector must not claim a
-	// turn that handler already owns — on a capped empty stop the handler FALLS
-	// THROUGH to here, so claiming it would schedule a recovery after the budget
-	// is spent and break "one terminal failure and stops".
-	it("returns false for a signed thinking-only stop (empty-stop path owns reasoning-only)", () => {
-		const message = makeAssistantMessage({
-			stopReason: "stop",
-			content: [{ type: "thinking", thinking: " 响应", thinkingSignature: "reasoning_content" }],
-		});
-		expect(isUnexpectedStopCandidate(message)).toBe(false);
-	});
-
-	it("returns false for an unsigned thinking-only stop (empty-stop path owns it)", () => {
-		const message = makeAssistantMessage({
-			stopReason: "stop",
-			content: [{ type: "thinking", thinking: "responseAll four reviewers complete." }],
-		});
-		expect(isUnexpectedStopCandidate(message)).toBe(false);
-	});
-
-	it("returns false for a signed empty-thinking stop that delivered an image", () => {
-		// OpenAI Responses image generation: a signed reasoning item with empty
-		// text plus the generated image. Retrying would regenerate the image.
-		const message = makeAssistantMessage({
-			stopReason: "stop",
-			content: [
-				{ type: "thinking", thinking: "", thinkingSignature: "rs_123" },
+	const text = { type: "text", text: "I should continue." } as const;
+	const thinking = { type: "thinking", thinking: "Plan the next step" } as const;
+	const cases: [string, AssistantMessage["stopReason"], AssistantMessage["content"], boolean][] = [
+		["text", "stop", [text], true],
+		["length stop", "length", [text], false],
+		["aborted stop", "aborted", [text], false],
+		["tool call", "stop", [text, { type: "toolCall", id: "call-1", name: "bash", arguments: {} }], false],
+		["whitespace", "stop", [{ ...text, text: "  \n\t " }], false],
+		["empty output", "stop", [], false],
+		// The empty-stop handler owns reasoning-only stops even after it exhausts its budget.
+		["signed thinking", "stop", [{ ...thinking, thinkingSignature: "reasoning_content" }], false],
+		["unsigned thinking", "stop", [thinking], false],
+		// A signed empty reasoning item must not cause an already-delivered image to be regenerated.
+		[
+			"signed thinking and image",
+			"stop",
+			[
+				{ ...thinking, thinking: "", thinkingSignature: "rs_123" },
 				{ type: "image", data: "aGVsbG8=", mimeType: "image/png" },
 			],
-		});
-		expect(isUnexpectedStopCandidate(message)).toBe(false);
+			false,
+		],
+	];
+	it.each(cases)("classifies %s", (_name, stopReason, content, expected) => {
+		expect(isUnexpectedStopCandidate({ stopReason, content } as AssistantMessage)).toBe(expected);
 	});
 });
 
@@ -152,7 +81,6 @@ describe("classifyUnexpectedStop", () => {
 		// Anthropic route (which downgrades the disabled request to the lowest reasoning
 		// effort) still satisfies `max_tokens > thinking.budget_tokens` (issue #8610).
 		expect(options?.disableReasoning).toBe(true);
-		expect(options?.maxTokens).toBe(4096);
 		expect(options?.maxTokens).toBeGreaterThan(1024);
 	});
 

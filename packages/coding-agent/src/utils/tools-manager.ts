@@ -1,11 +1,11 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { $env, $which, fetchWithRetry, getToolsDir, logger, ptree, TempDir, USER_AGENT } from "@oh-my-pi/pi-utils";
+import { $env, $which, fetchWithRetry, getAgentDir, logger, ptree, TempDir, USER_AGENT } from "@oh-my-pi/pi-utils";
 import { extractArchive } from "@oh-my-pi/pi-utils/ar";
 import { type DownloadTracker, trackDownload, withDownload } from "../downloads/activity";
 
-const TOOLS_DIR = getToolsDir();
+const TOOLS_DIR = path.join(getAgentDir(), "tools");
 const TOOL_DOWNLOAD_TIMEOUT_MS = 120_000;
 const TOOL_METADATA_TIMEOUT_MS = 5000;
 
@@ -60,9 +60,9 @@ async function writeResponseBody(
 		completed = true;
 	} finally {
 		if (!completed) {
-			await reader.cancel().catch(() => {});
-			await Promise.resolve(sink.end()).catch(() => {});
-			await fs.promises.rm(dest, { force: true }).catch(() => {});
+			await reader.cancel().catch(() => { });
+			await Promise.resolve(sink.end()).catch(() => { });
+			await fs.promises.rm(dest, { force: true }).catch(() => { });
 		}
 	}
 }
@@ -251,10 +251,10 @@ export async function downloadFile(url: string, dest: string, options: DownloadF
 			response.body,
 			downloadSignal,
 			onProgress &&
-				(bytes => {
-					loaded += bytes;
-					onProgress(loaded, total);
-				}),
+			(bytes => {
+				loaded += bytes;
+				onProgress(loaded, total);
+			}),
 		);
 	} catch (err) {
 		if (isAbortLikeError(err) || downloadSignal?.aborted) {

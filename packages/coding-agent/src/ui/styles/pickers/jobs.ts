@@ -1,8 +1,8 @@
 /**
  * The jobs sheet in the terminal (`term.role = "omp.jobs.sheet"`): a heading
- * with the running count, one plain row per job (`>` marks the selected one,
- * `└─` its nesting), then the selected job's caption or command, its facts on
- * one line, its widget and the tail of the output it shows.
+ * with the running count, the job tree (`>` marks the selected job), then
+ * the selected job's caption or command, its facts on one line, its widget
+ * and the tail of the output it shows.
  */
 import { type Block, defineRolePainter, EMPTY_BLOCK } from "@oh-my-pi/pi-tui/term/paint";
 import { replaceTabs, truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
@@ -11,15 +11,13 @@ import type { JobWidgetView } from "../../../tools/details/job-widget";
 import { jobWidgetRows } from "../tools/jobs/widget";
 import { bindingGlyph, boxRows, selectNavGlyphs, termOf } from "../panels/common";
 
-/** One job row. */
-export type JobsTermRow = JobTreePlace & { readonly label: string } & (
+/** A job or subagent heading in the job tree. */
+export type JobsTermRow = {
+	readonly place: JobTreePlace;
+	readonly label: string;
+} & (
 		| { readonly kind: "agent" }
-		| {
-				readonly kind: "job";
-				readonly status: string;
-				readonly type: string;
-				readonly age: string;
-		  }
+		| { readonly kind: "job"; readonly status: string; readonly type: string; readonly age: string }
 	);
 
 /** The selected job's facts. */
@@ -40,7 +38,7 @@ export type JobsSheetTerm = {
 	readonly role: "omp.jobs.sheet";
 	readonly running: number;
 	readonly rows: readonly JobsTermRow[];
-	/** Index of the selected row (-1: none). */
+	/** Index of the selected job, not counting headings (-1: none). */
 	readonly selected: number;
 	readonly cancellable: boolean;
 	readonly detail?: JobsTermDetail;
@@ -60,15 +58,19 @@ defineRolePainter("col", "omp.jobs.sheet", (node, cx): Block => {
 	if (cx.width < 5) return EMPTY_BLOCK;
 	const width = cx.width - 4;
 	const theme = cx.theme;
-	const jobs = term.rows ?? [];
+	const entries = term.rows ?? [];
 	const rows: string[] = [""];
-	if (jobs.length === 0) rows.push(theme.fg("muted", "No background jobs"));
-	jobs.forEach((job, index) => {
-		const marker = index === term.selected ? "> " : "  ";
-		const guide = jobTreeGuide(job, theme.symbols);
-		const label = job.kind === "job" ? `${job.status}  ${job.type} ${job.age}  ${job.label}` : job.label;
-		rows.push(truncate(`${marker}${guide}${label}`, width));
-	});
+	if (entries.length === 0) rows.push(theme.fg("muted", "No background jobs"));
+	let jobIndex = 0;
+	for (const entry of entries) {
+		const guide = jobTreeGuide(entry.place, theme.symbols);
+		if (entry.kind === "agent") {
+			rows.push(truncate(`  ${guide}${entry.label}`, width));
+			continue;
+		}
+		const marker = jobIndex++ === term.selected ? "> " : "  ";
+		rows.push(truncate(`${marker}${guide}${entry.status}  ${entry.type} ${entry.age}  ${entry.label}`, width));
+	}
 	const detail = term.detail;
 	if (detail) {
 		const inner = Math.max(1, width - DETAIL_INDENT.length);
@@ -89,7 +91,7 @@ defineRolePainter("col", "omp.jobs.sheet", (node, cx): Block => {
 		if (output) for (const line of output.split("\n").slice(-OUTPUT_TAIL_LINES)) rows.push(indent(replaceTabs(line)));
 	}
 	const controls = [
-		...(jobs.length > 0 ? [`${selectNavGlyphs()} select`] : []),
+		...(jobIndex > 0 ? [`${selectNavGlyphs()} select`] : []),
 		...(term.cancellable ? ["x cancel"] : []),
 		`${bindingGlyph("tui.select.cancel", "escape")} close`,
 	];

@@ -31,8 +31,8 @@ function paintQueue(node: UiNode, cx: PaintContext): Block {
 		const shown = label ? truncate(` ${label} `, room) : "";
 		return truncate(
 			border(left + rule) +
-				(title ? theme.style("strong", theme.fg("accent", shown)) : theme.fg("muted", shown)) +
-				border(rule.repeat(room - visibleWidth(shown)) + right),
+			(title ? theme.style("strong", theme.fg("accent", shown)) : theme.fg("muted", shown)) +
+			border(rule.repeat(room - visibleWidth(shown)) + right),
 			width,
 			"",
 		);

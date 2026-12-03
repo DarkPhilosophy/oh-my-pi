@@ -326,9 +326,8 @@ export class AdviseTool implements AgentTool<typeof adviseSchema, AdviseDetails>
 		if (signal?.aborted) return this.#result(ADVISOR_ACK_CANCELLED, args);
 		const rank = advisorSeverityRank(args.severity);
 		const key = advisorNoteDedupeKey(args.note);
-		if (this.#inProgressUpdate && args.severity === "nit") {
-			// Withheld, not delivered: reserve for the deterministic flush at the
-			// completed-update transition / terminal boundary.
+		const deferred = this.#inProgressUpdate && args.severity === "nit";
+		if (deferred) {
 			const pending = this.#deferredNotes.find(item => item.key === key);
 			if (pending) {
 				// Re-raise of a still-queued note is not a new admission: escalate
@@ -340,29 +339,24 @@ export class AdviseTool implements AgentTool<typeof adviseSchema, AdviseDetails>
 				}
 				return this.#result(ADVISOR_ACK_DEFERRED, args);
 			}
-			const decision = this.#guard.admit(args.note, { rank, pending: true });
-			if (!decision.accepted) return this.#suppressed(args, decision.reason);
-			// The guard centrally names the still-pending note displaced by this
-			// strictly-higher-severity admission; only same-update pending notes
-			// can be displaced, so the backlog lookup is a drop, not a policy.
-			if (decision.displacedKey !== undefined) {
-				const displacedIndex = this.#deferredNotes.findIndex(item => item.key === decision.displacedKey);
-				if (displacedIndex !== -1) this.#deferredNotes.splice(displacedIndex, 1);
-			}
+		}
+		const decision = this.#guard.admit(args.note, { rank, pending: deferred });
+		if (!decision.accepted) return this.#suppressed(args, decision.reason);
+		if (decision.displacedKey !== undefined) this.#dropDeferred(decision.displacedKey);
+		if (deferred) {
 			this.#deferredNotes.push({ key, note: args.note, severity: args.severity, turn: this.#coveredTurn });
 			return this.#result(ADVISOR_ACK_DEFERRED, args);
 		}
-		// Live path (completed update, or a blocker that must interrupt now). A
-		// blocker re-raise of a still-queued note pulls the reservation first:
-		// the guard admits it as a rank escalation (nit/concern → blocker), so
-		// it interrupts at blocker severity now instead of arriving late at the
-		// lower deferred severity.
-		const reservedIndex = this.#deferredNotes.findIndex(item => item.key === key);
-		if (reservedIndex !== -1) this.#deferredNotes.splice(reservedIndex, 1);
-		const decision = this.#guard.admit(args.note, { rank, pending: false });
-		if (!decision.accepted) return this.#suppressed(args, decision.reason);
+		// An admitted live escalation replaces its own reservation. A rejected
+		// escalation leaves the previously admitted note queued.
+		this.#dropDeferred(key);
 		this.onAdvice(args.note, args.severity, this.#coveredTurn);
 		return this.#result(ADVISOR_ACK_SENT, args);
+	}
+
+	#dropDeferred(key: string): void {
+		const index = this.#deferredNotes.findIndex(item => item.key === key);
+		if (index !== -1) this.#deferredNotes.splice(index, 1);
 	}
 
 	/** Route every withheld note, oldest first, without re-admission — each was

@@ -19,18 +19,13 @@ interface ObservationEntryBase {
 export type ObservationEntry = ObservationEntryBase &
 	({ id: number; actionable?: true } | { id?: never; actionable: false });
 
+type PageViewport = { width: number; height: number; deviceScaleFactor?: number };
+
 export interface Observation {
 	url: string;
 	title?: string;
-	viewport: { width: number; height: number; deviceScaleFactor?: number };
-	scroll: {
-		x: number;
-		y: number;
-		width: number;
-		height: number;
-		scrollWidth: number;
-		scrollHeight: number;
-	};
+	viewport: PageViewport;
+	scroll: { x: number; y: number; width: number; height: number; scrollWidth: number; scrollHeight: number };
 	elements: ObservationEntry[];
 }
 
@@ -84,7 +79,7 @@ export function ownsPage(payload: WorkerInitPayload): boolean {
 }
 
 /** Globals every page has and omp's Bun runtime lacks: run code that cannot find one was written for the page. */
-const PAGE_ONLY_GLOBAL_RE =
+export const PAGE_ONLY_GLOBAL_RE =
 	/^(document|window|location|history|localStorage|sessionStorage|customElements|getComputedStyle|CSS|HTML\w*Element|Element|Node) is not defined$/;
 
 /**
@@ -100,88 +95,68 @@ export function isMissingPageGlobal(error: unknown): boolean {
 	return Array.isArray(rejections) && rejections.some(isMissingPageGlobal);
 }
 
+/** Init fields every worker mode takes. */
+interface WorkerInitCommon {
+	browserWSEndpoint: string;
+	safeDir: string;
+	/** The tab's upload staging folder, which outlives a recycled worker; see `UploadStaging`. */
+	uploadDir: string;
+	viewport?: Viewport;
+	dialogs?: "accept" | "dismiss";
+	/** Hostname patterns allowed for every page request. */
+	allowedDomains?: string[];
+	/** Document-start JavaScript sources registered before navigation. */
+	initScripts?: string[];
+	/** Absolute directory enabled for completed downloads. */
+	downloadsPath?: string;
+	/** Explicit tab user agent applied during worker initialization. */
+	userAgent?: string;
+	/** Ignore invalid HTTPS certificates for this page. */
+	insecure?: boolean;
+	/**
+	 * The browser draws its windows on the user's screen, so a call can raise native ones, and this tab list says
+	 * whether the call's tab is the one in front of its window. Unset for a headless browser (whose recycled tabs
+	 * attach too) and for a browser whose tab list cannot say.
+	 */
+	frontTab?: FrontTabSource;
+	/** Known local browser process, used to reject another app at the same screen frame. */
+	browserPid?: number;
+}
+
 export type WorkerInitPayload =
-	| {
-			mode: "headless";
-			browserWSEndpoint: string;
-			safeDir: string;
-			/** The tab's upload staging folder, which outlives a recycled worker; see `UploadStaging`. */
-			uploadDir: string;
-			/** Keep the page tied to an OMP-owned worker without pinning a visible window's layout viewport. */
-			emulateViewport?: boolean;
-			viewport?: Viewport;
-			dialogs?: "accept" | "dismiss";
-			/** Hostname patterns allowed for every page request. */
-			allowedDomains?: string[];
-			/** Document-start JavaScript sources registered before navigation. */
-			initScripts?: string[];
-			/** Absolute directory enabled for completed downloads. */
-			downloadsPath?: string;
-			/** Explicit tab user agent applied during worker initialization. */
-			userAgent?: string;
-			/** Ignore invalid HTTPS certificates for this page. */
-			insecure?: boolean;
-			/**
-			 * The browser draws its windows on the user's screen (a visible launch), so a call can raise native ones, and
-			 * this tab list says whether the call's tab is the one in front of its window.
-			 */
-			frontTab?: FrontTabSource;
-			/** Known local browser process, used to reject another app at the same screen frame. */
-			browserPid?: number;
-	  }
-	| {
-			mode: "attach";
-			browserWSEndpoint: string;
-			safeDir: string;
-			/** Connect through Puppeteer's native WebDriver BiDi transport instead of CDP. */
-			protocol?: "webDriverBiDi";
-			/** The tab's upload staging folder, which outlives a recycled worker; see `UploadStaging`. */
-			uploadDir: string;
-			page: AttachPage;
-			targetMatcher?: string;
-			/** Optional viewport requested for the initial Firefox WebDriver BiDi tab. */
-			viewport?: Viewport;
-			dialogs?: "accept" | "dismiss";
-			/** Hostname patterns allowed for every page request. */
-			allowedDomains?: string[];
-			/** Document-start JavaScript sources registered before navigation. */
-			initScripts?: string[];
-			/** Absolute directory enabled for completed downloads. */
-			downloadsPath?: string;
-			/** Explicit tab user agent applied during worker initialization. */
-			userAgent?: string;
-			/** Ignore invalid HTTPS certificates for this page. */
-			insecure?: boolean;
-			/**
-			 * Post-timeout recycle: before adopting the page, dismiss any open JS dialog and
-			 * stop a pending navigation so a blocked target cannot stall worker init (which
-			 * previously force-killed the tab). Never set for first-time Electron attach.
-			 */
-			recover?: boolean;
-			/**
-			 * The user drives this browser (connected, relay): downloads keep its one browser-wide folder and real file
-			 * names, since the user's own downloads land there too. The page, borrowed user tabs included, is also
-			 * focus-emulated so a background tab takes trusted input without being selected; the emulation ends with
-			 * the CDP session (on the relay, with the bridge's last session of the tab). Unset means an OMP-launched
-			 * browser.
-			 */
-			userDriven?: boolean;
-			/** The browser is the omp relay: downloads arrive as page events, and the relay names where Chrome saved them. */
-			relay?: boolean;
-			/**
-			 * The browser draws its windows on the user's screen, so a call can raise native ones, and this tab list says
-			 * whether the call's tab is the one in front of its window. Unset for a headless browser, whose recycled tabs
-			 * attach too, and for a browser whose tab list cannot say.
-			 */
-			frontTab?: FrontTabSource;
-			/**
-			 * The adopted tab was opened in front of its window, so it has been shown: a recycled managed browser tab,
-			 * which a headless-mode worker opened that way.
-			 */
-			openedInFront?: boolean;
-			/** Known local browser process, used to reject another app at the same screen frame. */
-			browserPid?: number;
-	  };
+	| (WorkerInitCommon & {
+		mode: "headless";
+		/** Keep the page tied to an OMP-owned worker without pinning a visible window's layout viewport. */
+		emulateViewport?: boolean;
+	})
+	| (WorkerInitCommon & {
+		mode: "attach";
+		/** Connect through Puppeteer's native WebDriver BiDi transport instead of CDP. */
+		protocol?: "webDriverBiDi";
+		page: AttachPage;
+		targetMatcher?: string;
+		/**
+		 * Post-timeout recycle: before adopting the page, dismiss any open JS dialog and
+		 * stop a pending navigation so a blocked target cannot stall worker init (which
+		 * previously force-killed the tab). Never set for first-time Electron attach.
+		 */
+		recover?: boolean;
+		/**
+		 * The user drives this browser (connected, relay): downloads keep its one browser-wide folder and real file
+		 * names, since the user's own downloads land there too. The page, borrowed user tabs included, is also
+		 * focus-emulated so a background tab takes trusted input without being selected; the emulation ends with
+		 * the CDP session (on the relay, with the bridge's last session of the tab). Unset means an OMP-launched
+		 * browser.
+		 */
+		userDriven?: boolean;
+		/** The browser is the omp relay: downloads arrive as page events, and the relay names where Chrome saved them. */
+		relay?: boolean;
+		/**
+		 * The adopted tab was opened in front of its window, so it has been shown: a recycled managed browser tab,
+		 * which a headless-mode worker opened that way.
+		 */
+		openedInFront?: boolean;
+	});
 
 /** Result of one host tool requested by browser-run JavaScript. */
 export type ToolReply = { ok: true; value: unknown } | { ok: false; error: RunErrorPayload };
@@ -189,30 +164,30 @@ export type ToolReply = { ok: true; value: unknown } | { ok: false; error: RunEr
 export type WorkerInbound =
 	| { type: "init"; payload: WorkerInitPayload }
 	| {
-			type: "select";
-			id: string;
-			name: string;
-			targetId?: string;
-			targetMatcher?: string;
-			url?: string;
-			waitUntil?: "load" | "domcontentloaded" | "networkidle0" | "networkidle2";
-			viewport?: { width: number; height: number; deviceScaleFactor?: number };
-			timeoutMs: number;
-			dialogs?: "accept" | "dismiss";
-	  }
+		type: "select";
+		id: string;
+		name: string;
+		targetId?: string;
+		targetMatcher?: string;
+		url?: string;
+		waitUntil?: "load" | "domcontentloaded" | "networkidle0" | "networkidle2";
+		viewport?: { width: number; height: number; deviceScaleFactor?: number };
+		timeoutMs: number;
+		dialogs?: "accept" | "dismiss";
+	}
 	| { type: "abort-select"; id: string }
 	| { type: "release-runtime"; name: string }
 	| {
-			type: "run";
-			id: string;
-			name: string;
-			code: string;
-			timeoutMs: number;
-			session: SessionSnapshot;
-			targetId?: string;
-			targetMatcher?: string;
-			dialogs?: "accept" | "dismiss";
-	  }
+		type: "run";
+		id: string;
+		name: string;
+		code: string;
+		timeoutMs: number;
+		session: SessionSnapshot;
+		targetId?: string;
+		targetMatcher?: string;
+		dialogs?: "accept" | "dismiss";
+	}
 	| { type: "abort"; id: string; expectedCleanup?: boolean }
 	| { type: "tool-reply"; id: string; reply: ToolReply }
 	/** `keepPage` leaves a page omp created open in its browser; only the worker's hold on it goes. */
@@ -221,7 +196,7 @@ export type WorkerInbound =
 export interface ReadyInfo {
 	url: string;
 	title?: string;
-	viewport: { width: number; height: number; deviceScaleFactor?: number };
+	viewport: PageViewport;
 	targetId: string;
 	/** Other extensions' frames the omp relay hid in the tab before this worker adopted it. */
 	hiddenFrames?: HiddenFrame[];
@@ -275,29 +250,22 @@ export interface RunErrorPayload {
 }
 
 export type WorkerOutbound =
-	| {
-			/**
-			 * Puppeteer loaded, browser connected. Sent before page acquisition so the supervisor's cold-start budget
-			 * bounds only the realm setup (cold import + connect); page creation runs under the ready wait.
-			 */
-			type: "setup";
-	  }
-	| {
-			/**
-			 * The headless page was created (before the potentially slow post-creation CDP work such as stealth and
-			 * viewport). Lets the supervisor close exactly this target if it kills the worker during init — a killed
-			 * worker can't clean up after itself.
-			 */
-			type: "page-created";
-			targetId: string;
-	  }
-	| {
-			/**
-			 * The page closed while omp was not closing it. Not sent once the worker stops; a supervisor that cannot
-			 * see the page in the browser's target list (a connection-scoped page) releases the tab on it.
-			 */
-			type: "page-closed";
-	  }
+	/**
+	 * Puppeteer loaded, browser connected. Sent before page acquisition so the supervisor's cold-start budget
+	 * bounds only the realm setup (cold import + connect); page creation runs under the ready wait.
+	 */
+	| { type: "setup" }
+	/**
+	 * The headless page was created (before the potentially slow post-creation CDP work such as stealth and
+	 * viewport). Lets the supervisor close exactly this target if it kills the worker during init — a killed
+	 * worker can't clean up after itself.
+	 */
+	| { type: "page-created"; targetId: string }
+	/**
+	 * The page closed while omp was not closing it. Not sent once the worker stops; a supervisor that cannot
+	 * see the page in the browser's target list (a connection-scoped page) releases the tab on it.
+	 */
+	| { type: "page-closed" }
 	| { type: "ready"; info: ReadyInfo }
 	| { type: "init-failed"; error: RunErrorPayload }
 	| { type: "selected"; id: string; info: ReadyInfo }

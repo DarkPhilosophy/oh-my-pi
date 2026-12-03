@@ -16,17 +16,20 @@
  */
 import { editInspect } from "@oh-my-pi/pi-natives";
 import { parseCompactDiff } from "@oh-my-pi/pi-tui/text/diff";
-import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { splitMagicSections } from "../../edit/magic-sections";
-import type {
-	EditMode,
-	EditStreamPreview,
-	EditToolDetails,
-	EditToolPerFileResult,
-	Operation,
-	PerFileDiffPreview,
+import { normalizeEditMode } from "../../edit/settings";
+import {
+	diffStats,
+	type EditMode,
+	type EditStreamPreview,
+	type EditToolDetails,
+	type EditToolPerFileResult,
+	inspectionFileEntries,
+	type Operation,
+	type PerFileDiffPreview,
 } from "../../tools/details/edit";
 import {
 	HASHLINE_TAG_SUFFIX_RE,
@@ -70,7 +73,12 @@ export interface EditArgs {
 	}[];
 }
 
-type EditDiffPreview = { readonly diff?: string; readonly firstChangedLine?: number; readonly error?: string };
+type EditDiffPreview = {
+	readonly diff?: string;
+	readonly firstChangedLine?: number;
+	readonly error?: string;
+	readonly notice?: string;
+};
 
 /** What the transcript threads to an edit call (the host's preview computations). */
 interface EditContext {
@@ -235,19 +243,7 @@ let inspected: { mode: EditMode; input: string; entries?: FileEntry[]; error?: s
 function inspectEntries(mode: EditMode, input: string): { entries: FileEntry[]; error?: string } {
 	if (inspected?.mode !== mode || inspected.input !== input) {
 		try {
-			const inspection = editInspect(mode, JSON.stringify({ input }));
-			const entries = new Map<string, FileEntry>();
-			for (const path of inspection.paths) entries.set(path, { path });
-			for (const intent of inspection.fileOps) {
-				const entry = entries.get(intent.path) ?? { path: intent.path };
-				if (intent.kind === "delete") entry.op = "delete";
-				else if (intent.kind === "move") {
-					entry.op = "update";
-					entry.rename = intent.to;
-				}
-				entries.set(intent.path, entry);
-			}
-			inspected = { mode, input, entries: [...entries.values()] };
+			inspected = { mode, input, entries: inspectionFileEntries(editInspect(mode, JSON.stringify({ input }))) };
 		} catch (error) {
 			inspected = { mode, input, error: error instanceof Error ? error.message : String(error) };
 		}
@@ -322,17 +318,6 @@ function callFacts(args: EditArgs, state: ToolViewState, mode: EditMode | undefi
 
 function operationTitle(op: Operation | undefined): string {
 	return op === "create" ? "Create" : op === "delete" ? "Delete" : "Edit";
-}
-
-/** Added and removed lines of a diff. */
-export function diffStats(diff: string): { added: number; removed: number } {
-	let added = 0;
-	let removed = 0;
-	for (const line of diff ? diff.split("\n") : []) {
-		if (line.startsWith("+")) added++;
-		else if (line.startsWith("-")) removed++;
-	}
-	return { added, removed };
 }
 
 function statsMeta(added: number, removed: number): string | undefined {
@@ -411,13 +396,14 @@ function contextOf(state: ToolViewState, defaultMode: EditMode | undefined): Edi
 	const only = files[0];
 	if (only?.diff)
 		return { ...context, mode, editDiffPreview: { diff: only.diff, firstChangedLine: only.firstChangedLine } };
-	return only?.error ? { ...context, mode, editDiffPreview: { error: only.error } } : { ...context, mode };
+	if (only?.error) return { ...context, mode, editDiffPreview: { error: only.error } };
+	return only?.notice ? { ...context, mode, editDiffPreview: { notice: only.notice } } : { ...context, mode };
 }
 
-/** Per-file previews worth showing (several files, some with a diff or an error). */
+/** Per-file previews worth showing (several files, some with a diff, an error or a notice). */
 function multiPreview(context: EditContext): readonly PerFileDiffPreview[] | undefined {
 	const multi = context.perFileDiffPreview;
-	return multi && multi.length > 1 && multi.some(p => p.diff || p.error) ? multi : undefined;
+	return multi && multi.length > 1 && multi.some(p => p.diff || p.error || p.notice) ? multi : undefined;
 }
 
 function hasPayload(args: EditArgs, context: EditContext): boolean {
@@ -509,6 +495,7 @@ function callView(args: EditArgs, state: ToolViewState, defaultMode: EditMode | 
 		else if (replacement) body.push({ k: "text", text: replacement });
 		else if (context.editStreamingFallback) body.push({ k: "raw", text: context.editStreamingFallback });
 		else if (computedPreview?.error) body.push({ k: "error", text: computedPreview.error });
+		else if (computedPreview?.notice) body.push({ k: "note", text: computedPreview.notice });
 		if (facts.applyPatchError) body.push({ k: "patchError", text: facts.applyPatchError });
 		// Expanded approval previews hide `preview` until the batch settles; `streaming` ends with args.
 		if ((footer === "preview" && state.expanded && !previewSettled) || (footer === "streaming" && state.argsComplete))
@@ -548,6 +535,8 @@ function callView(args: EditArgs, state: ToolViewState, defaultMode: EditMode | 
 				>
 					{preview.error ? (
 						<ErrorText message={preview.error} />
+					) : preview.notice ? (
+						<NoteText message={preview.notice} />
 					) : (
 						<DiffNode diff={preview.diff ?? ""} path={preview.path} />
 					)}
@@ -566,6 +555,8 @@ function callView(args: EditArgs, state: ToolViewState, defaultMode: EditMode | 
 			body.push(<code text={text} path={facts.rawPath || undefined} />);
 		} else if (computedPreview?.error) {
 			body.push(<ErrorText message={computedPreview.error} />);
+		} else if (computedPreview?.notice) {
+			body.push(<NoteText message={computedPreview.notice} />);
 		}
 		const stats = diffText ? diffStats(diffText) : { added: 0, removed: 0 };
 		head = editHead({
@@ -639,6 +630,8 @@ function fileParts(
 	const link = line ? { ...paths, line } : paths;
 
 	const body: JSXNode[] = [];
+	const checkoutNotice = details?.checkoutNotice && sanitizeText(details.checkoutNotice);
+	if (checkoutNotice) body.push(<NoteText message={checkoutNotice} />);
 	let errorText = "";
 	if (isError) {
 		const display = details && "displayErrorText" in details ? details.displayErrorText : undefined;
@@ -652,8 +645,12 @@ function fileParts(
 	if (diagnostics) body.push(<DiagnosticsSection diagnostics={diagnostics} />);
 	const stats = diffText ? diffStats(diffText) : { added: 0, removed: 0 };
 
-	// Terminal: a delete or move-only result is one status row; anything else a card.
-	const inline = !isError && !details?.diff && !details?.diagnostics && (op === "delete" || rename !== undefined);
+	const inline =
+		!isError &&
+		!checkoutNotice &&
+		!details?.diff &&
+		!details?.diagnostics &&
+		(op === "delete" || rename !== undefined);
 	let card: EditCard;
 	if (inline) {
 		card = {
@@ -668,6 +665,7 @@ function fileParts(
 		};
 	} else {
 		const parts: EditBodyPart[] = [];
+		if (checkoutNotice) parts.push({ k: "note", text: checkoutNotice });
 		const headerDiff = isError ? undefined : details?.diff || previewDiff;
 		if (isError) {
 			if (errorText) parts.push({ k: "error", text: errorText });
@@ -783,6 +781,19 @@ function editPresenter(defaultMode: EditMode | undefined): ToolPresenter<EditArg
 		call: (args, state) => callView(args ?? {}, state, defaultMode),
 		result: (result, state, args) => resultView(result, state, args, defaultMode),
 	};
+}
+
+/**
+ * The payload grammar a call to `toolName` streams, which the host threads to
+ * the call as `editMode`: apply_patch's own, the `edit` tool's `mode` getter
+ * (`undefined` for a bridge edit tool without one), none for other tools.
+ * Without it a hashline, sloppy or magic payload's target path stays unknown
+ * until the result arrives.
+ */
+export function toolEditMode(toolName: string, tool: unknown): EditMode | undefined {
+	if (toolName === "apply_patch") return "apply_patch";
+	if (toolName !== "edit" || !isRecord(tool) || typeof tool.mode !== "string") return undefined;
+	return normalizeEditMode(tool.mode);
 }
 
 export const editToolPresenter = editPresenter(undefined);

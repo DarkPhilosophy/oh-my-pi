@@ -311,6 +311,7 @@ export class AdvisorEmissionGuard {
 			// routed nit re-raised as a concern): upgrade the slot's rank instead
 			// of charging a second slot for the same text.
 			ownSlot.rank = rank;
+			if (!opts.pending) ownSlot.pending = false;
 		} else if (this.#slots.length < this.#budgetPerUpdate) {
 			this.#slots.push({ key, rank, pending: opts.pending });
 		} else {

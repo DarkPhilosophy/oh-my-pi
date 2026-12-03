@@ -1,12 +1,12 @@
 /**
  * The shimmer as a text terminal draws it: a soft band of light travelling
- * 30 cells a second along the text (`classic`), entering and leaving through
+ * 20 cells a second along the text (`classic`), entering and leaving through
  * a margin, or a scanner head bouncing between its ends with a fading trail
  * (`kitt`). Each grapheme falls in one of three tiers (low, mid, high) by the
  * band's intensity over it; the caller styles the tiers.
  */
 import { sgrParams } from "./ansi";
-import { pieces } from "./width";
+import { type Piece, pieces } from "./width";
 
 /** How a tier styles its run of text. */
 export type TierStyle = (text: string) => string;
@@ -21,7 +21,7 @@ export interface ShimmerTiers {
 export type ShimmerMode = "classic" | "kitt";
 
 /** Band travel in cells per second, whatever the text's length. */
-const SPEED = 30;
+const SPEED = 20;
 /** Cells the classic band travels beyond each end of the text. */
 const PADDING = 10;
 /** Half-width of the classic band's cosine profile, in cells. */
@@ -33,11 +33,29 @@ const TRAIL = 7;
 const HIGH = 0.65;
 const MID = 0.22;
 
-/** `text` lit by the shimmer at terminal time `now` (ms), one styled run per tier change. */
-export function shimmerText(text: string, now: number, mode: ShimmerMode, tiers: ShimmerTiers): string {
+interface ShimmerText {
+	readonly graphemes: readonly Piece[];
+	readonly total: number;
+}
+
+const graphemeCache = new Map<string, ShimmerText>();
+const GRAPHEME_CACHE_MAX = 64;
+
+function shimmerPieces(text: string): ShimmerText {
+	const cached = graphemeCache.get(text);
+	if (cached !== undefined) return cached;
 	const graphemes = pieces(text);
 	let total = 0;
 	for (const piece of graphemes) if (!piece.escape) total++;
+	if (graphemeCache.size >= GRAPHEME_CACHE_MAX) graphemeCache.clear();
+	const measured = { graphemes, total };
+	graphemeCache.set(text, measured);
+	return measured;
+}
+
+/** `text` lit by the shimmer at terminal time `now` (ms), one styled run per tier change. */
+export function shimmerText(text: string, now: number, mode: ShimmerMode, tiers: ShimmerTiers): string {
+	const { graphemes, total } = shimmerPieces(text);
 	if (total === 0) return "";
 	const travel = (now / 1000) * SPEED;
 	const position = travel % (total + PADDING * 2);

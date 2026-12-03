@@ -20,12 +20,14 @@ export type EditMode = "replace" | "patch" | "hashline" | "apply_patch" | "slopp
 /** Filesystem operation represented by an edit. */
 export type Operation = "create" | "delete" | "update";
 
-/** Computed streaming diff or preview error for one file. */
+/** Computed streaming diff, preview error, or notice for one file. */
 export interface PerFileDiffPreview {
 	path: string;
 	diff?: string;
 	firstChangedLine?: number;
 	error?: string;
+	/** Why the file has no diff yet, when that is not a failure (a remote file fetched only once the edit runs). */
+	notice?: string;
 }
 
 /** The last usable snapshot of a native edit stream and whether it is still open. */
@@ -52,6 +54,7 @@ export function retainEditStreamPreview(
 			path: file.path,
 			diff: typeof file.diff === "string" ? file.diff : undefined,
 			error: typeof file.error === "string" ? file.error : undefined,
+			notice: typeof file.notice === "string" ? file.notice : undefined,
 			firstChangedLine: typeof file.firstChangedLine === "number" ? file.firstChangedLine : undefined,
 		});
 	}
@@ -66,6 +69,8 @@ type EditDiffPreview =
 /** Result metadata for one edited file. */
 export interface EditToolPerFileResult {
 	path: string;
+	/** The edited worktree differs from the session's checkout of the same Git repository. */
+	checkoutNotice?: string;
 	diff: string;
 	firstChangedLine?: number;
 	diagnostics?: FileDiagnosticsResult;
@@ -107,6 +112,8 @@ export interface EditToolDetails {
 	perFileResults?: EditToolPerFileResult[];
 	/** Absolute file path for single-file edit results. Required by ACP diff metadata consumers. */
 	path?: string;
+	/** The edited worktree differs from the session's checkout of the same Git repository. */
+	checkoutNotice?: string;
 	/** Source-of-truth content before the edit; `undefined` for create operations. */
 	oldText?: string;
 	/** Source-of-truth content after the edit; `undefined` for delete operations. */
@@ -115,6 +122,17 @@ export interface EditToolDetails {
 	snapshotsPruned?: boolean;
 	/** Pre-move source path; set only when the edit moved/renamed the file. The header renders `sourcePath → path`. */
 	sourcePath?: string;
+}
+
+/** Added and removed lines of an edit's diff ({@link EditToolDetails.diff}). */
+export function diffStats(diff: string): { added: number; removed: number } {
+	let added = 0;
+	let removed = 0;
+	for (const line of diff ? diff.split("\n") : []) {
+		if (line.startsWith("+")) added++;
+		else if (line.startsWith("-")) removed++;
+	}
+	return { added, removed };
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -167,7 +185,8 @@ interface HashlineInputEntry {
 	hasLineEdits?: boolean;
 }
 
-interface InspectedInputEntry {
+/** A file an edit input touches, with its file operation and rename target. */
+export interface InspectedInputEntry {
 	path: string;
 	op?: Operation;
 	rename?: string;
@@ -274,6 +293,23 @@ export function getEditInputPaths(input: string, resolvedMode?: EditMode): reado
 	}
 }
 
+/** One entry per file of a native edit inspection, delete and move intents folded in; shared with the TUI presenter. */
+export function inspectionFileEntries(inspection: EditInspection): InspectedInputEntry[] {
+	const entries = new Map<string, InspectedInputEntry>();
+	for (const path of inspection.paths) entries.set(path, { path });
+	for (const intent of inspection.fileOps) {
+		const entry = entries.get(intent.path) ?? { path: intent.path };
+		if (intent.kind === "delete") {
+			entry.op = "delete";
+		} else if (intent.kind === "move") {
+			entry.op = "update";
+			entry.rename = intent.to;
+		}
+		entries.set(intent.path, entry);
+	}
+	return [...entries.values()];
+}
+
 /**
  * Per-file entries of a possibly partial payload. The native inspect re-parses
  * the whole payload, and the call header and compact activity row both ask on
@@ -293,19 +329,7 @@ function inspectInputEntries(args: EditRenderArgs, mode: EditMode, input: string
 		args[kInspectedInput] = { mode, input, error };
 		throw error;
 	}
-	const entries = new Map<string, InspectedInputEntry>();
-	for (const path of inspection.paths) entries.set(path, { path });
-	for (const intent of inspection.fileOps) {
-		const entry = entries.get(intent.path) ?? { path: intent.path };
-		if (intent.kind === "delete") {
-			entry.op = "delete";
-		} else if (intent.kind === "move") {
-			entry.op = "update";
-			entry.rename = intent.to;
-		}
-		entries.set(intent.path, entry);
-	}
-	const result = [...entries.values()];
+	const result = inspectionFileEntries(inspection);
 	args[kInspectedInput] = { mode, input, entries: result };
 	return result;
 }

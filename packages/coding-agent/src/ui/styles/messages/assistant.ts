@@ -2,9 +2,9 @@
  * `omp.assistant` / `omp.assistant.rewound` columns: the assistant's reply
  * as transcript rows.
  *
- * - Text: Markdown one cell in; closed code fences use themed boxes,
- *   prose in the block's `tone` when set (`/live`'s spoken reply), else in
- *   `assistantMessageText` when the theme sets it.
+ * - Text: Markdown with the standard inset and themed closed code fences;
+ *   literal code rows do not inherit the prose inset.
+ *   Prose uses the block's tone (`/live`), else the theme's `assistantMessageText`.
  * - Thinking: italic Markdown in `thinkingText`, set off from what follows
  *   by a blank row. Hidden thinking draws nothing; while it streams, a
  *   pulsing `✻ Thinking` line (with tokens and speed when known) follows
@@ -13,7 +13,7 @@
  *   `[Image: mime]` in `toolOutput`; after a blank row (tool-result images
  *   share one).
  * - The turn-ending error: `Error: …` wrapped under a hanging indent, capped
- *   at 8 rows with a `… +N more lines (⌃O to expand)` hint while collapsed
+ *   at 8 rows with a `… +N more lines` expansion hint while collapsed
  *   (hidden while the same error is pinned and collapsed); the abort label;
  *   or the recovered-retry note, each after a blank row.
  * - Markers draw as dividers; the rewound tag and usage line are native-only.
@@ -26,7 +26,9 @@ import { pictureRows } from "@oh-my-pi/pi-tui/term/painters/image";
 import { routedLinkSchemes } from "@oh-my-pi/pi-tui/term/painters/md";
 import {
 	type MarkdownFrame,
+	type MarkdownLook,
 	type MarkdownTableLayout,
+	markdownLook,
 	renderMarkdownFrame,
 	takeExtensionLinks,
 } from "@oh-my-pi/pi-tui/text/markdown/index";
@@ -34,9 +36,11 @@ import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { formatNumber } from "@oh-my-pi/pi-utils";
 import { getCopyChipTarget } from "../../../utils/copy-chip";
+import { expandKeyLabel } from "../../keys/hints";
 import type { SvgRaster } from "../../transcript/figures/svg-figure";
-import { EXPAND_KEY, hexFg, paddedText, propsOf, termOf } from "./fill";
+import { terminalPaddingX } from "../terminal-padding";
 import { imageLink, paintTranscriptImage } from "../tools/file-common";
+import { hexFg, paddedText, propsOf, termOf } from "./fill";
 
 /** Facets of the hidden-thinking pulse. */
 const PULSE_FRAMES = ["✻", "✼", "❉", "❊", "✺", "✹", "✸", "✶"] as const;
@@ -53,6 +57,7 @@ interface ProseTerm {
 	source?: string;
 	links?: ReadonlyMap<string, string>;
 	svg?: ReadonlyMap<string, SvgRaster>;
+	deferFigures?: boolean;
 }
 
 interface SectionTerm {
@@ -72,20 +77,22 @@ export function errorRows(theme: Theme, message: string, width: number, maxRows:
 		.map(line => line.trim())
 		.filter(line => line.length > 0);
 	if (lines.length === 0) lines.push("Unknown error");
-	const wrapWidth = Math.max(1, width - 4);
+	const paddingX = terminalPaddingX();
+	const pad = " ".repeat(paddingX);
+	const wrapWidth = Math.max(1, width - 2 * paddingX - 2);
 	const rows: string[] = [];
 	lines.forEach((line, index) => {
 		wrap(theme.fg("error", index === 0 ? `Error: ${line}` : line), wrapWidth).forEach((row, part) => {
-			if (rows.length === 0) rows.push(` ${row}`);
+			if (rows.length === 0) rows.push(`${pad}${row}`);
 			// A wrapped continuation keeps the line's color through its hang; a new line's hang is plain.
-			else rows.push(part === 0 ? `   ${row}` : ` ${theme.fg("error", "  ")}${row}`);
+			else rows.push(`${pad}${part === 0 ? "  " : theme.fg("error", "  ")}${row}`);
 		});
 	});
 	if (rows.length <= maxRows) return rows;
 	const hidden = rows.length - maxRows;
 	return [
 		...rows.slice(0, maxRows),
-		` ${theme.fg("dim", `  … +${hidden} more line${hidden === 1 ? "" : "s"} (${EXPAND_KEY} to expand)`)}`,
+		`${pad}${theme.fg("dim", `  … +${hidden} more line${hidden === 1 ? "" : "s"} (${expandKeyLabel(theme)} to expand)`)}`,
 	];
 }
 
@@ -97,77 +104,119 @@ function tableLayout(node: UiNode, source: string, stream: boolean): MarkdownTab
 	return layout;
 }
 
-/**
- * The reply's prose. Links of a scheme the host routes (an extension's) draw their label alone,
- * each label a mouse hit on the `md` node whose item is the href, as the stock `md` painter does.
- */
-function proseRows(
-	child: UiNode,
-	cx: PaintContext,
-): MarkdownFrame & { hits?: readonly Hit[] } {
+type ReplyFrame = MarkdownFrame & { readonly hits?: readonly Hit[] };
+const kCompleted = Symbol("omp.assistant.completed-markdown");
+
+interface MarkdownNode extends UiNode {
+	[kCompleted]?: {
+		source: string;
+		width: number;
+		theme: Theme;
+		paddingX: number;
+		hyperlinks: boolean;
+		styledUnderlines: PaintContext["styledUnderlines"];
+		textStyle: string | undefined;
+		thinking: boolean;
+		schemes: readonly string[] | undefined;
+		look: MarkdownLook;
+		copy: boolean;
+		frame: ReplyFrame;
+	};
+}
+
+/** Reuse completed text, but keep mutable table layouts and externally resolved content live. */
+function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean): ReplyFrame {
 	const props = propsOf<{ text: string; stream: boolean; tone: string }>(child);
 	const term = termOf<ProseTerm>(child);
-	const links = term.links;
-	const schemes = routedLinkSchemes();
 	const source = term.source ?? props.text ?? "";
 	const stream = props.stream === true;
-	const frame = renderMarkdownFrame(source, cx.width, {
-		theme: cx.theme,
-		paddingX: 1,
-		codeIndent: 0,
-		boxedCode: true,
-		textStyle: props.tone ?? (cx.theme.has("assistantMessageText") ? "assistantMessageText" : undefined),
+	const { width, theme, hyperlinks, styledUnderlines } = cx;
+	const paddingX = terminalPaddingX();
+	const textStyle = thinking
+		? "thinkingText em"
+		: (props.tone ?? (theme.has("assistantMessageText") ? "assistantMessageText" : undefined));
+	const schemes = thinking ? undefined : routedLinkSchemes();
+	const links = thinking ? undefined : term.links;
+	const svg = thinking ? undefined : term.svg;
+	const codeCopyTarget = thinking ? undefined : getCopyChipTarget(cx);
+	const look = markdownLook();
+	const layout = tableLayout(child, source, stream);
+	const cacheable = !stream && !links?.size && !svg && !layout && !term.deferFigures;
+	if (cacheable) {
+		const last = child[kCompleted];
+		if (
+			last &&
+			last.source === source &&
+			last.width === width &&
+			last.theme === theme &&
+			last.paddingX === paddingX &&
+			last.hyperlinks === hyperlinks &&
+			last.styledUnderlines === styledUnderlines &&
+			last.textStyle === textStyle &&
+			last.thinking === thinking &&
+			last.schemes === schemes &&
+			last.look === look &&
+			last.copy === (codeCopyTarget !== undefined)
+		)
+			return last.frame;
+	}
+	let frame: ReplyFrame = renderMarkdownFrame(source, width, {
+		theme,
+		paddingX,
+		codeIndent: thinking ? undefined : 0,
+		boxedCode: !thinking,
+		textStyle,
 		stream,
 		streamProseRows: true,
-		tableLayout: tableLayout(child, source, stream),
-		hyperlinks: cx.hyperlinks,
-		styledUnderlines: cx.styledUnderlines,
-		codeCopyTarget: getCopyChipTarget(cx),
-		linkTarget: links && links.size > 0 ? href => links.get(href) : undefined,
-		linkSchemes: schemes.length > 0 ? schemes : undefined,
-		codeFigure: term.svg && {
+		tableLayout: layout,
+		hyperlinks,
+		styledUnderlines,
+		codeCopyTarget,
+		linkTarget: links?.size ? href => links.get(href) : undefined,
+		linkSchemes: schemes?.length ? schemes : undefined,
+		codeFigure: svg && {
 			language: "svg",
 			rows: (body, width) => {
-				const state = term.svg?.get(body)?.state();
+				const state = svg.get(body)?.state();
 				if (state?.status !== "ready") return undefined;
 				const room = Object.create(cx, { width: { value: width } }) as PaintContext;
-				const picture = pictureRows(state.raster, room, "");
+				const picture = pictureRows(state.raster, room, { label: "" });
 				return picture?.state === "fallback" ? undefined : picture?.rows;
 			},
 		},
 	});
-	if (schemes.length === 0) return frame;
-	const hits: Hit[] = [];
-	const rows = frame.rows.map((line, row) => {
-		const taken = takeExtensionLinks(line);
-		for (const link of taken.links)
-			hits.push({ row, col: link.start, width: link.end - link.start, height: 1, node: child, item: link.href });
-		return taken.row;
-	});
-	return { ...frame, rows, ...(hits.length > 0 ? { hits } : {}) };
-}
-
-function thinkingRows(section: UiNode, cx: PaintContext): MarkdownFrame {
-	const body = section.children().find(child => child.kind === "md");
-	if (!body) return { rows: [], stable: 0 };
-	const props = propsOf<{ text: string; stream: boolean }>(body);
-	const source = termOf<ProseTerm>(body).source ?? props.text ?? "";
-	const stream = props.stream === true;
-	return renderMarkdownFrame(source, cx.width, {
-		theme: cx.theme,
-		paddingX: 1,
-		textStyle: "thinkingText em",
-		stream,
-		streamProseRows: true,
-		tableLayout: tableLayout(body, source, stream),
-		hyperlinks: cx.hyperlinks,
-	});
+	if (schemes?.length) {
+		const hits: Hit[] = [];
+		const rows = frame.rows.map((line, row) => {
+			const taken = takeExtensionLinks(line);
+			for (const link of taken.links)
+				hits.push({ row, col: link.start, width: link.end - link.start, height: 1, node: child, item: link.href });
+			return taken.row;
+		});
+		frame = { ...frame, rows, ...(hits.length > 0 ? { hits } : {}) };
+	}
+	if (cacheable)
+		child[kCompleted] = {
+			source,
+			width,
+			theme,
+			paddingX,
+			hyperlinks,
+			styledUnderlines,
+			textStyle,
+			thinking,
+			schemes,
+			look,
+			copy: codeCopyTarget !== undefined,
+			frame,
+		};
+	return frame;
 }
 
 function pulseRow(cx: PaintContext, dots: { tokens: number; rate: number }): string {
 	const theme = cx.theme;
 	const frame = cx.reduceMotion ? 0 : Math.floor(cx.now() / PULSE_FRAME_MS) % PULSE_FRAMES.length;
-	let row = ` ${theme.fg("thinkingText", PULSE_FRAMES[frame]!)}${theme.fg("muted", " Thinking")}`;
+	let row = `${" ".repeat(terminalPaddingX())}${theme.fg("thinkingText", PULSE_FRAMES[frame]!)}${theme.fg("muted", " Thinking")}`;
 	if (dots.rate >= 0.05) {
 		const rate = Math.min(SPEED_MAX, dots.rate);
 		if (dots.tokens > 0) row += theme.fg("dim", ` · ${formatNumber(dots.tokens)}`);
@@ -198,9 +247,11 @@ function imageRows(cx: PaintContext, image: UiNode, parent: UiNode): readonly st
 	const term = termOf<{ mime?: string; source?: string }>(image);
 	const mime = term.mime ?? propsOf<{ alt: string }>(image).alt ?? "image";
 	const label = cx.theme.fg("toolOutput", `[Image: ${mime}]`);
-	if (!cx.images) return [` ${imageLink(cx, label, propsOf<{ blob?: string }>(image).blob, term.source)}`];
-	const inner = Object.create(cx, { width: { value: Math.max(1, cx.width - 1), enumerable: true } }) as PaintContext;
-	return paintTranscriptImage(image, inner, label, parent, term.source).rows.map(row => ` ${row}`);
+	const paddingX = terminalPaddingX();
+	const pad = " ".repeat(paddingX);
+	if (!cx.images) return [pad + imageLink(cx, label, propsOf<{ blob?: string }>(image).blob, term.source)];
+	const inner = Object.create(cx, { width: { value: Math.max(1, cx.width - paddingX), enumerable: true } }) as PaintContext;
+	return paintTranscriptImage(image, inner, label, parent, term.source).rows.map(row => pad + row);
 }
 
 function paintAssistant(node: UiNode, cx: PaintContext): Block {
@@ -212,6 +263,8 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 	let rendered = false;
 	let toolImages = false;
 	let pulsed = false;
+	let afterFigure = false;
+	let deferredAt = Number.POSITIVE_INFINITY;
 	const dots = termOf<AssistantTerm>(node).thinkingDots;
 	const pulse = (): void => {
 		if (pulsed) return;
@@ -236,8 +289,31 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 	for (const child of node.children()) {
 		const role = propsOf<{ role: string }>(child).role ?? "";
 		const key = child.key() ?? "";
-		if (child.kind === "md") {
-			const frame = proseRows(child, cx);
+		if (role === "omp.figure.chart.pending") {
+			// A late chart goes here, not after prose already committed to scrollback.
+			deferredAt = Math.min(deferredAt, rows.length);
+			afterFigure = rendered;
+		} else if (
+			role === "omp.embed" ||
+			role === "omp.figure.svg" ||
+			role === "omp.figure.code" ||
+			role === "omp.figure.chart"
+		) {
+			const figure = cx.paint(child, cx.width);
+			if (figure.rows.length > 0) {
+				if (rendered) rows.push("");
+				rows.push(...figure.rows);
+				rendered = true;
+				afterFigure = true;
+			} else if (role === "omp.figure.chart") {
+				afterFigure = rendered;
+			}
+		} else if (child.kind === "md") {
+			const frame = markdownRows(child, cx, false);
+			if (afterFigure && frame.rows.length) rows.push("");
+			afterFigure = false;
+			// The streaming source is replaced by its figure, so its rows cannot retire yet.
+			if (termOf<ProseTerm>(child).deferFigures) deferredAt = Math.min(deferredAt, rows.length);
 			for (const hit of frame.hits ?? []) hits.push({ ...hit, row: rows.length + hit.row });
 			streamed(frame, propsOf<{ stream: boolean }>(child).stream === true);
 			rendered ||= frame.rows.length > 0;
@@ -245,9 +321,11 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 			const term = termOf<SectionTerm>(child);
 			if (term.hidden) continue;
 			const body = child.children().find(c => c.kind === "md");
-			const frame = thinkingRows(child, cx);
-			streamed(frame, body !== undefined && propsOf<{ stream: boolean }>(body).stream === true);
-			rendered ||= frame.rows.length > 0;
+			if (body) {
+				const frame = markdownRows(body, cx, true);
+				streamed(frame, propsOf<{ stream: boolean }>(body).stream === true);
+				rendered ||= frame.rows.length > 0;
+			}
 			if (term.spaceAfter) rows.push("");
 		} else if (role === "omp.thinking.extension") {
 			// Extension thinking renderers draw under their thinking block.
@@ -286,6 +364,7 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 		}
 	}
 	pulse();
+	stable = Math.min(stable, deferredAt);
 	return { rows, ...(stable > 0 ? { stable } : {}), ...(onPublish && { onPublish }), ...(hits.length > 0 ? { hits } : {}) };
 }
 

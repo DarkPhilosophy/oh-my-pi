@@ -1,0 +1,34 @@
+import type { HostEvalPreludeDefinition } from "../../eval/preludes";
+import type { ToolSession } from "../registry";
+import type { BrowserRelayGuidance } from "./prelude-definition";
+import { isRelayOnly } from "./relay/kind";
+import { selectBrowserKind } from "./select-kind";
+
+/** Create the enabled-only browser host prelude for one tool session. */
+export function createBrowserPrelude(session: ToolSession): HostEvalPreludeDefinition {
+	// Eval-first-use boundary: source/declaration assets stay unloaded until a
+	// JavaScript or Python kernel actually asks for its enabled preludes.
+	const { createBrowserPreludeDefinition } = require("./prelude-definition") as typeof import("./prelude-definition");
+	return createBrowserPreludeDefinition(session, {
+		async invoke(parameters, context) {
+			const { invokeBrowser } = await import("./actions");
+			return invokeBrowser(session, parameters, context);
+		},
+		status(parameters, result) {
+			const { describeBrowserCall } = require("./actions") as typeof import("./actions");
+			return describeBrowserCall(parameters, result);
+		},
+		// Say when a default open uses a real user browser and where `app: "auto"` goes instead.
+		get relay(): BrowserRelayGuidance | undefined {
+			if (isRelayOnly()) return { mode: "only" };
+			const { kind } = selectBrowserKind({ action: "open" }, session);
+			return kind === "relay" || kind === "firefox-relay"
+				? {
+					mode: "default",
+					firefox: kind === "firefox-relay",
+					fallback: selectBrowserKind({ action: "open", app: "auto" }, session),
+				}
+				: undefined;
+		},
+	});
+}

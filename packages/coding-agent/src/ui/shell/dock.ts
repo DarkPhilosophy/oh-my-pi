@@ -95,12 +95,9 @@ export const NATIVE_DOCK: readonly DockSlot[] = [
 export const NATIVE_TAIL: readonly DockSlot[] = ["pendingShell", "ask"];
 
 /**
- * Slots drawn over the live transcript in a plain terminal: their rows take no
- * room from it, so the transcript rows that still fit above them stay on
- * screen, and the ones they cover come back when the slot empties instead of
- * moving into history.
- * A pending ask can stay open indefinitely, so it takes room instead; settled
- * transcript rows it displaces remain reachable in terminal history.
+ * Transient panels cover the live transcript without retiring the rows they hide.
+ * A pending ask takes room instead: its user may need those rows in scrollback
+ * while the prompt remains open.
  */
 export const COVERING: readonly DockSlot[] = ["report"];
 

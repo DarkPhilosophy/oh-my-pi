@@ -1,5 +1,4 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
-import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -70,12 +69,7 @@ describe("InteractiveMode LSP startup events", () => {
 				fileTypes: [".rs"],
 			},
 		];
-		mode = new InteractiveMode(session, "test", () => {}, lspServers, undefined, eventBus, term.frame);
-		// This test exercises the LSP startup banner, not git branch watching.
-		// Starting a real fs.watch on the repo HEAD in a parallel Bun worker is
-		// enough to trigger a Bun SIGTRAP in unrelated workers during the
-		// 4-worker suite reproducer, so keep the watcher out of this contract.
-		vi.spyOn(vcs, "watch").mockImplementation(() => () => {});
+		mode = new InteractiveMode(session, "test", () => { }, lspServers, undefined, eventBus, term.frame);
 	});
 
 	afterEach(async () => {
@@ -144,7 +138,7 @@ describe("InteractiveMode LSP startup events", () => {
 		expect(rendered).not.toContain("direct mode");
 	});
 
-	async function startHosted(onDetach: (reason: string) => void = () => {}): Promise<string[]> {
+	async function startHosted(onDetach: (reason: string) => void = () => { }): Promise<string[]> {
 		mode.stop();
 		await mode.shell.stop();
 		const terminal = new HostedTerminal({
@@ -163,7 +157,7 @@ describe("InteractiveMode LSP startup events", () => {
 			if (data.includes("\x1b[6n")) replies += "\x1b[1;1R";
 			if (replies) queueMicrotask(() => terminal.input(replies));
 		});
-		mode = new InteractiveMode(session, "test", () => {}, lspServers, undefined, eventBus, { terminal, onDetach });
+		mode = new InteractiveMode(session, "test", () => { }, lspServers, undefined, eventBus, { terminal, onDetach });
 		await mode.init({ suppressWelcomeIntro: true });
 		return output;
 	}
@@ -210,9 +204,10 @@ describe("InteractiveMode LSP startup events", () => {
 		expect(processQuitSpy).not.toHaveBeenCalled();
 	});
 
-	it("does not render LSP startup warnings when startup.quiet is enabled", () => {
+	it("does not render LSP startup warnings when startup.quiet is enabled", async () => {
+		await mode.init({ suppressWelcomeIntro: true });
 		cfgStartupQuiet.set(session.settings, true);
-		const showWarningSpy = vi.spyOn(mode, "showWarning").mockImplementation(() => {});
+		const showWarningSpy = vi.spyOn(mode, "showWarning").mockImplementation(() => { });
 		eventBus.emit(LSP_STARTUP_EVENT_CHANNEL, {
 			type: "failed",
 			error: "rust-analyzer timed out",
@@ -223,7 +218,7 @@ describe("InteractiveMode LSP startup events", () => {
 	it("surfaces a sanitized warning when session persistence fails", async () => {
 		await mode.init();
 		await session.sessionManager.ensureOnDisk();
-		const showWarning = vi.spyOn(mode, "showWarning").mockImplementation(() => {});
+		const showWarning = vi.spyOn(mode, "showWarning").mockImplementation(() => { });
 		const writeFailure = vi.spyOn(fs, "writeSync").mockImplementation(() => {
 			throw Object.assign(new Error("ENOSPC:\tdisk full\n\u001b[31mretry later\u001b[0m"), { code: "ENOSPC" });
 		});
@@ -233,9 +228,7 @@ describe("InteractiveMode LSP startup events", () => {
 		const warning = showWarning.mock.calls[0]?.[0] ?? "";
 		expect(warning).toContain("Session persistence failed: ENOSPC:");
 		expect(warning).toContain("Unsaved entries remain in memory");
-		expect(warning).not.toContain("\t");
-		expect(warning).not.toContain("\n");
-		expect(warning).not.toContain("\u001b");
+		expect(warning).not.toMatch(/[\t\n\u001b]/);
 		writeFailure.mockRestore();
 		session.sessionManager.appendCustomEntry("persistence-recovery-probe", {});
 	});

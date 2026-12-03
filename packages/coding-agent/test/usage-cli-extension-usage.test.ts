@@ -1,40 +1,32 @@
 /**
- * Regression test for issue #13579.
- *
- * `omp usage` never loaded extensions, so a usage provider registered via
- * `pi.registerProvider(name, { usage })` was never consulted and the account
- * landed in `accountsWithoutUsage` instead of producing a report.
+ * Regression coverage for extension usage in `omp usage` (#13579) and
+ * `models.yml`-only provider credentials (#16081).
  */
 import { Database } from "bun:sqlite";
-import * as path from "node:path";
 import { afterEach, beforeEach, expect, test, vi } from "bun:test";
+import * as path from "node:path";
 import { AuthStorage, SqliteAuthCredentialStore, type UsageReport } from "@oh-my-pi/pi-ai";
-import { runUsageCommand } from "@oh-my-pi/pi-coding-agent/cli/usage-cli";
+import { runUsageCommand, type UsageCommandArgs } from "@oh-my-pi/pi-coding-agent/cli/usage-cli";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import * as utils from "@oh-my-pi/pi-utils";
 import { getProjectAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { captureOutput, memoryAuthStorage, runUsageJson, useUsageEnv } from "./helpers/tcodingagen35-usage";
 
-const EXTENSION_SOURCE = `export default function (pi) {
-	pi.registerProvider("ext-usage", {
-		usage: {
-			id: "ext-usage",
-			async fetchUsage() {
-				return {
-					provider: "ext-usage",
-					fetchedAt: Date.now(),
-					limits: [{
-						id: "credits",
-						label: "Credits",
-						scope: { provider: "ext-usage" },
-						amount: { used: 6, limit: 10, unit: "usd", usedFraction: 0.6 },
-					}],
-				};
-			},
-		},
+/** Registers `provider` with a usage endpoint; `extra` adds provider config fields. */
+const extensionSource = (
+	provider: string,
+	limits: string,
+	extra = "",
+	reportFields: Partial<Omit<UsageReport, "provider" | "fetchedAt" | "limits">> = {},
+) => `export default function (pi) {
+	pi.registerProvider(${JSON.stringify(provider)}, {${extra}
+		usage: { id: ${JSON.stringify(provider)}, async fetchUsage() {
+			return { ...${JSON.stringify(reportFields)}, provider: ${JSON.stringify(provider)}, fetchedAt: Date.now(), limits: ${limits} };
+		} },
 	});
-}
-`;
+}`;
+const CREDITS = `[{ id: "credits", label: "Credits", scope: { provider: "ext-usage" },
+	amount: { used: 6, limit: 10, unit: "usd", usedFraction: 0.6 } }]`;
 
 class BrokerUsageStore extends SqliteAuthCredentialStore {
 	async fetchUsageReports(): Promise<UsageReport[]> {
@@ -49,12 +41,11 @@ let authStorage: AuthStorage;
 beforeEach(async () => {
 	tmp = await TempDir.create("@issue-13579-");
 	extPath = tmp.join("ext.ts");
-	await Bun.write(extPath, EXTENSION_SOURCE);
-	authStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
+	await Bun.write(extPath, extensionSource("ext-usage", CREDITS));
+	authStorage = memoryAuthStorage();
 	await authStorage.credentials.reload();
 	await authStorage.credentials.set("ext-usage", { type: "api_key", key: "sk-test" });
-	vi.spyOn(Settings, "loadReadOnly").mockResolvedValue(Settings.isolated());
-	vi.spyOn(sdkModule, "discoverAuthStorage").mockResolvedValue(authStorage);
+	useUsageEnv(authStorage);
 });
 
 afterEach(async () => {
@@ -62,51 +53,60 @@ afterEach(async () => {
 	await tmp.remove();
 });
 
-async function usageJson(options: { extensions?: string[]; noExtensions?: boolean; provider?: string }): Promise<{
+interface UsageOutput {
 	reports: Array<{ provider: string; limits: Array<{ id: string }> }>;
 	accountsWithoutUsage: Array<{ provider: string }>;
-}> {
-	const chunks: string[] = [];
-	vi.spyOn(process.stdout, "write").mockImplementation(chunk => {
-		chunks.push(String(chunk));
-		return true;
-	});
-	await runUsageCommand({ json: true, provider: "ext-usage", ...options });
-	return JSON.parse(chunks.join(""));
 }
+
+async function usageJson(options: Partial<UsageCommandArgs>): Promise<UsageOutput> {
+	return runUsageJson<UsageOutput>({ provider: "ext-usage", ...options });
+}
+
+const limitIds = (output: UsageOutput) => output.reports.map(report => [report.provider, report.limits.map(l => l.id)]);
 
 test("omp usage reports accounts through an extension-registered usage provider (issue #13579)", async () => {
 	const output = await usageJson({ extensions: [extPath], noExtensions: true });
-	expect(output.reports.map(report => [report.provider, report.limits.map(limit => limit.id)])).toEqual([
-		["ext-usage", ["credits"]],
-	]);
+	expect(limitIds(output)).toEqual([["ext-usage", ["credits"]]]);
 	expect(output.accountsWithoutUsage).toEqual([]);
+});
+
+test("omp usage fetches extension quota for a models.yml-only credential", async () => {
+	const previousAgentDir = utils.getAgentDir();
+	const previousAgentDirEnv = process.env.PI_CODING_AGENT_DIR;
+	try {
+		utils.setAgentDir(tmp.path());
+		const model = { id: "example", name: "Example", reasoning: false, input: ["text"], contextWindow: 8192 };
+		const provider = { baseUrl: "https://example.test/v1", api: "openai-completions", apiKey: "sk-configured" };
+		await Bun.write(
+			tmp.join("models.yml"),
+			Bun.YAML.stringify({
+				providers: {
+					"ext-usage": {
+						...provider,
+						models: [{ ...model, maxTokens: 1024, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
+					},
+				},
+			}),
+		);
+		await authStorage.credentials.set("ext-usage", []);
+
+		const output = await usageJson({ extensions: [extPath], noExtensions: true });
+		expect(limitIds(output)).toEqual([["ext-usage", ["credits"]]]);
+		expect(output.accountsWithoutUsage).toEqual([]);
+	} finally {
+		utils.setAgentDir(previousAgentDir);
+		if (previousAgentDirEnv === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previousAgentDirEnv;
+	}
 });
 
 test("omp usage fetches extension usage without discovering the extension's model catalog", async () => {
 	const marker = tmp.join("catalog-fetched");
 	const catalogExtPath = tmp.join("catalog-ext.ts");
-	await Bun.write(
-		catalogExtPath,
-		`export default function (pi) {
-	pi.registerProvider("ext-catalog", {
-		baseUrl: "http://127.0.0.1:1/v1",
-		api: "openai-completions",
-		apiKey: "literal-key",
-		fetchDynamicModels: async () => {
-			await Bun.write(${JSON.stringify(marker)}, "fetched");
-			return [];
-		},
-		usage: {
-			id: "ext-catalog",
-			async fetchUsage() {
-				return { provider: "ext-catalog", fetchedAt: Date.now(), limits: [] };
-			},
-		},
-	});
-}
-`,
-	);
+	const catalog = `
+		baseUrl: "http://127.0.0.1:1/v1", api: "openai-completions", apiKey: "literal-key",
+		fetchDynamicModels: async () => { await Bun.write(${JSON.stringify(marker)}, "fetched"); return []; },`;
+	await Bun.write(catalogExtPath, extensionSource("ext-catalog", "[]", catalog));
 
 	const output = await usageJson({ extensions: [catalogExtPath], noExtensions: true, provider: "ext-catalog" });
 	expect(output.reports.map(report => report.provider)).toEqual(["ext-catalog"]);
@@ -131,16 +131,12 @@ test("omp usage combines broker reports with locally registered extension usage"
 	await authStorage.credentials.reload();
 	await authStorage.credentials.set("ext-usage", { type: "api_key", key: "sk-test" });
 	await authStorage.credentials.set("anthropic", { type: "api_key", key: "sk-broker" });
-	const brokerProbe = vi.fn(async (): Promise<UsageReport> => ({
-		provider: "anthropic",
-		fetchedAt: Date.now(),
-		limits: [],
-	}));
+	const brokerProbe = vi.fn(async (): Promise<UsageReport> => ({ provider: "anthropic", fetchedAt: 0, limits: [] }));
 	authStorage.usage.setProvider("anthropic", { id: "anthropic", fetchUsage: brokerProbe });
-	vi.spyOn(sdkModule, "discoverAuthStorage").mockResolvedValue(authStorage);
+	useUsageEnv(authStorage);
 
 	const output = await usageJson({ extensions: [extPath], noExtensions: true, provider: undefined });
-	expect(output.reports.map(report => [report.provider, report.limits.map(limit => limit.id)])).toEqual([
+	expect(limitIds(output)).toEqual([
 		["anthropic", []],
 		["ext-usage", ["credits"]],
 	]);
@@ -148,26 +144,32 @@ test("omp usage combines broker reports with locally registered extension usage"
 	expect(brokerProbe).not.toHaveBeenCalled();
 });
 
+async function usagePrivacyOutputs(settings: Settings): Promise<string[]> {
+	const options = { provider: "ext-usage", extensions: [extPath], noExtensions: true };
+	const output: string[] = [];
+	for (const json of [false, true]) {
+		authStorage.close();
+		authStorage = memoryAuthStorage();
+		await authStorage.credentials.set("ext-usage", { type: "api_key", key: "sk-test" });
+		useUsageEnv(authStorage, settings);
+		const out = captureOutput();
+		await runUsageCommand({ ...options, json });
+		output.push(out.stdout);
+	}
+	return output;
+}
+
 test("global usage privacy masks CLI text and JSON notes without requiring --redact", async () => {
 	const email = "private@example.test";
-	const source = EXTENSION_SOURCE.replace(
-		"limits: [{",
-		`metadata: { email: "${email}", accountId: "account-sensitive", account_id: "alias-sensitive", orgId: "organization-sensitive", orgName: "Trusted Team" }, notes: ["Account ${email}"], limits: [{`,
-	).replace(
+	const credits = CREDITS.replace(
 		`scope: { provider: "ext-usage" }`,
 		`scope: { provider: "ext-usage", accountId: "account-sensitive" }, notes: ["Quota for ${email}"]`,
 	);
-	await Bun.write(extPath, source);
-	vi.spyOn(Settings, "loadReadOnly").mockResolvedValue(Settings.isolated({ "usage.maskAccountLabels": true }));
-	const chunks: string[] = [];
-	vi.spyOn(process.stdout, "write").mockImplementation(chunk => {
-		chunks.push(String(chunk));
-		return true;
-	});
-	for (const json of [false, true]) {
-		chunks.length = 0;
-		await runUsageCommand({ json, provider: "ext-usage", extensions: [extPath], noExtensions: true });
-		const output = chunks.join("");
+	await Bun.write(extPath, extensionSource("ext-usage", credits, "", {
+		metadata: { email, accountId: "account-sensitive", account_id: "alias-sensitive", orgId: "organization-sensitive", orgName: "Trusted Team" },
+		notes: [`Account ${email}`],
+	}));
+	for (const output of await usagePrivacyOutputs(Settings.isolated({ "usage.maskAccountLabels": true }))) {
 		expect(output).not.toContain(email);
 		expect(output).not.toContain("account-sensitive");
 		expect(output).not.toContain("organization-sensitive");
@@ -181,29 +183,19 @@ test("global usage privacy masks CLI text and JSON notes without requiring --red
 test("organization-only CLI privacy preserves email and uses the same organization alias in text and JSON", async () => {
 	const email = "visible@example.test";
 	const orgName = "Acme North";
-	await Bun.write(
-		extPath,
-		EXTENSION_SOURCE.replace(
-			"limits: [{",
-			`metadata: { email: "${email}", orgName: "${orgName}", orgId: "org-one" }, notes: ["Notes for ${orgName}"], resetCredits: { availableCount: 1 }, limits: [{`,
-		).replace(
-			`scope: { provider: "ext-usage" }`,
-			`scope: { provider: "ext-usage" }, notes: ["Limit for ${orgName}"]`,
-		),
+	const credits = CREDITS.replace(
+		`scope: { provider: "ext-usage" }`,
+		`scope: { provider: "ext-usage" }, notes: ["Limit for ${orgName}"]`,
 	);
-	vi.spyOn(Settings, "loadReadOnly").mockResolvedValue(
-		Settings.isolated({ "usage.maskAccountLabels": false, "usage.maskOrganizationNames": true }),
-	);
-	const chunks: string[] = [];
-	vi.spyOn(process.stdout, "write").mockImplementation(chunk => {
-		chunks.push(String(chunk));
-		return true;
-	});
+	await Bun.write(extPath, extensionSource("ext-usage", credits, "", {
+		metadata: { email, orgName, orgId: "org-one" },
+		notes: [`Notes for ${orgName}`],
+		resetCredits: { availableCount: 1, credits: [] },
+	}));
 	let alias: string | undefined;
-	for (const json of [false, true]) {
-		chunks.length = 0;
-		await runUsageCommand({ json, provider: "ext-usage", extensions: [extPath], noExtensions: true });
-		const output = chunks.join("");
+	for (const output of await usagePrivacyOutputs(
+		Settings.isolated({ "usage.maskAccountLabels": false, "usage.maskOrganizationNames": true }),
+	)) {
 		expect(output).not.toContain(orgName);
 		expect(output).toContain(email);
 		const aliases = [...new Set(output.match(/Org-[a-f0-9]{16}/g))];

@@ -149,13 +149,16 @@ describe("issue #4806 command output during streaming", () => {
 		mode.presentCommandOutput(line(REPORT));
 	}
 
-	it("opens a short terminal report as a focused sheet; Esc leaves the turn and transcript alone", async () => {
+	it("opens a tall terminal report as a focused page; Esc leaves the turn and transcript alone", async () => {
 		const reply = mode.present(line("Agent is still streaming"), { live: true });
 		new InputController(mode).setupKeyHandlers();
 		mode.shell.focus(mode.composer.field);
 		const abort = vi.spyOn(session, "abort");
-		mode.handleToolsCommand();
-		await term.waitFor(rows => rows.some(row => row.includes("Available Tools")));
+		mode.showCommandReport({
+			title: "Tall report",
+			body: line(Array.from({ length: 60 }, (_, i) => `report row ${i}`).join("\n")),
+		});
+		await term.waitFor(rows => rows.some(row => row.includes("Tall report")));
 		const overlay = mode.shell.overlays.top();
 		expect(overlay).toBeDefined();
 		expect(within(overlay!.node, mode.shell.focused())).toBe(true);

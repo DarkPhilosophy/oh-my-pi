@@ -4,13 +4,17 @@
  * rounded border in the chip's color, two cells apart, as many as fit. The
  * top border carries the chip's token, the bottom one its caption, both
  * bold and centred. A text chip shows its first lines muted; an image or
- * video chip its glyph centred.
+ * video chip its picture centred, where the terminal draws images as cells
+ * of text (kitty Unicode placeholders, the only form that fits between the
+ * card's borders), else its glyph. While its image still loads (a `progress`
+ * child), the glyph over a bar filled as far as it is along.
  */
-import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
+import type { TspImageProps, TspProgressProps, TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { pictureRows } from "@oh-my-pi/pi-tui/term/painters/image";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
-import { padTo, replaceTabs, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { replaceTabs, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { fileLink } from "../tools/file-common";
 
 /** Terminal-only facts of a chip card (its `term` prop). */
@@ -23,6 +27,8 @@ export type ChipCardTerm = {
 const INNER_COLS = 12;
 const INNER_ROWS = 4;
 const CARD_GAP = 2;
+/** Cells of a loading chip's progress bar. */
+const BAR_COLS = 10;
 
 function plain(text: TspText | undefined): string {
 	if (text === undefined) return "";
@@ -32,6 +38,18 @@ function plain(text: TspText | undefined): string {
 function textOf(node: UiNode | undefined): string {
 	const p = (node?.props() ?? {}) as { text?: string; spans?: readonly TspSpan[] };
 	return p.spans ? plain(p.spans) : (p.text ?? "");
+}
+
+/** `rows` (each `columns` cells) centred in the card's interior. */
+function centred(rows: readonly string[], columns: number): string[] {
+	const top = Math.floor((INNER_ROWS - rows.length) / 2);
+	const pad = Math.max(0, INNER_COLS - columns);
+	return Array.from({ length: INNER_ROWS }, (_, i) => {
+		const row = rows[i - top];
+		return row === undefined
+			? " ".repeat(INNER_COLS)
+			: `${" ".repeat(Math.floor(pad / 2))}${row}${" ".repeat(Math.ceil(pad / 2))}`;
+	});
 }
 
 /** One card's six rows. */
@@ -55,20 +73,33 @@ function paintCard(node: UiNode, cx: PaintContext): string[] {
 	};
 	const children = node.children();
 	const kind = props.term?.kind ?? "paste";
-	const caption = textOf(children.at(-1));
+	const caption = textOf(children.findLast(child => child.kind === "text"));
+	const progress = children.find(child => child.kind === "progress");
 	let interior: string[];
-	if (kind === "paste") {
+	if (progress) {
+		const glyph = theme.symbols.symbol(`chip.${kind}`);
+		const value = (progress.props() as TspProgressProps).value;
+		// Unknown progress leaves the bar empty.
+		const filled = value === null ? 0 : Math.round(Math.min(1, Math.max(0, value)) * BAR_COLS);
+		const bar = `${ink("━".repeat(filled))}${theme.fg("dim", "─".repeat(BAR_COLS - filled))}`;
+		const pad = " ".repeat(Math.max(0, Math.floor((BAR_COLS - visibleWidth(glyph)) / 2)));
+		const head = `${pad}${theme.fg("muted", glyph)}${" ".repeat(Math.max(0, BAR_COLS - visibleWidth(glyph) - pad.length))}`;
+		interior = centred([head, bar], BAR_COLS);
+	} else if (kind === "paste") {
 		const lines = textOf(children[0]).split("\n").slice(0, INNER_ROWS);
 		interior = Array.from({ length: INNER_ROWS }, (_, i) => {
 			const line = truncate(replaceTabs(lines[i] ?? ""), INNER_COLS, "");
 			return `${line ? theme.fg("muted", line) : ""}${" ".repeat(INNER_COLS - visibleWidth(line))}`;
 		});
 	} else {
-		const glyph = theme.symbols.symbol(`chip.${kind}`);
-		const left = Math.floor((INNER_COLS - visibleWidth(glyph)) / 2);
-		interior = Array.from({ length: INNER_ROWS }, (_, i) =>
-			i === 1 ? padTo(`${" ".repeat(left)}${glyph}`, INNER_COLS) : " ".repeat(INNER_COLS),
-		);
+		const picture = children.find(child => child.kind === "image");
+		const drawn = picture && pictureRows(picture.props() as TspImageProps, cx, { label: "", cells: true });
+		if (drawn?.state === "image") {
+			interior = centred(drawn.rows, drawn.columns);
+		} else {
+			const glyph = theme.symbols.symbol(`chip.${kind}`);
+			interior = centred([theme.fg("muted", glyph)], visibleWidth(glyph));
+		}
 	}
 	const side = ink(box.vertical);
 	const href = typeof props.head === "string" ? undefined : props.head?.find(span => span.href)?.href;
