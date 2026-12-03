@@ -637,6 +637,8 @@
 
 - Removed `fileToUri`, `uriToFile`, and `EquivalentUriMap` from `@oh-my-pi/pi-coding-agent/lsp/utils`; import them from `@oh-my-pi/pi-coding-agent/lsp/uri` instead.
 - Hindsight forks now retain only turns added by the fork, rather than the inherited parent transcript.
+- Selective commits now leave HEAD and staging unchanged if the shared index stays locked. Retry once the lock is released ([#20252](https://github.com/can1357/oh-my-pi/issues/20252)).
+- Fixed long streaming responses losing wrapped lines from terminal scrollback before the response finished.
 
 ## [19.1.1] - 2026-11-23
 
