@@ -54,6 +54,7 @@ import type { RightPanelOverlay } from "./right-panel";
 export interface HostOptions extends Pick<
 	TermBackendOptions,
 	| "screen"
+	| "compactInlineDock"
 	| "isPrompt"
 	| "copySelection"
 	| "copyOnSelect"
@@ -487,6 +488,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		const backend = new TermBackend({
 			surface,
 			driver: debug ? debug.tap(presenting) : presenting,
+			compactInlineDock: options.compactInlineDock,
 			theme: options.theme,
 			images: driverImages(driver.images, () => driver.capabilities),
 			...(options.separator ? { separator: options.separator } : {}),

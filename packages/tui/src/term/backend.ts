@@ -123,6 +123,8 @@ export interface ReplayOptions {
 
 /** Options of a {@link TermBackend}. */
 export interface TermBackendOptions {
+	/** Let the inline dock follow shrinking content instead of filling the gap with blank rows. */
+	readonly compactInlineDock?: boolean;
 	readonly surface: Surface;
 	readonly driver: TerminalDriver;
 	readonly theme: Accessor<Theme>;
@@ -1595,11 +1597,12 @@ export class TermBackend {
 			const bottom = pinned || below + written + natural >= height;
 			// History written under a viewport at the bottom scrolls it: the rows it covered shrink by as much.
 			const hold = pinned ? Math.min(height, (replay ? height : pin.rows) - written) : 0;
-			if (bottom && dockRows > 0) while (viewport.length + dockRows < hold) viewport.push("");
+			if (bottom && dockRows > 0 && !this.#options.compactInlineDock) while (viewport.length + dockRows < hold) viewport.push("");
 			if (!bottom) free = Math.max(0, height - (below + written) - (viewport.length + dockRows));
 			// The rows from the viewport's top down: a shrunk viewport keeps its top (only a dock pads it down).
 			const held = !fresh && pin.bottom ? Math.min(height, pin.span - written) : 0;
 			const span = Math.max(viewport.length + dockRows, held);
+			if (bottom && this.#options.compactInlineDock) free = Math.max(0, span - natural);
 			this.#nextPin = {
 				width,
 				height,

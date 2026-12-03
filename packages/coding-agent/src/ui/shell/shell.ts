@@ -224,6 +224,7 @@ export class Shell {
 		const host = await startHost({
 			surface: this.surface,
 			terminalSurface: this.#terminalSurface,
+			compactInlineDock: true,
 			theme: options.theme,
 			separator: this.transcript.separator,
 			...(options.title ? { title: options.title } : {}),

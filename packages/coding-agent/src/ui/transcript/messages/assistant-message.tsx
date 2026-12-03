@@ -439,7 +439,8 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 							})
 						: text;
 				const markdown = (text: string, stream: boolean, deferFigures = false, maskTokens = false): void => {
-					const original = text.trim();
+					// A trailing newline completes the last fenced line for terminal scrollback.
+					const original = stream ? text : text.trim();
 					const source = native && stream ? holdPartialTableRow(text).trim() : original;
 					// Chart or figure generation must not derive an asset or URL from a raw secret token.
 					const segments =

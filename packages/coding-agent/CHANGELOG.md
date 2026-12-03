@@ -5,6 +5,7 @@
 ### Fixed
 
 - Tool approvals answered in an ACP client are now saved in the session file like terminal approvals, so `omp stats` and session observers can see them and tell when a session is waiting on the client's permission dialog
+- Fixed long lines in streaming code blocks disappearing from terminal scrollback and blank rows separating the prompt from collapsed tool output.
 
 ## [19.4.2] - 2026-12-03
 

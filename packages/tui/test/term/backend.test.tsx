@@ -479,6 +479,17 @@ describe("TermBackend main surface", () => {
 		expect(vt.screen().slice(0, 4)).toEqual(["summary", "next", "dock", ""]);
 	});
 
+	it("keeps the inline prompt adjacent to a collapsed tool in compact dock mode", () => {
+		const tool = signal(lines("output", 8));
+		const { driver, render } = mount(() => ({
+			main: <rows key="tool" lines={tool} />,
+			dock: <rows key="prompt" lines={["prompt"]} />,
+		}), { compactInlineDock: true });
+		expect(driver.viewport.at(-2)).toBe("output7");
+		tool.set(["finished"]);
+		expect(render()).toEqual(["finished", "prompt"]);
+	});
+
 	it("keeps the dock at the bottom once the viewport filled the screen", () => {
 		const tool = signal(lines("t", 5));
 		const sheet = signal(false);

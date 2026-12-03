@@ -84,7 +84,7 @@ export interface MarkdownOptions {
 	 * at the end of a table keeps the table's layout and height.
 	 */
 	readonly stream?: boolean;
-	/** Offer complete wrapped rows from the open plain-prose tail to terminal history. */
+	/** Offer wrapped rows from an unfinished paragraph or fence line to terminal history. */
 	readonly streamProseRows?: boolean;
 	/** Retained by each terminal Markdown node; only acknowledged table rows can pin column widths. */
 	readonly tableLayout?: MarkdownTableLayout;
@@ -461,6 +461,11 @@ function unboxedCode(
 		else for (const literal of wrap(line, r.fullWidth)) out.push({ literal });
 	}
 	if (complete && complete.lines === lines.length) complete.rows = out.length;
+	else if (complete && options.streamProseRows) {
+		// A provider may stream a whole screen before the next newline. Keep the
+		// unfinished word and its wrap seam live, just as for a streaming paragraph.
+		complete.rows = Math.max(complete.rows, out.length - 2);
+	}
 	if (!delimiter) return out;
 	const chipWidth = COPY_CHIP.length + 1;
 	const target =
