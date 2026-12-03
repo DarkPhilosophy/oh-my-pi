@@ -77,7 +77,7 @@ export const cfgDisplayAutocompleteSuggestionsPopup = register({
 		tab: "appearance",
 		group: "Display",
 		label: "Autocomplete Suggestions Popup",
-		description: "Show @, #, and : autocomplete suggestions in the bordered popup",
+		description: "Show @, ^, #, and : autocomplete suggestions in the bordered popup",
 	},
 });
 

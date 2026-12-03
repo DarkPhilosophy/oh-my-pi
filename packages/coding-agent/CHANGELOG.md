@@ -8,6 +8,7 @@
 
 ### Added
 
+- Added opt-in `browser.open({ app: "obscura" })` for owned headless tabs using a separately installed Obscura executable.
 - The `usage` status segment shows `limited 1/2 (10h 42m)` when a provider's retry-after refusal (e.g. a Gemini daily per-user quota) stopped some of its accounts for the active model, refreshing right after the failed turn; `/usage` lists the same accounts as exhausted until their reset
 - SDK `allowRestrictedExtensionTools: true` lets a `restrictToolNames` session (and its restricted subagents) admit tools registered by its bound extensions, including same-name overrides such as a sandboxed `bash`; they start active only when named in `toolNames` ([#20291](https://github.com/can1357/oh-my-pi/issues/20291))
 - A remappable redo shortcut (`tui.editor.redo`, default `Ctrl+^`) for the prompt editor when Vim mode is off ([#20587](https://github.com/can1357/oh-my-pi/issues/20587), [#20712](https://github.com/can1357/oh-my-pi/pull/20712) by [@softsock](https://github.com/softsock))
@@ -22,6 +23,8 @@
 
 ### Fixed
 
+- Firefox relay can reopen after a tab worker crashes, without restarting Firefox or interrupting another automation client.
+- The terminal mention pickers follow the autocomplete popup settings again, including Files, Git, and model suggestions triggered with `^`.
 - `omp browser-relay install --profile <dir>` installs into and reports on the requested Chrome profile even when another profile already has the extension ([#21456](https://github.com/can1357/oh-my-pi/issues/21456))
 - Tern sessions show Nerd Font symbols again instead of falling back to the `symbolPreset` setting once startup finishes
 - Glyph Protocol terminals (rio) switch to Nerd Font symbols again when the icon handshake finishes after startup

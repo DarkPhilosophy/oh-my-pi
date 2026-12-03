@@ -247,7 +247,7 @@ function paintPopup(node: UiNode, cx: PaintContext): Block {
 defineRolePainter("overlay", "omp.autocomplete", paintPopup);
 
 /** Terminal-only display data for the modeless unified mention picker (`omp.mention-picker`). */
-export type MentionPopupTerm = {
+export type MentionPopupTerm = Pick<PopupTerm, "floating" | "fill"> & {
 	readonly maxLines: number;
 	/** Leading glyph of each row by picker item id, styled in the row's color. */
 	readonly glyphs?: Readonly<Record<string, TspSpan>>;
@@ -323,29 +323,48 @@ function renderLevelFooter(cx: PaintContext, level: TspPickerLevel, width: numbe
 }
 
 function paintMentionPopup(node: UiNode, cx: PaintContext): Block {
-	// Role painter is registered solely on `picker` nodes.
 	const props = node.props() as TspPickerProps & { term?: MentionPopupTerm };
-	const items = props.items ?? [];
 	const term = props.term ?? { maxLines: 10 };
+	if (cx.height === 0) return EMPTY_BLOCK;
+	const framed = term.floating && cx.width >= 6 && (cx.height === undefined || cx.height >= 4);
+	const inner = framed
+		? { ...cx, width: cx.width - 4, height: cx.height === undefined ? undefined : cx.height - 2 }
+		: cx;
+	const content = paintMentionList(props, term, inner);
+	if (content.rows.length === 0) return content;
+	const rows = framed ? boxRows(cx.theme, content.rows, cx.width, "", "accent", 1) : content.rows;
+	if (!term.floating || !term.fill) return { rows };
+	return {
+		rows: rows.map(row => composerSurface(cx.theme, row + " ".repeat(Math.max(0, cx.width - visibleWidth(row))))),
+	};
+}
+
+function paintMentionList(props: TspPickerProps, term: MentionPopupTerm, cx: PaintContext): Block {
+	const items = props.items ?? [];
 	const marker = `${cx.theme.symbols.symbol("nav.cursor")} `;
 	const blank = " ".repeat(visibleWidth(marker));
 	// A cell pads its glyph by one: a column short of the marker, the first glyph sits over the rows'.
-	const strip = props.scopes?.length ? [paintMentionScopes(props.scopes, props.scope, cx, blank.slice(1))] : [];
+	const strip =
+		props.scopes?.length && (cx.height !== 1 || items.length === 0)
+			? [paintMentionScopes(props.scopes, props.scope, cx, blank.slice(1))]
+			: [];
 	if (items.length === 0) {
 		// A scope that lists nothing still shows where Tab is, and says so once its rows are in.
 		if (strip.length === 0) return EMPTY_BLOCK;
 		const empty = props.state === "loading" ? "" : plain(props.empty);
-		return { rows: empty ? [...strip, truncate(`${blank}${cx.theme.fg("dim", empty)}`, cx.width, "")] : strip };
+		if (empty && cx.height !== 1) strip.push(truncate(`${blank}${cx.theme.fg("dim", empty)}`, cx.width, ""));
+		return { rows: strip };
 	}
 	const order = props.order ?? items.map(item => item.id);
 	const selectedId = props.selected ?? undefined;
-	const level = props.level ?? undefined;
+	const level = cx.height === undefined || cx.height > strip.length + 1 ? (props.level ?? undefined) : undefined;
 
 	const byId = new Map<string, TspPickerItem>();
 	for (const item of items) byId.set(item.id, item);
 
 	const rows: string[] = [...strip];
-	const listBudget = Math.max(3, term.maxLines - strip.length - (level ? 1 : 0));
+	const naturalBudget = Math.max(3, term.maxLines - strip.length - (level ? 1 : 0));
+	const listBudget = Math.min(naturalBudget, (cx.height ?? Infinity) - strip.length - (level ? 1 : 0));
 
 	const colGap = 2;
 	const colIds = (props.columns ?? []).map(col => col.id);

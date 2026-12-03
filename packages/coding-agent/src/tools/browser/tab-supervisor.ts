@@ -1,3 +1,4 @@
+import { MessageChannel } from "node:worker_threads";
 import {
 	errorMessage,
 	getProjectDir,
@@ -51,6 +52,7 @@ import {
 	type TernBrowserHandle,
 	type WebKitBrowserHandle,
 } from "./registry";
+import { bridgeFirefoxSession } from "./relay/firefox";
 import { isLoopbackRelayUrl } from "./relay/kind";
 import { FOREIGN_FRAME_REFUSAL, type HiddenFrame } from "./relay/protocol";
 import {
@@ -848,6 +850,7 @@ async function acquireTabImpl(
 	try {
 		initPayload = await buildInitPayload(browser, opts);
 		worker = await spawnTabWorker();
+		if ("webSocketUrl" in browser) worker = trackFirefoxSession(worker, browser.webSocketUrl);
 	} catch (error) {
 		// Failing before the worker took its own hold must release the
 		// temporary one, or the browser's refCount never reaches 0 again.
@@ -894,6 +897,7 @@ async function acquireTabImpl(
 			error: error instanceof Error ? error.message : String(error),
 		});
 		worker = await spawnInlineWorker(browser);
+		if ("webSocketUrl" in browser) worker = trackFirefoxSession(worker, browser.webSocketUrl);
 		try {
 			info = await initializeTabWorker(worker, initPayload, initBudgetMs, startedAt);
 		} catch (inlineError) {
@@ -908,13 +912,13 @@ async function acquireTabImpl(
 		}
 	}
 
-	// Probed before the abort check below, so an open cancelled meanwhile still leaves nothing behind. Only a target
-	// list that answers without the page marks it connection-scoped; a probe that fails says nothing about scoping.
+	// Obscura's pages are owned by the worker connection. For generic CDP endpoints, only an
+	// answering target list that omits an owned page establishes the same connection scope.
 	const connectionScoped =
 		"browser" in browser &&
-		browser.kind.kind === "connected" &&
 		ownsPage(initPayload) &&
-		(await listedOnSupervisorConnection(browser, info.targetId)) === false;
+		(browser.kind.kind === "obscura" ||
+			(browser.kind.kind === "connected" && (await listedOnSupervisorConnection(browser, info.targetId)) === false));
 
 	// If the caller aborted while we were spawning/initializing the worker, tear
 	// the freshly-built worker down before publishing the tab so the browser
@@ -2376,7 +2380,8 @@ export function demotePersistTabsForOwner(ownerId: string): number {
 	let demoted = 0;
 	for (const tab of tabs.values()) {
 		if (tab.ownerSessionId !== ownerId || tab.persist !== true) continue;
-		if (tab.kindTag !== "headless" && tab.kindTag !== "webkit" && tab.kindTag !== "tern") continue;
+		if (tab.kindTag !== "headless" && tab.kindTag !== "webkit" && tab.kindTag !== "tern" && tab.kindTag !== "obscura")
+			continue;
 		// An adopted Tern block is the user's own PiP: releasing it hands the block back, it is not ours to reap.
 		if (tab.backend === "tern" && tab.ternTab.adopted !== undefined) continue;
 		tab.persist = false;
@@ -2401,16 +2406,16 @@ function isSettleManaged(tab: TabSession): boolean {
 /**
  * Tabs idle-close may reap: every settle-managed tab plus Tern tabs (live,
  * visible pages never frozen, but closed when abandoned like headless tabs;
- * an adopted user block is released, not closed) and WebKit tabs (never
- * frozen either: the host protocol has no lifecycle op and the page always
- * sees a visible window, so rAF keeps running while idle — idle-close is
- * their only bound; the host process exits with its last tab), minus
+ * an adopted user block is released, not closed), WebKit and Obscura. The
+ * latter two are not frozen; their host exits with its last tab. All honor
  * `persist` opt-outs.
  */
 function isIdleManaged(tab: TabSession): boolean {
 	return (
 		isSettleManaged(tab) ||
-		((tab.backend === "tern" || tab.backend === "webkit") && tab.state === "alive" && !tab.persist)
+		((tab.backend === "tern" || tab.backend === "webkit" || tab.kindTag === "obscura") &&
+			tab.state === "alive" &&
+			!tab.persist)
 	);
 }
 
@@ -2755,6 +2760,7 @@ export function frontTabSource(kind: PuppeteerBrowserKind): FrontTabSource | und
 		case "relay":
 			return isLoopbackRelayUrl(kind.cdpUrl) ? "relay" : undefined;
 		case "connected":
+		case "obscura":
 			return undefined;
 	}
 }
@@ -2801,7 +2807,9 @@ export async function buildInitPayload(
 	}
 	const userDriven = browser.kind.kind === "connected" || browser.kind.kind === "relay";
 	let page: AttachPage;
-	if (browser.kind.kind === "relay" && !opts.target) {
+	if (browser.kind.kind === "obscura") {
+		page = { kind: "create" };
+	} else if (browser.kind.kind === "relay" && !opts.target) {
 		// A relay open without a target gets its own background tab, leaving the user's
 		// selected tab alone, in the browser of the tab omp used last on this relay.
 		page = { kind: "create", nearTargetId: lastUsedTargetOn(browser) };
@@ -3665,6 +3673,42 @@ async function raceWithTimeout<T>(
 	} finally {
 		clearTimeout(timer);
 	}
+}
+
+/** Keep Firefox's single BiDi session on a socket that outlives the tab worker. */
+function trackFirefoxSession(worker: WorkerHandle, endpoint: string): WorkerHandle {
+	let close: (() => Promise<void>) | undefined;
+	let termination: Promise<void> | undefined;
+	return {
+		...worker,
+		send(message, transferList) {
+			if (message.type !== "init" || message.payload.mode !== "attach") {
+				worker.send(message, transferList);
+				return;
+			}
+			const { port1, port2 } = new MessageChannel();
+			try {
+				close = bridgeFirefoxSession(endpoint, port1);
+				worker.send({ type: "init", payload: { ...message.payload, firefoxPort: port2 } }, [
+					...(transferList ?? []),
+					port2,
+				]);
+			} catch (error) {
+				port1.close();
+				port2.close();
+				throw error;
+			}
+		},
+		terminate() {
+			return (termination ??= (async () => {
+				try {
+					await worker.terminate();
+				} finally {
+					await close?.().catch(() => logger.debug("Firefox BiDi session cleanup did not finish"));
+				}
+			})());
+		},
+	};
 }
 
 async function spawnTabWorker(): Promise<WorkerHandle> {

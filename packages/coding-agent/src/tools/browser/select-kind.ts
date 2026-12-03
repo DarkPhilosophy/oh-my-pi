@@ -24,7 +24,7 @@ import {
 } from "./settings";
 
 /** Browsers `app` names by keyword; any other `app` is a CDP endpoint URL or an executable path. */
-const APP_KEYWORDS: readonly string[] = ["relay", "tern", "webkit", "chromium", "own", "auto"];
+const APP_KEYWORDS: readonly string[] = ["relay", "tern", "webkit", "chromium", "obscura", "own", "auto"];
 
 /** A `scheme://` string names a CDP endpoint to attach to; Windows drive paths (`C:\`) do not match. */
 export const URL_SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i;
@@ -96,6 +96,23 @@ export function selectBrowserKind(
 		}
 		case "chromium":
 			return chromiumKind(params, session);
+		case "obscura": {
+			if (params.target !== undefined || params.headed || params.insecure || params.argv?.length) {
+				throw new ToolError(
+					'app: "obscura" only opens owned, headless tabs; omit target, headed: true, insecure and argv',
+				);
+			}
+			const configured = env.PI_BROWSER_OBSCURA_PATH?.trim();
+			const executable = configured
+				? resolveToCwd(configured, session.cwd)
+				: Bun.which("obscura", { PATH: env.PATH });
+			if (!executable) {
+				throw new ToolError(
+					'app: "obscura" requires the standard Obscura executable on PATH or PI_BROWSER_OBSCURA_PATH (tested with v0.2.8)',
+				);
+			}
+			return { kind: "obscura", path: executable };
+		}
 		case "own":
 			return ownBrowserKind(params, session, env);
 	}

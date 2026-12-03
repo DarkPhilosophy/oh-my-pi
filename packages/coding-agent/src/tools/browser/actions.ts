@@ -82,7 +82,7 @@ const browserSchema = type({
 	"name?": type("string").describe("tab id (default 'main')"),
 	"url?": type("string").describe("url to open"),
 	"app?": type("string").describe(
-		"browser to drive: 'relay' (the user's Chrome, or Firefox when configured), 'tern' (Tern picture-in-picture), 'webkit', 'chromium' (managed), 'own' (omp's own browser: WebKit if installed, else Chromium), 'auto' (default choice without the relay), a CDP endpoint URL to attach to, or an executable path to spawn",
+		"browser to drive: 'relay' (the user's Chrome, or Firefox when configured), 'tern' (Tern picture-in-picture), 'webkit', 'chromium' (managed), 'obscura' (experimental headless), 'own' (omp's own browser: WebKit if installed, else Chromium), 'auto' (default choice without the relay), a CDP endpoint URL to attach to, or an executable path to spawn",
 	),
 	"argv?": type("string[]").describe("extra cli args when app is an executable path"),
 	"target?": type("string").describe(
@@ -477,7 +477,7 @@ async function installWebKitForOpen(
 	signal?: AbortSignal,
 ): Promise<string | undefined> {
 	// The relay is the only browser: nothing omp runs itself needs installing (an explicit app throws at resolve).
-	if (isRelayOnly()) return undefined;
+	if (isRelayOnly() || params.app === "obscura") return undefined;
 	const explicit = params.app === "webkit";
 	const pending = await webKitEngineToInstall({
 		settingEnabled: explicit || cfgBrowserWebKit.get(session.settings),
@@ -947,6 +947,8 @@ function describeBrowser(tab: TabSession): string {
 			return `spawned ${handle.kind.path} (pid ${handle.pid ?? "?"})`;
 		case "connected":
 			return `connected ${handle.cdpUrl ?? handle.kind.cdpUrl}`;
+		case "obscura":
+			return "Obscura (experimental headless)";
 		case "relay":
 			return `relay ${handle.cdpUrl ?? handle.kind.cdpUrl}`;
 	}
@@ -991,6 +993,8 @@ function describeKind(kind: BrowserKind): string {
 			return `spawned:${kind.path}`;
 		case "connected":
 			return `connected:${kind.cdpUrl}`;
+		case "obscura":
+			return "Obscura (experimental headless)";
 		case "relay":
 			return browserKey(kind);
 		case "firefox-relay":

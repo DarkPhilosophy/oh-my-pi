@@ -33,6 +33,7 @@ import {
 	removeUserDataDir,
 	type StealthState,
 } from "./launch";
+import { launchObscuraHost, type ObscuraHost } from "./obscura/host";
 import { reapOrphanSharedTargets, type SharedTargetScope } from "./orphan-registry";
 import type { FirefoxRelayKind, RelayKind } from "./relay/kind";
 import {
@@ -57,6 +58,7 @@ export type PuppeteerBrowserKind =
 	}
 	| { kind: "spawned"; path: string; args?: string[] }
 	| { kind: "connected"; cdpUrl: string }
+	| { kind: "obscura"; path: string }
 	| RelayKind;
 
 export type BrowserKind = PuppeteerBrowserKind | FirefoxRelayKind | CmuxKind | TernKind | WebKitKind;
@@ -83,6 +85,7 @@ export interface PuppeteerBrowserHandle extends BrowserHandleCommon<PuppeteerBro
 	/** Lease on the shared Chromium daemon unit this handle uses; released on dispose. */
 	daemonLease?: UnitLease;
 	subprocess?: Subprocess;
+	obscura?: ObscuraHost;
 	stealth: StealthState;
 }
 
@@ -149,6 +152,8 @@ export function browserKey(kind: BrowserKind): string {
 			return `spawned:${JSON.stringify([kind.path, kind.args ?? []])}`;
 		case "connected":
 			return `connected:${kind.cdpUrl}`;
+		case "obscura":
+			return `obscura:${kind.path}`;
 		case "relay":
 			return kind.windowsInstance === undefined
 				? `relay:${kind.cdpUrl}`
@@ -408,6 +413,19 @@ async function openBrowserHandle(kind: BrowserKind, opts: AcquireBrowserOptions)
 			await waitForCdp(cdpUrl, 5_000, opts.signal);
 			return puppeteerHandle(kind, await connectCdp({ browserURL: cdpUrl }), { cdpUrl });
 		}
+		case "obscura": {
+			const obscura = await launchObscuraHost(kind.path, opts.signal);
+			try {
+				const browser = await untilAborted(opts.signal, () =>
+					connectCdp({ browserWSEndpoint: obscura.wsEndpoint }),
+				);
+				return puppeteerHandle(kind, browser, { obscura });
+			} catch (error) {
+				await obscura.close();
+				if (opts.signal?.aborted) throw new ToolAbortError("Obscura open aborted");
+				throw new ToolError("Could not connect to the owned Obscura process", { cause: error });
+			}
+		}
 		case "firefox-relay": {
 			// Firefox permits only one BiDi session across OMP processes. The
 			// OS-backed lease also releases after a crash.
@@ -465,6 +483,11 @@ async function disposeBrowserHandle(handle: BrowserHandle, opts: ReleaseBrowserO
 		} else {
 			lease?.release();
 		}
+		return;
+	}
+	if (handle.obscura) {
+		disconnect(handle, "Obscura");
+		await handle.obscura.close();
 		return;
 	}
 	const kind = handle.kind.kind;

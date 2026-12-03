@@ -125,6 +125,7 @@ import {
 import { DownloadManager, type BrowserDownload } from "./downloads";
 import { InitScriptManager, type InitScriptInfo } from "./init-scripts";
 import { applyInsecure } from "./open-options";
+import { explainFirefoxConnectError, firefoxWorkerTransport } from "./relay/firefox";
 import { FOREIGN_FRAME_REFUSAL } from "./relay/protocol";
 import {
 	BrowserNetworkManager,
@@ -2711,7 +2712,9 @@ export class WorkerCore {
 			const puppeteer = await loadPuppeteerInWorker(payload.safeDir);
 			registerSemanticQueryHandlers(puppeteer);
 			this.#browser = await connectPuppeteer(puppeteer, {
-				browserWSEndpoint: payload.browserWSEndpoint,
+				...(payload.mode === "attach" && payload.firefoxPort
+					? { transport: firefoxWorkerTransport(payload.firefoxPort) }
+					: { browserWSEndpoint: payload.browserWSEndpoint }),
 				protocol: this.#webDriverBiDi ? "webDriverBiDi" : undefined,
 				defaultViewport: null,
 				protocolTimeout: BROWSER_PAGE_PROTOCOL_TIMEOUT_MS,
@@ -2856,7 +2859,10 @@ export class WorkerCore {
 			if (payload.mode === "attach" && payload.page.kind === "create" && page && !page.isClosed()) {
 				await page.close().catch(() => undefined);
 			}
-			this.#transport.send({ type: "init-failed", error: errorPayload(error) });
+			this.#transport.send({
+				type: "init-failed",
+				error: errorPayload(this.#webDriverBiDi ? explainFirefoxConnectError(error) : error),
+			});
 		}
 	}
 	/** Apply the initial Firefox viewport once, after the first real document replaced about:home. */

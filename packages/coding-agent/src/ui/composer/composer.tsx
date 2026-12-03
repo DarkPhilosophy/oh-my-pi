@@ -2753,7 +2753,13 @@ export class Composer {
 					const tone = item.pickerItem.dot ?? item.pickerItem.tone;
 					glyphs[item.pickerItem.id] = { t: plainLine(item.icon), s: tone ?? MENTION_STYLES[item.category].color };
 				}
-				const mentionTerm: MentionPopupTerm = { maxLines: this.#autocompleteMaxVisible(), glyphs };
+				const settings = this.#popupSettings();
+				const mentionTerm: MentionPopupTerm = {
+					maxLines: this.#autocompleteMaxVisible(),
+					glyphs,
+					floating: Boolean(settings?.suggestions || settings?.commands),
+					fill: settings?.fill,
+				};
 				const scopeLabel = palette.scopes.find(scope => scope.id === palette.scope)?.label;
 				const typed = this.#mentionQuery(open, palette);
 
@@ -2839,7 +2845,7 @@ export class Composer {
 				Boolean(
 					reference ||
 					(settings.commands && (command || trigger === "@" || item?.renderAboveEditor)) ||
-					(settings.suggestions && !open.commandArgument && trigger !== "" && "@#:".includes(trigger)),
+					(settings.suggestions && !open.commandArgument && trigger !== "" && "@^#:".includes(trigger)),
 				);
 			const popupTerm: PopupTerm = {
 				...(trigger === "/" ? { columns: [12, 32], descriptionRows: 2 } : { columns: [32, 32] }),

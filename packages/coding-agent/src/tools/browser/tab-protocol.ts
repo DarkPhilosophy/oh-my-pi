@@ -1,3 +1,4 @@
+import type { MessagePort } from "node:worker_threads";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import type { ImageTokenization } from "@oh-my-pi/pi-catalog/compat/image-tokenization";
 import { ToolError } from "../tool-errors";
@@ -133,6 +134,7 @@ export type WorkerInitPayload =
 		mode: "attach";
 		/** Connect through Puppeteer's native WebDriver BiDi transport instead of CDP. */
 		protocol?: "webDriverBiDi";
+		firefoxPort?: MessagePort;
 		page: AttachPage;
 		targetMatcher?: string;
 		/**

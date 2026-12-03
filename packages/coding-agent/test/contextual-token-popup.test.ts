@@ -5,6 +5,7 @@ import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { CELL_U32, decodeColor } from "kitty-vt-wasm";
 import type { AutocompleteProvider, SlashCommand } from "../src/autocomplete/autocomplete";
+import { FilesMentionSource, MATCH_TIER, type MentionItem, UnifiedMentionEngine } from "../src/autocomplete/mentions";
 import type { ModelMentionCandidateSource } from "../src/autocomplete/model-mention";
 import { createPromptActionAutocompleteProvider } from "../src/autocomplete/prompt-actions";
 import { KeybindingsManager } from "../src/config/keybindings/keybindings";
@@ -41,6 +42,7 @@ async function openComposer(options: {
 	keybindings?: KeybindingsManager;
 	basePath?: string;
 	modelMentions?: ModelMentionCandidateSource;
+	unifiedMentions?: UnifiedMentionEngine;
 	wrapAutocomplete?: (provider: AutocompleteProvider) => AutocompleteProvider;
 }): Promise<{
 	terminal: ModeTerminal;
@@ -74,6 +76,7 @@ async function openComposer(options: {
 		basePath: options.basePath ?? "/tmp",
 		modelMentions: options.modelMentions,
 		keybindings: options.keybindings ?? KeybindingsManager.inMemory(),
+		unifiedMentions: options.unifiedMentions,
 		copyCurrentLine: () => { },
 		copyPrompt: () => { },
 		undo: () => { },
@@ -136,7 +139,7 @@ it("renders rebound prompt-action shortcuts above the editor with generic sugges
 	expect(screen[line.row]).toMatch(/Copy current line.*F10/);
 });
 
-it("floats real file, model and emoji rows above the editor without publishing the popup", async () => {
+it.each([true, false])("places legacy file, model and emoji suggestions with overlay=%s", async floating => {
 	using directory = TempDir.createSync("@omp-composer-popup-");
 	const filename = "above-composer-file.txt";
 	await Bun.write(path.join(directory.path(), filename), "fixture");
@@ -144,6 +147,8 @@ it("floats real file, model and emoji rows above the editor without publishing t
 	const selector = `${model.provider}/${model.id}`;
 	const { terminal, editor } = await openComposer({
 		contextual: false,
+		commandPopups: false,
+		suggestions: floating,
 		basePath: directory.path(),
 		modelMentions: query => selector.includes(query) ? [{ model, selector, id: model.id, provider: model.provider }] : [],
 	});
@@ -156,13 +161,80 @@ it("floats real file, model and emoji rows above the editor without publishing t
 		terminal.type(draft);
 		await terminal.waitFor(rows => locate(rows, label) !== undefined);
 		const rows = terminal.screen();
-		expect(locate(rows, label)!.row).toBeLessThan(locateLast(rows, draft)!.row);
+		expect(locate(rows, label)!.row < locateLast(rows, draft)!.row).toBe(floating);
 		expect(terminal.scrollback().some(row => row.includes(label))).toBe(false);
 		terminal.press("tab");
 		expect(editor.text()).toBe(`draft ${inserted}`);
 		editor.clearDraft({ recall: false });
 		await terminal.waitFor(rows => locate(rows, label) === undefined);
 	}
+});
+
+it.each([true, false])("places all unified mention scopes with overlay=%s", async floating => {
+	using directory = TempDir.createSync("@omp-mention-popup-");
+	const getBasePath = () => directory.path();
+	const filename = "mention-popup-fixture.txt";
+	await Bun.write(path.join(getBasePath(), filename), "fixture");
+	const fixtures = [
+		["vcs", "Git", "@git:pr:", "Fixture pull request", "pr://42"],
+		["models", "Models", "^fix", "Fixture model", "^test/fixture"],
+		["models", "Models", "@m:fix", "Fixture model", "^test/fixture"],
+		["chat", "Chat", "@chat:fix", "Fixture chat", "@chat:fixture"],
+		["mcp", "MCP", "@mcp:fix", "Fixture MCP resource", "@mcp:fixture"],
+		["ssh", "SSH", "@ssh:fix", "Fixture SSH host", "@ssh:fixture"],
+	] as const;
+	const { terminal, editor } = await openComposer({
+		contextual: false,
+		commands: [],
+		commandPopups: false,
+		suggestions: floating,
+		showBelowComposer: true,
+		settledChat: true,
+		unifiedMentions: new UnifiedMentionEngine({
+			getBasePath,
+			sources: [
+				new FilesMentionSource({ getBasePath }),
+				...fixtures.filter(([, , token]) => !token.startsWith("@m:")).map(([category, label, , detail, value]) => {
+					const item: MentionItem = {
+						category,
+						tier: MATCH_TIER.Exact,
+						value,
+						insertText: value,
+						label: detail,
+						appendSpace: true,
+						pickerItem: { id: value, label: detail },
+					};
+					return {
+						id: category,
+						label,
+						querySync: () => ({ category, items: [item], bestTier: item.tier, total: 1, available: true }),
+					};
+				}),
+			],
+		}),
+	});
+	const history = terminal.scrollback();
+	for (const [scope, token, label, inserted] of [
+		...fixtures.map(([, scope, token, label, inserted]) => [scope, token, label, inserted]),
+		["Files", "@", filename, `@${filename}`],
+	]) {
+		const draft = `draft ${token}`;
+		terminal.type(draft);
+		await terminal.waitFor(rows => locate(rows, label) !== undefined);
+		const screen = terminal.screen();
+		const inputRow = locateLast(screen, draft)!.row;
+		const itemRow = locate(screen, label)!.row;
+		expect(itemRow < inputRow).toBe(floating);
+		expect(locate(screen, scope)!.row).toBeLessThan(itemRow);
+		expect(locate(screen, "BELOW_EDITOR")!.row).toBeGreaterThan(inputRow);
+		// Bare @ and an empty Git scope use Tab to switch scopes; choosing a row makes it a completion.
+		terminal.press("down");
+		terminal.press("tab");
+		expect(editor.text().trimEnd()).toBe(`draft ${inserted}`);
+		editor.clearDraft({ recall: false });
+		await terminal.waitFor(rows => locate(rows, label) === undefined);
+	}
+	expect(terminal.scrollback()).toEqual(history);
 });
 
 it("replaces a floating command menu with inline paths when the command takes no arguments", async () => {

@@ -104,6 +104,7 @@ Browser choice:
 - The open result names the browser and any fallback it took.
 - `app` is one string:
   - `"relay"` (the user's configured relay browser), `"tern"`, `"webkit"`, `"chromium"` (managed)
+  - `"obscura"` (experimental; requires installed Obscura, owned headless tabs only; no `target`, `insecure`, or `argv`)
   - `"own"` (omp's own browser: WebKit when installed, else Chromium; skips the relay, `browser.cdpUrl`, Tern and cmux)
   - `"auto"` (the choice above without the relay)
   - a CDP endpoint URL (`http://127.0.0.1:9222`) to attach to; when it is the URL of a running relay (`browser.targets()` lists them), that relay is driven instead
@@ -111,7 +112,7 @@ Browser choice:
 - `headed`: visible or hidden tab per open.
   - A WebKit tab gets its own window where the engine ships a viewer (macOS), and an open of a live WebKit tab shows or hides it at once.
   - Elsewhere a visible browser is Chromium.
-- `file:` pages can always read other local files. `insecure` applies per tab.
+- `file:` pages can read other local files in Chromium. Obscura keeps its standard file and network restrictions. `insecure` applies per tab where supported.
 
 WebKit (open result: `omp's headless WebKit browser`, or `omp's WebKit browser (in a window)` when shown):
 - Off screen unless shown (there the user can click and type too); the page always sees a visible, focused window and no automation flag.
