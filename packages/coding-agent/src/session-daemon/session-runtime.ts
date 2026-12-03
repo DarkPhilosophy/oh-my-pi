@@ -36,6 +36,7 @@ import {
 import { InteractiveMode } from "../modes/interactive-mode";
 import { isRpcHostToolResult, isRpcHostToolUpdate, RpcHostToolBridge } from "../modes/rpc/host-tools";
 import { isRpcHostUriResult, RpcHostUriBridge } from "../modes/rpc/host-uris";
+import { resolveRequestedRpcModel, resolveRpcSessionPath } from "../modes/rpc/rpc-mode";
 import type { RpcCommand, RpcSessionState } from "../modes/rpc/rpc-types";
 import { submitInteractiveInput } from "../modes/submit-interactive-input";
 import { initTheme } from "../ui/theme/service";
@@ -1033,7 +1034,7 @@ async function createAgentSessionRuntimeInScope(
 						throw new Error("Host tools are unavailable for this daemon session");
 					const hostTools = hostToolBridge.setTools(command.tools);
 					await result.session.refreshRpcHostTools(hostTools);
-					return { toolNames: hostToolBridge.getToolNames() };
+					return { toolNames: hostTools.map(tool => tool.name) };
 				}
 				case "set_host_uri_schemes":
 					return { schemes: hostUriBridge.setSchemes(command.schemes) };
@@ -1067,10 +1068,13 @@ async function createAgentSessionRuntimeInScope(
 					return {
 						cancelled: !(await result.session.newSession({
 							parentSession: command.parentSession,
+							sessionId: command.sessionId,
 						})),
 					};
 				case "switch_session": {
-					const switched = await result.session.switchSession(command.sessionPath);
+					const path = await resolveRpcSessionPath(sessionManager, command);
+					const model = await resolveRequestedRpcModel(result.session, command);
+					const switched = await result.session.switchSession(path, model ? { model } : undefined);
 					if (switched) {
 						const cwd = sessionManager.getCwd();
 						setProjectDir(cwd);
@@ -1124,7 +1128,7 @@ async function createAgentSessionRuntimeInScope(
 			for (const resolve of pendingExtensionResponses.values()) resolve({ cancelled: true });
 			pendingExtensionResponses.clear();
 			hostUriBridge.clear();
-			hostToolBridge.rejectAllPending("Daemon session disposed");
+			hostToolBridge.close("Daemon session disposed");
 			logger.debug("Daemon runtime session dispose started", { sessionId });
 			// Start the session teardown before awaiting the hosted task: a hosted
 			// task parked in `prompt()` only unblocks once dispose aborts the turn,

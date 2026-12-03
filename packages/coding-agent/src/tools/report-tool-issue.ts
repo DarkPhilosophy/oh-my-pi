@@ -295,11 +295,6 @@ export function setAutoQaConsentHandler(
 	);
 }
 
-/** Test-only: clear consent cache + handler. Never call from production code. */
-export function __resetAutoQaConsentForTests(): void {
-	setAutoQaConsentHandler(null);
-}
-
 function readPersistedConsent(settings: Settings | undefined): boolean | null {
 	if (!settings) return null;
 	const stored = cfgDevAutoqaConsent.get(settings);

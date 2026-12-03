@@ -41,6 +41,8 @@ import { holdPartialTableRow, speculativeStreamingSource } from "@oh-my-pi/pi-tu
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatDuration, formatNumber, logger } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
+import type { RichTextTermChip } from "../../../atoms";
+import type { SecretObfuscator } from "../../../secrets/obfuscator";
 import type { TurnUsageSummary } from "../../../modes/view-model/overlays/usage-row";
 import type { CacheInvalidation } from "../../../session/transcript/cache-invalidation-marker";
 import { chartFence, hasChartTable, lookupTableChart, splitTableCharts } from "../../../session/transcript/table-chart";
@@ -55,13 +57,15 @@ import {
 import { resolveAssistantErrorPresentation } from "../../../session/transcript/transcript-render-helpers";
 import type { AssistantTextRenderer, AssistantThinkingRenderer } from "../../../extensibility/extensions/render-types";
 import { extensionTheme, renderExtension } from "../../extensions/render-output";
-import { settledRevision } from "../../shell/transcript";
+import type { WireReferenceResolver } from "../../../atoms";
 import { type EmbedHost, EmbedFigure, parseEmbed } from "../figures/embed";
 import { figureSegments, mightHaveFigures } from "../figures/figure-markdown";
 import { DEFAULT_FIGURE_CELL, type FigureCell } from "../figures/svg";
 import { markdownSvgRasters } from "../figures/svg-figure";
 import { ChartFigure } from "../figures/table-chart";
 import "../../styles/figures/figure";
+import { settledRevision } from "../../shell/transcript";
+import { providerDisplayText, providerTextView } from "../provider-text";
 import { ImageNode } from "./image";
 import { ReadGallery } from "./read-gallery";
 import { rewriteLinkDestinations } from "./links";
@@ -82,6 +86,10 @@ export interface ToolResultMedia {
 export interface AssistantMessageModel {
 	/** The reply as last updated (undefined while nothing arrived). */
 	readonly message: Reactive<AssistantMessage | undefined>;
+	/** The displayed session's secret identities; archived/remote replies can mask anonymously. */
+	readonly obfuscator?: () => SecretObfuscator | undefined;
+	/** Session-bound lookup for `$$IMG1$$`/`$$VID1$$`/`$$ATT1$$`/`$$MDL1$$` references and hovercards. */
+	readonly wireRefs?: () => WireReferenceResolver | undefined;
 	/** The last update was a streaming delta (the reply is still being written). */
 	readonly transient?: Reactive<boolean>;
 	/** The block is settled: nothing streams any more. */
@@ -177,34 +185,38 @@ export function renderAssistantText(
 /** One rendered part of the reply, by slot (its node key). */
 type Part =
 	| {
-		kind: "text";
-		source: string;
-		native: string;
-		stream: boolean;
-		deferFigures?: boolean;
-		links?: ReadonlyMap<string, string>;
-	}
+			kind: "text";
+			source: string;
+			native: string;
+			stream: boolean;
+			deferFigures?: boolean;
+			links?: ReadonlyMap<string, string>;
+			marks?: readonly TspSpan[];
+			termChips?: readonly RichTextTermChip[];
+	  }
 	| { kind: "chart"; source: string | Promise<void> }
 	| { kind: "embed"; html: string }
 	| {
-		kind: "thinking";
-		index: number;
-		text: string;
-		source: string;
-		live: boolean;
-		stream: boolean;
-		collapsed: boolean;
-		tokens: number;
-		/** When the thought was first seen streaming (clock ms): its live timer's origin. */
-		start?: number;
-		/**
-		 * How long the thought ran (ms): the stream's stamp on the block, which a replay keeps,
-		 * else the span it was seen streaming here; unset when neither knows.
-		 */
-		took?: number;
-		hidden: boolean;
-		spaceAfter: boolean;
-	}
+			kind: "thinking";
+			index: number;
+			text: string;
+			source: string;
+			marks?: readonly TspSpan[];
+			termChips?: readonly RichTextTermChip[];
+			live: boolean;
+			stream: boolean;
+			collapsed: boolean;
+			tokens: number;
+			/** When the thought was first seen streaming (clock ms): its live timer's origin. */
+			start?: number;
+			/**
+			 * How long the thought ran (ms): the stream's stamp on the block, which a replay keeps,
+			 * else the span it was seen streaming here; unset when neither knows.
+			 */
+			took?: number;
+			hidden: boolean;
+			spaceAfter: boolean;
+	  }
 	| {
 		kind: "thinkingExtension";
 		/** The thinking block's index in the full reply, and among the reply's thinking blocks. */
@@ -365,6 +377,8 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 		const current = reply();
 		if (!current) return out;
 		const { answer, displayed } = current;
+		const obfuscator = model.obfuscator?.();
+		const wireRefs = model.wireRefs?.();
 		const finalized = flag(model.finalized, false);
 		const live = !finalized && flag(model.transient, false);
 		const hide = flag(model.hideThinking, false);
@@ -418,20 +432,35 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				let count = 0;
 				const slot = (): string => (count++ === 0 ? `t${i}` : `t${i}.${count - 1}`);
 				const linked = (text: string): string =>
-					links?.size ? rewriteLinkDestinations(text, href => links.get(href)) : text;
-				const markdown = (text: string, stream: boolean, deferFigures = false): void => {
-					const source = (stream ? holdPartialTableRow(text) : text).trim();
-					const chartSource = native ? source : text;
-					const segments = charts && hasChartTable(chartSource) ? splitTableCharts(chartSource, stream) : undefined;
+					links?.size
+						? rewriteLinkDestinations(text, href => {
+								const target = links.get(href);
+								return target === undefined || providerDisplayText(target) !== target ? undefined : target;
+							})
+						: text;
+				const markdown = (text: string, stream: boolean, deferFigures = false, maskTokens = false): void => {
+					const original = text.trim();
+					const source = native && stream ? holdPartialTableRow(text).trim() : original;
+					// Chart or figure generation must not derive an asset or URL from a raw secret token.
+					const segments =
+						!maskTokens && charts && hasChartTable(source) ? splitTableCharts(source, stream) : undefined;
 					if (!segments || segments.length === 1) {
+						const nativeSource = stream ? source : linked(source);
+						const terminalView = providerTextView(original, obfuscator, stream, wireRefs);
+						const nativeView =
+							nativeSource === original
+								? terminalView
+								: providerTextView(nativeSource, obfuscator, stream, wireRefs);
+						const shown = nativeView?.text ?? nativeSource;
 						out.set(slot(), {
 							kind: "text",
-							// Terminal streaming and link rewriting use the original Markdown.
-							source: text,
-							native: stream ? speculativeStreamingSource(source) : linked(source),
+							source: terminalView?.text ?? original,
+							native: stream && !nativeView?.marks.length ? speculativeStreamingSource(shown) : shown,
 							stream,
 							deferFigures,
 							links,
+							marks: nativeView?.marks,
+							termChips: terminalView?.termChips,
 						});
 						return;
 					}
@@ -458,6 +487,10 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 						}
 					}
 				};
+				if (providerTextView(rendered, obfuscator, streaming, wireRefs)) {
+					markdown(rendered, streaming, false, true);
+					continue;
+				}
 				const candidate = mightHaveFigures(rendered, false, renderEmbeds);
 				if (!candidate || live) {
 					markdown(rendered, streaming, candidate);
@@ -487,11 +520,15 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					clock.end = untrack(now);
 				}
 				if (hide && !thinkingLive) continue;
+				const source = text.trim();
+				const shown = providerTextView(source, obfuscator, streaming, wireRefs);
 				out.set(`k${i}`, {
 					kind: "thinking",
 					index: i,
-					text: text.trim(),
-					source: streaming ? text : text.trim(),
+					text: shown?.text ?? source,
+					marks: shown?.marks,
+					termChips: shown?.termChips,
+					source: shown?.text ?? (streaming ? text : source),
 					live: thinkingLive,
 					stream: streaming,
 					collapsed: toggles.get(i) ?? (hide || (!thinkingLive && !expand)),
@@ -506,7 +543,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 						kind: "thinkingExtension",
 						contentIndex: offset + i,
 						thinkingIndex: thinkingIndex - 1,
-						text: content.thinking,
+						text: providerDisplayText(content.thinking, obfuscator, streaming),
 					});
 				}
 			} else if (content.type === "image" && content.data && content.mimeType && showImages) {
@@ -580,8 +617,13 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					const part = parts().get("error");
 					if (part?.kind === "error" && part.error.kind === "failed") model.onAction?.(act, part.error.text);
 				} else if (act === "copy-answer") {
+					const obfuscator = model.obfuscator?.();
+					const wireRefs = model.wireRefs?.();
+					const streaming = flag(model.transient, false);
 					const blocks = reply()?.answer.content.flatMap(block =>
-						block.type === "text" && hasVisibleText(block) ? [block.text.trim()] : [],
+						block.type === "text" && hasVisibleText(block)
+							? [providerDisplayText(block.text.trim(), obfuscator, streaming, wireRefs)]
+							: [],
 					);
 					if (blocks?.length) model.onAction?.(act, blocks.join("\n\n"));
 				} else model.onAction?.(act);
@@ -654,25 +696,27 @@ function sameSlots(a: readonly string[], b: readonly string[]): boolean {
 
 function errorPart(message: AssistantMessage, model: AssistantMessageModel): ErrorPart | undefined {
 	const presentation = resolveAssistantErrorPresentation(message);
+	const obfuscator = model.obfuscator?.();
 	if (presentation.kind === "compact-recovered") {
 		const { detail, outcome, text } = presentation;
 		return {
 			kind: "recovered",
 			attempt: message.retryRecovery?.attempt ?? 1,
-			body: detail && detail !== outcome ? `${detail}\n${outcome}` : outcome,
-			note: text,
+			body: providerDisplayText(detail && detail !== outcome ? `${detail}\n${outcome}` : outcome, obfuscator),
+			note: providerDisplayText(text, obfuscator),
 		};
 	}
 	if (presentation.kind !== "full" || message.content.some(content => content.type === "toolCall")) return undefined;
-	if (message.stopReason === "aborted") return { kind: "abort", text: presentation.text };
-	const { code, detail } = errorParts(presentation.text);
+	const preview = providerDisplayText(presentation.text, obfuscator);
+	if (message.stopReason === "aborted") return { kind: "abort", text: preview };
+	const { code, detail } = errorParts(preview);
 	const expanded = model.errorExpanded === undefined ? false : read(model.errorExpanded);
 	const pinned = model.errorPinned === undefined ? false : read(model.errorPinned);
 	return {
 		kind: "failed",
 		code,
 		text: detail,
-		preview: presentation.text,
+		preview,
 		actions: message.stopReason === "error" && (model.actions === undefined ? false : read(model.actions)),
 		termHidden: message.stopReason === "error" && pinned && !expanded,
 		...(expanded ? {} : { lines: ERROR_PREVIEW_ROWS }),
@@ -713,12 +757,23 @@ function ReplyPart(props: {
 				key={slot}
 				text={() => text()?.native ?? ""}
 				// Settled prose only: a streaming tail would re-scan for names on every delta.
-				marks={() => (text()?.stream ? undefined : props.fleet?.marks(text()?.native ?? ""))}
+				marks={() => {
+					const part = text();
+					if (!part) return undefined;
+					const fleet = part.stream ? undefined : props.fleet?.marks(part.native);
+					return part.marks?.length ? (fleet?.length ? [...part.marks, ...fleet] : part.marks) : fleet;
+				}}
 				stream={() => (text()?.stream ? true : undefined)}
 				// Held before it was trimmed: a second hold would take the finished row for a partial one.
 				prepared={() => (text()?.stream ? true : undefined)}
 				tone={props.tone}
-				term={() => ({ source: text()?.source, links: text()?.links, svg: rasters(), deferFigures: text()?.deferFigures })}
+				term={() => ({
+					source: text()?.source,
+					chips: text()?.termChips,
+					svg: rasters(),
+					links: text()?.links,
+					deferFigures: text()?.deferFigures,
+				})}
 			/>
 		);
 	}
@@ -806,10 +861,13 @@ function ReplyPart(props: {
 					key="body"
 					text={() => {
 						const part = thinking();
-						return part?.stream ? speculativeStreamingSource(part.text) : (part?.text ?? "");
+						return part?.stream && !part.marks?.length
+							? speculativeStreamingSource(part.text)
+							: (part?.text ?? "");
 					}}
+					marks={() => thinking()?.marks}
 					stream={() => (thinking()?.stream ? true : undefined)}
-					term={() => ({ source: thinking()?.source })}
+					term={() => ({ source: thinking()?.source, chips: thinking()?.termChips })}
 				/>
 			</section>
 		);

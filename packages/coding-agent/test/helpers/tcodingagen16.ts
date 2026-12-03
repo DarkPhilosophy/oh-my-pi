@@ -6,12 +6,15 @@
  */
 import { vi } from "bun:test";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { legacyTextToRichText } from "@oh-my-pi/pi-coding-agent/atoms";
 import type { KeybindingsConfig } from "@oh-my-pi/pi-coding-agent/config/keybindings/config-file";
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { DequeuedMessage } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
+import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
+import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import { Composer } from "../../src/ui/composer/composer";
 import { createInputHarness } from "./input-harness";
 
@@ -56,13 +59,29 @@ export function nextCall<Args extends unknown[], R>(mock: {
 
 export const pngImage = (data = "aGk="): ImageContent => ({ type: "image", data, mimeType: "image/png" });
 
+/** Build structured parts for fixtures using readable image-marker strings. */
+export function draftParts(editor: Composer, text: string): readonly RichTextPart[] {
+	return legacyTextToRichText(text, { imageCount: editor.pendingImages.length, imageLinks: editor.pendingImageLinks });
+}
+
+/** Invoke the callback in tests which explicitly model the post-reset editor state. */
+export function submitDraft(editor: Composer, text: string) {
+	return editor.onSubmit?.(text, draftParts(editor, text));
+}
+
 /** The options a stub `session.prompt` records. */
 export interface PromptOptionsLike {
+	richText?: readonly RichTextPart[];
 	streamingBehavior?: "steer" | "followUp";
 	images?: ImageContent[];
 }
 
-type SubmissionInput = { text: string; images?: ImageContent[]; imageLinks?: (string | undefined)[] };
+type SubmissionInput = {
+	text: string;
+	richText?: readonly RichTextPart[];
+	images?: ImageContent[];
+	imageLinks?: (string | undefined)[];
+};
 
 function stubSession() {
 	const listeners: Array<(event: { type: string }) => void> = [];
@@ -81,9 +100,11 @@ function stubSession() {
 		customCommands: [] as unknown[],
 		promptTemplates: [] as unknown[],
 		prompt: vi.fn(async (_text: string, _options?: PromptOptionsLike): Promise<unknown> => undefined),
-		followUp: vi.fn(async (_text: string, _images?: ImageContent[]) => { }),
-		steer: vi.fn(async (_text: string, _images?: ImageContent[]) => { }),
-		abort: vi.fn(async (_options?: unknown) => { }),
+		followUp: vi.fn(
+			async (_text: string, _images?: ImageContent[], _options?: Pick<PromptOptionsLike, "richText">) => {},
+		),
+		steer: vi.fn(async (_text: string, _images?: ImageContent[]) => {}),
+		abort: vi.fn(async (_options?: unknown) => {}),
 		retry: vi.fn(async () => true),
 		abortBash: vi.fn(),
 		abortEval: vi.fn(),
@@ -128,6 +149,7 @@ export function createInputContext<C extends object = object, S extends object =
 		...input.context,
 		shell: {
 			focused: () => focused,
+			input: (event: InputEvent) => input.dispatch(ctx, event),
 			overlays: { open: () => overlayVisible },
 			interceptInput: input.context.interceptInput,
 			paste: vi.fn((_text: string) => true),

@@ -53,8 +53,8 @@ export type BrowserRelayGuidance = { mode: "only" } | { mode: "default"; firefox
 /** Build the browser eval facade after an eval runtime first requests preludes. */
 export function createBrowserPreludeDefinition(
 	session: ToolSession,
-	host: Pick<HostEvalPreludeDefinition, "invoke" | "status"> & {
-		/** Relay guidance to render when an open without `app` drives the user's browser. */
+	host: Pick<HostEvalPreludeDefinition, "invoke" | "status" | "describeCall"> & {
+		/** Relay guidance to render; unset while an open without `app` stays out of the user's Chrome. */
 		relay?: BrowserRelayGuidance;
 	},
 ): HostEvalPreludeDefinition {
@@ -95,5 +95,6 @@ export function createBrowserPreludeDefinition(
 		enabled: () => cfgBrowserEnabled.get(session.settings),
 		invoke: host.invoke,
 		status: host.status,
+		describeCall: host.describeCall,
 	};
 }

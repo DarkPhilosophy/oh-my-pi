@@ -14,6 +14,8 @@
 import { computed, type JSXNode, signal } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
+import type { RichText } from "@oh-my-pi/pi-wire";
+import { richTextToSpans } from "../../atoms";
 import "../styles/dock";
 import { kbdKeys } from "@oh-my-pi/pi-tui/theme/keys";
 import { formatTooltipKey } from "../keys/hints";
@@ -22,7 +24,7 @@ import { formatTooltipKey } from "../keys/hints";
 export interface QueuedMessageGroup {
 	/** Which queue the messages wait in; picks the heading and the native icon. */
 	readonly kind: "steering" | "follow-up";
-	readonly messages: readonly string[];
+	readonly messages: readonly RichText[];
 }
 
 export interface QueuePreview {
@@ -61,7 +63,7 @@ export function QueuedMessages(props: { readonly model: QueueModel }): JSXNode {
 					? [
 						{
 							kind,
-							messages: messages.map(message => sanitizeText(replaceTabs(message).replace(/\r\n?/g, "\n"))),
+							messages,
 						},
 					]
 					: [],
@@ -70,6 +72,7 @@ export function QueuedMessages(props: { readonly model: QueueModel }): JSXNode {
 	return () => {
 		const groups = visibleGroups();
 		if (groups.length === 0) return undefined;
+		const lines = { singleLine: true };
 		const key = model.dequeueKey();
 		const count = groups.reduce((sum, group) => sum + group.messages.length, 0);
 		const title = `Edit  ${formatTooltipKey(key)}`;
@@ -79,6 +82,7 @@ export function QueuedMessages(props: { readonly model: QueueModel }): JSXNode {
 		for (const group of groups) {
 			const label = QUEUE_LABEL[group.kind];
 			group.messages.forEach((message, index) => {
+				const spans = richTextToSpans(message, lines);
 				const lead = first && count > 1;
 				first = false;
 				pills.push(
@@ -88,7 +92,14 @@ export function QueuedMessages(props: { readonly model: QueueModel }): JSXNode {
 							name={group.kind === "steering" ? "send" : "clock"}
 							role={`omp.queue.icon.${group.kind}`}
 						/>
-						<text key="text" text={message} wrap="word" grow={1} />
+						<text
+							key="text"
+							{...(spans.some(span => span.s || span.href)
+								? { spans }
+								: { text: spans.map(span => span.t).join("") })}
+							wrap="word"
+							grow={1}
+						/>
 						{lead && (
 							<badge
 								key="count"
