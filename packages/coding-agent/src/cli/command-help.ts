@@ -84,6 +84,17 @@ export const galleryHelp = {
 } satisfies CommandMetadata;
 
 export const gcHelp = { description: "Run storage garbage collection" } satisfies CommandMetadata;
+/** Short help for the working-memory retrieval and sorting span benchmark. */
+export const wmBenchHelp = {
+	description:
+		"Estimate reliable working-memory span: filter and numerically sort progressively larger shuffled lists of Korean and Chinese names",
+} satisfies CommandMetadata;
+
+/** Short help for the incompressible knowledge and memorization parameter-size benchmark. */
+export const sizeBenchHelp = {
+	description:
+		"Estimate model parameter count and memory profile using incompressible Wikidata facts and public-domain text memorization",
+} satisfies CommandMetadata;
 export const gitHelp = {
 	description: "Interactive fullscreen git UI: split diff viewer, staging sidebar, and commit composer",
 } satisfies CommandMetadata;
@@ -146,6 +157,10 @@ export const sayHelp = {
 
 export const searchHelp = { description: "Test web search providers" } satisfies CommandMetadata;
 
+export const secretsHelp = {
+	description: "List, add, remove, or rename encrypted named secrets",
+} satisfies CommandMetadata;
+
 export const sessionHelp = {
 	description:
 		"Hand a session to another machine (pack, unpack, moved) or check which sessions a running omp owns (lease)",
@@ -187,7 +202,9 @@ export const skillHelp = {
 
 export const sshHelp = { description: "Manage SSH host configurations" } satisfies CommandMetadata;
 
-export const statsHelp = { description: "View usage statistics" } satisfies CommandMetadata;
+export const statsHelp = {
+	description: "View usage statistics and composer prediction acceptance",
+} satisfies CommandMetadata;
 
 export const streamHelp = {
 	description: "Broadcast local omp session screens and chat to your public live channel",

@@ -40,7 +40,8 @@ export function statusSession(overrides: StatusSessionStub = {}): AgentViewSessi
 		...(overrides.sessionManager as object | undefined),
 	};
 	return {
-		subscribe: () => () => { },
+		subscribe: () => () => {},
+		subscribeRunState: () => () => {},
 		state: { messages: [], model: undefined, thinkingLevel: undefined },
 		messages: [],
 		model: undefined,

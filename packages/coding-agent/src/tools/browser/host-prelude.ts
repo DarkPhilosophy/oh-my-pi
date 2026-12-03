@@ -18,7 +18,13 @@ export function createBrowserPrelude(session: ToolSession): HostEvalPreludeDefin
 			const { describeBrowserCall } = require("./actions") as typeof import("./actions");
 			return describeBrowserCall(parameters, result);
 		},
-		// Say when a default open uses a real user browser and where `app: "auto"` goes instead.
+		describeCall(parameters, cellTimeoutMs) {
+			const { describeBrowserCallBudget } = require("./actions") as typeof import("./actions");
+			return describeBrowserCallBudget(session, parameters, cellTimeoutMs);
+		},
+		// The documentation promises omp's own browser for an open without `app`; while
+		// the relay takes that open, the prompt says so: the only browser in relay-only
+		// mode, otherwise naming where `app: "auto"` goes instead.
 		get relay(): BrowserRelayGuidance | undefined {
 			if (isRelayOnly()) return { mode: "only" };
 			const { kind } = selectBrowserKind({ action: "open" }, session);

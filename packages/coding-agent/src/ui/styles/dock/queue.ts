@@ -5,6 +5,11 @@ import { padTo, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width
 import { keyLabel } from "../../keys/hints";
 import type { QueuedMessageGroup, QueuePreview } from "../../dock/queue";
 import { termOf } from "../messages/fill";
+import { flattenRichText } from "@oh-my-pi/pi-wire";
+import { richTextToSpans } from "../../../atoms";
+import { formatVisionMarker } from "../../../modes/view-model/prompt/composer-attachments";
+import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
+import { sanitizeText } from "@oh-my-pi/pi-utils";
 
 function paintQueue(node: UiNode, cx: PaintContext): Block {
 	const { groups, key, preview } = termOf<{
@@ -45,7 +50,7 @@ function paintQueue(node: UiNode, cx: PaintContext): Block {
 		for (const message of messages) {
 			if (rows.length > 1) rows.push(edge(box.bottomLeft, box.bottomRight, count));
 			rows.push(edge(box.topLeft, box.topRight, title, true));
-			const lines = message.split("\n");
+			const lines = sanitizeText(replaceTabs(richTextToSpans(flattenRichText(message).map(part => typeof part !== "string" && (part.type === "image" || part.type === "video") ? formatVisionMarker(part.type, part.ref ?? part.n, part.dims && { width: part.dims.w, height: part.dims.h }) : part)).map(span => span.t).join("")).replace(/\r\n?/g, "\n")).split("\n");
 			let visual = 0;
 			let hidden = 0;
 			let hiddenCells = 0;

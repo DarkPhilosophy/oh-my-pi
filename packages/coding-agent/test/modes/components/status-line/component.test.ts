@@ -65,7 +65,8 @@ function makeSession(
 		getPromptCacheStatus: () => undefined,
 		compactionSpeculation: undefined,
 		modelRegistry: { isUsingSubscription: () => usingSubscription },
-		subscribe: () => () => { },
+		subscribe: () => () => {},
+		subscribeRunState: () => () => {},
 	} as unknown as AgentViewSession;
 }
 

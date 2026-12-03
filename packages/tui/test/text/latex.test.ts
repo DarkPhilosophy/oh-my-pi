@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { stripVTControlCharacters } from "node:util";
-import { isBareMathEnvironment, latexToUnicode, renderMathInText } from "@oh-my-pi/pi-tui/text/latex";
+import { latexToUnicode, renderMathInText } from "@oh-my-pi/pi-tui/text/latex";
 
 const FG_RESET = "\x1b[39m";
 const BG_RESET = "\x1b[49m";
@@ -35,12 +35,6 @@ describe("latexToUnicode ANSI colors", () => {
 		expect(latexToUnicode(String.raw`\textcolor{#C5FFD6}{x}`, { trueColor: false })).toBe(
 			`${fg("#C5FFD6", "ansi-256")}x${FG_RESET}`,
 		);
-	});
-
-	it("converts bare color command lines in prose", () => {
-		const rendered = renderMathInText(String.raw`\textcolor{red}{alert}`);
-		expect(stripVTControlCharacters(rendered)).toBe("alert");
-		expect(rendered).toContain(fg("#ff0000"));
 	});
 
 	it.each([
@@ -117,20 +111,6 @@ it("maps glyphs, scripts, fractions and operators", () => {
 	expect(latexToUnicode(String.raw`\sum_{i=1}^{n} i = \frac{n(n+1)}{2}`)).toBe("∑ᵢ₌₁ⁿ i = (n(n+1))/2");
 	expect(latexToUnicode(String.raw`\mathbb{R}^n \to \mathbb{R}`)).toBe("ℝⁿ → ℝ");
 	expect(latexToUnicode(String.raw`x' + f''(x) \not\in \sqrt[3]{x}`)).toBe("x′ + f″(x) ∉ ∛x");
-});
-
-describe("isBareMathEnvironment", () => {
-	it("accepts display-math environments (incl. starred variants)", () => {
-		for (const env of ["cases", "align*", "pmatrix", "equation*"]) {
-			expect(isBareMathEnvironment(env)).toBe(true);
-		}
-	});
-
-	it("rejects text-mode table/list/float environments", () => {
-		for (const env of ["tabular*", "itemize", "verbatim"]) {
-			expect(isBareMathEnvironment(env)).toBe(false);
-		}
-	});
 });
 
 describe("renderMathInText", () => {

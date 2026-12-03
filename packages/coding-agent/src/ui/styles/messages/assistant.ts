@@ -36,11 +36,14 @@ import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { formatNumber } from "@oh-my-pi/pi-utils";
 import { getCopyChipTarget } from "../../../utils/copy-chip";
+import type { RichTextTermChip } from "../../../atoms";
+import { providerDisplayText } from "../../transcript/provider-text";
+import { terminalPaddingX } from "../terminal-padding";
 import { expandKeyLabel } from "../../keys/hints";
 import type { SvgRaster } from "../../transcript/figures/svg-figure";
-import { terminalPaddingX } from "../terminal-padding";
 import { imageLink, paintTranscriptImage } from "../tools/file-common";
 import { hexFg, paddedText, propsOf, termOf } from "./fill";
+import { paintRichTextChips } from "./user";
 
 /** Facets of the hidden-thinking pulse. */
 const PULSE_FRAMES = ["✻", "✼", "❉", "❊", "✺", "✹", "✸", "✶"] as const;
@@ -55,6 +58,7 @@ interface AssistantTerm {
 
 interface ProseTerm {
 	source?: string;
+	chips?: readonly RichTextTermChip[];
 	links?: ReadonlyMap<string, string>;
 	svg?: ReadonlyMap<string, SvgRaster>;
 	deferFigures?: boolean;
@@ -128,9 +132,10 @@ interface MarkdownNode extends UiNode {
 function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean): ReplyFrame {
 	const props = propsOf<{ text: string; stream: boolean; tone: string }>(child);
 	const term = termOf<ProseTerm>(child);
-	const source = term.source ?? props.text ?? "";
-	const stream = props.stream === true;
 	const { width, theme, hyperlinks, styledUnderlines } = cx;
+	const text = term.source ?? props.text ?? "";
+	const source = term.chips?.length ? paintRichTextChips(theme, text, term.chips, hyperlinks) : text;
+	const stream = props.stream === true;
 	const paddingX = terminalPaddingX();
 	const textStyle = thinking
 		? "thinkingText em"
@@ -172,7 +177,12 @@ function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean):
 		hyperlinks,
 		styledUnderlines,
 		codeCopyTarget,
-		linkTarget: links?.size ? href => links.get(href) : undefined,
+		linkTarget: links?.size
+			? href => {
+					const target = links.get(href);
+					return target === undefined || providerDisplayText(target) !== target ? undefined : target;
+				}
+			: undefined,
 		linkSchemes: schemes?.length ? schemes : undefined,
 		codeFigure: svg && {
 			language: "svg",

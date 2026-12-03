@@ -1444,6 +1444,7 @@ class RpcClientTests(unittest.TestCase):
             thinking="high",
             append_system_prompt="extra instructions",
             provider_session_id="provider-session-1",
+            session_id="019ea530-0000-7000-8000-000000000000",
             tools=("read", "edit", "write"),
             no_session=True,
             no_skills=True,
@@ -1466,6 +1467,8 @@ class RpcClientTests(unittest.TestCase):
                 "extra instructions",
                 "--provider-session-id",
                 "provider-session-1",
+                "--session-id",
+                "019ea530-0000-7000-8000-000000000000",
                 "--tools",
                 "read,edit,write",
                 "--no-session",
@@ -1549,7 +1552,7 @@ class RpcClientTests(unittest.TestCase):
 
     def test_open_session_returns_typed_result(self) -> None:
         with self.make_client() as client:
-            result = client.open_session(Path("/tmp/host-key"))
+            result = client.open_session(session_dir=Path("/tmp/host-key"))
 
         self.assertEqual(
             result,
@@ -1574,15 +1577,23 @@ class RpcClientTests(unittest.TestCase):
                     with self.make_client(server) as client:
                         target = Path("/tmp/unavailable-session")
                         before = client.get_state()
-                        change = client.open_session if command == "open_session" else client.switch_session
                         with self.assertRaises(RpcCommandError) as ctx:
-                            change(target)
+                            if command == "open_session":
+                                client.open_session(session_dir=target)
+                            else:
+                                client.switch_session(session_path=target)
                         self.assertEqual(ctx.exception.command, command)
                         self.assertEqual(ctx.exception.error, "Could not restore model local/missing-model")
                         self.assertEqual(ctx.exception.code, code)
                         self.assertEqual(client.get_state(), before)
 
-                        result = change(target, provider="local", model_id="renamed-model")
+                        result = (
+                            client.open_session(session_dir=target, provider="local", model_id="renamed-model")
+                            if command == "open_session"
+                            else client.switch_session(
+                                session_path=target, provider="local", model_id="renamed-model"
+                            )
+                        )
                         self.assertFalse(result.cancelled)
                         state = client.get_state()
                         self.assertIsNotNone(state.model)
@@ -1909,7 +1920,7 @@ class RpcClientTests(unittest.TestCase):
             self.assertEqual(str(exported), "/tmp/custom.html")
 
             new_session = client.new_session()
-            switched = client.switch_session("/tmp/session.jsonl")
+            switched = client.switch_session(session_path="/tmp/session.jsonl")
             self.assertFalse(new_session.cancelled)
             self.assertFalse(switched.cancelled)
 

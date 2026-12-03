@@ -47,7 +47,6 @@ function createHarness() {
 				persisted.push(args);
 			},
 		} as unknown as SessionManager,
-		model: () => undefined,
 		resolveActiveEditMode: () => "patch",
 		isDisposed: () => state.disposed,
 		promptGeneration: () => state.promptGeneration,
@@ -58,7 +57,6 @@ function createHarness() {
 		schedulePostPromptTask(task) {
 			tasks.push(task);
 		},
-		discardAssistantTurn() {},
 	});
 	return { guard, state, aborts, appended, persisted, notices, tasks, continueCount: () => continueCount };
 }
