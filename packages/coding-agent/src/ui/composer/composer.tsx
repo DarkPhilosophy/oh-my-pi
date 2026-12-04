@@ -3216,10 +3216,12 @@ export class Composer {
 			const path = item?.value.startsWith("/") || item?.value.startsWith('"');
 			const command = open.commandArgument ?? (!path && inSubmittedSlashContext(before, lines, line));
 			const trigger = open.prefix.trimStart()[0] ?? "";
+			const slashSkill = trigger === "/" && item?.value.startsWith("skill:");
 			const floating =
 				settings &&
 				Boolean(
 					reference ||
+					(slashSkill && (settings.commands || settings.suggestions)) ||
 					(settings.commands && (command || trigger === "@" || item?.renderAboveEditor)) ||
 					(settings.suggestions && !open.commandArgument && trigger !== "" && "@^#:".includes(trigger)),
 				);

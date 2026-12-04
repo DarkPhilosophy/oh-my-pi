@@ -6,7 +6,7 @@ import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config
 import { cfgReadGroupAcrossStreams } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
-import { cfgTerminalShowImages } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgDisplaySmoothStreaming, cfgTerminalShowImages } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { InteractiveModeContext, PendingTool } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -19,7 +19,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import type { TranscriptBlock } from "../src/ui/shell";
 import { initTheme } from "../src/ui/theme/service";
 import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
-import { createModeTerminal, renderRows, transcriptText } from "./helpers/mode-terminal";
+import { type ModeTerminal, createModeTerminal, renderRows, transcriptText } from "./helpers/mode-terminal";
 
 const usage = {
 	input: 1,
@@ -273,6 +273,27 @@ describe("mid-turn transcript rebuild keeps in-flight tool calls", () => {
 		expect(ctx.pendingTools.size).toBe(0);
 	});
 
+	it("waits for the last live sibling of a closed replay group, then releases it", async () => {
+		const { ctx, helpers, controller } = createFixture({ isStreaming: true });
+		const first = call("read", { path: "first.txt" }, "first");
+		const slow = call("read", { path: "slow.txt" }, "slow");
+		const next = call("grep", { pattern: "needle" }, "next");
+		helpers.renderSessionContext({
+			messages: [toolUseTurn([first, slow, next]), toolResult(first, "first result"), toolResult(next, "found")],
+		} as SessionContext);
+		const group = ctx.pendingTools.get(slow.id)!;
+		expect(isSettled(group.block.node)).toBe(false);
+		await controller.handleEvent({
+			type: "tool_execution_end",
+			toolCallId: slow.id,
+			toolName: slow.name,
+			result: { content: [{ type: "text", text: "late result" }] },
+			isError: false,
+		});
+		expect(group.group?.entries().find(entry => entry.id === slow.id)?.status).toBe("success");
+		expect(isSettled(group.block.node)).toBe(true);
+	});
+
 	it("restores read arguments when an assistant error leaves no pending component", () => {
 		const { ctx, helpers } = createFixture({ isStreaming: false });
 		const assistant: AssistantMessage = {
@@ -323,6 +344,7 @@ describe("InteractiveMode rebuild renders each tool call once", () => {
 	let authStorage: AuthStorage;
 	let modelRegistry: ModelRegistry;
 	let mode: InteractiveMode;
+	let terminal: ModeTerminal;
 	let session: AgentSession;
 	let tempDir: TempDir;
 	let settingsDir: TempDir;
@@ -347,6 +369,7 @@ describe("InteractiveMode rebuild renders each tool call once", () => {
 			settings: Settings.isolated(),
 			modelRegistry,
 		});
+		terminal = createModeTerminal();
 		mode = new InteractiveMode(
 			session,
 			"test",
@@ -354,12 +377,13 @@ describe("InteractiveMode rebuild renders each tool call once", () => {
 			undefined,
 			undefined,
 			undefined,
-			createModeTerminal().frame,
+			terminal.frame,
 		);
 	});
 
 	afterEach(async () => {
 		mode?.stop();
+		terminal.dispose();
 		vi.restoreAllMocks();
 		await session?.dispose();
 		tempDir?.removeSync();
@@ -445,6 +469,39 @@ describe("InteractiveMode rebuild renders each tool call once", () => {
 
 		expect(mode.pendingTools.get(task.id)).toBe(live);
 		expect(toolEntries()).toHaveLength(1);
+	});
+
+	it("publishes rows past completed read groups during /shake without waiting for agent_end", async () => {
+		cfgDisplaySmoothStreaming.override(session.settings, false);
+		await mode.init({ suppressWelcomeIntro: true });
+		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => true });
+		const calls = [
+			call("read", { path: "alpha.ts" }, "alpha"),
+			call("read", { path: "beta.ts" }, "beta"),
+			call("grep", { pattern: "needle" }, "search"),
+		];
+		const manager = session.sessionManager;
+		manager.appendMessage(toolUseTurn(calls));
+		for (const tool of calls) manager.appendMessage(toolResult(tool, "searchable content ".repeat(300)));
+		// The recent tail is protected from elision and taller than the viewport.
+		manager.appendMessage({ role: "user", content: "AFTER_READ_BATCH\n" + "tail ".repeat(5_000), timestamp: 4 });
+		await mode.handleShakeCommand("elide");
+		expect(
+			manager.getBranch().some(entry =>
+				entry.type === "message" && entry.message.role === "toolResult" && entry.message.prunedAt !== undefined,
+			),
+		).toBe(true);
+		mode.shell.host!.renderNow();
+		await terminal.settle();
+		expect(terminal.scrollback().join("\n")).toContain("AFTER_READ_BATCH");
+
+		// The next live reply must also scroll during the run, not just when agent_end flushes the transcript.
+		await mode.eventController.handleEvent({ type: "message_start", message: toolUseTurn([]) });
+		const continuation = Array.from({ length: 60 }, (_, index) => `Post-shake paragraph ${index}.`).join("\n\n");
+		await mode.eventController.syncAssistantMessage(toolUseTurn([{ type: "text", text: continuation }]));
+		mode.shell.host!.renderNow();
+		await terminal.settle();
+		expect(terminal.scrollback().join("\n")).toContain("Post-shake paragraph 0.");
 	});
 
 	it("keeps a shared read group attached while a sibling read is still in flight", () => {

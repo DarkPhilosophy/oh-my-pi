@@ -160,6 +160,19 @@ describe("composer completion sources", () => {
 		expect(offers(composer.node, "switch")).toBe(false);
 	});
 
+	test("inline slash skills respect the popup setting after prose", async () => {
+		const { composer } = commandComposer([{ name: "skill:brainstorming", description: "Design" }]);
+		type(composer, "s /");
+		await offered(composer, "skill:brainstorming");
+		const rows = (commands: boolean, suggestions: boolean) => {
+			composer.setPopupSettings({ commands, suggestions, contextual: false, referenceStyle: "compact", fill: false });
+			return popupRows(composer, 80);
+		};
+		const inline = rows(false, false);
+		expect(rows(true, false)).toHaveLength(inline.length + 2);
+		expect(rows(false, true)).toHaveLength(inline.length + 2);
+	});
+
 	test("opens the collapsed skill namespace only for a stronger bare-name or segment match", async () => {
 		const provider = new PromptActionAutocompleteProvider(
 			[

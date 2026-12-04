@@ -460,18 +460,21 @@ export class UiHelpers {
 		// When each replayed call began running: with its result's time it dates the card's run, as live.
 		const toolStarts = toolExecutionStartTimes(ctx.viewSession.sessionManager.getEntries());
 		let readGroup: PendingTool | null = null;
+		const deferredReadGroups = new Set<PendingTool>();
 		const sealReadGroup = (): void => {
 			const group = readGroup;
 			readGroup = null;
 			if (!group) return;
 			// A replayed live group no longer admits new calls, but still owns its pending ids.
-			// The controller seals it when the last one leaves the map.
+			// Its remaining results can arrive later in this replay or via the live controller.
 			if (
 				ctx.eventController &&
 				ctx.viewSession.isStreaming &&
 				group.group?.entries().some(entry => ctx.pendingTools.get(entry.id) === group)
-			)
+			) {
+				deferredReadGroups.add(group);
 				return;
+			}
 			group.seal();
 		};
 		const ensureReadGroup = (): PendingTool => {
@@ -876,6 +879,12 @@ export class UiHelpers {
 		// The trailing read run has no following break to close it; seal so the
 		// rebuilt group can retire as history even with a never-persisted result.
 		sealReadGroup();
+		// Results replayed after a group closed do not emit tool_execution_end. Only
+		// groups still waiting for a live sibling may hold back terminal scrollback.
+		if (deferredReadGroups.size) {
+			for (const pending of ctx.pendingTools.values()) deferredReadGroups.delete(pending);
+			for (const group of deferredReadGroups) group.seal();
+		}
 		// A trailing waiting poll is final history on rebuild.
 		resolveWaitingPoll();
 		// A trailing todo snapshot may still be replaced: when the rebuild runs
