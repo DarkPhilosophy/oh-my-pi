@@ -14,6 +14,7 @@ import {
 	initTerminalTitleState,
 	setExtensionTerminalTitle,
 	setSessionTerminalTitle,
+	setTerminalTitlePrefix,
 	setTerminalTitlePullRequest,
 	setTerminalTitleSpinnerStyle,
 	setTerminalTitle,
@@ -607,15 +608,18 @@ describe("terminal title runtime", () => {
 
 		firstController.setSessionTitle("first");
 		secondController.setSessionTitle("second");
+		firstController.setPrefix("\u001b🔵\u0007");
+		expect(first.at(-1)).toBe("🔵 π > first");
 		first.length = 0;
 		second.length = 0;
 
 		firstController.setState("working");
-		expect(first.at(-1)).toMatch(/^π [\u2800-\u28ff] first$/);
+		expect(first.at(-1)).toMatch(/^🔵 π [\u2800-\u28ff] first$/);
 		expect(second).toEqual([]);
 
 		secondController.setState("attention");
 		expect(second).toEqual(["π ! second"]);
+		firstController.dispose();
 		secondController.dispose();
 	});
 
@@ -788,6 +792,23 @@ describe("terminal title runtime", () => {
 			resetEmitted();
 			vi.advanceTimersByTime(400);
 			expect(emittedTitles()).toEqual([]);
+		});
+	});
+
+	it("keeps the title prefix, stripped of control characters, on the static title written after the native path fails on Windows (#20839)", () => {
+		withPlatform("win32", () => {
+			// BEL/ESC in the prefix would end the raw OSC title early and inject sequences.
+			setTerminalTitlePrefix("\u001b🔵\u0007");
+			try {
+				setSessionTerminalTitle("windows-project");
+				setTerminalTitleState("working");
+				resetEmitted();
+				native.succeeds = false;
+				setSessionTerminalTitle("windows-project-2");
+				expect(emittedTitles().at(-1)).toBe("🔵 π : windows-project-2");
+			} finally {
+				setTerminalTitlePrefix("");
+			}
 		});
 	});
 

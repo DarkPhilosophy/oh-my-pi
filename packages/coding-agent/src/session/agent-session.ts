@@ -88,6 +88,7 @@ import { type Effort, SERVICE_TIER_UNAVAILABLE_FEATURE, serviceTierFamily, strea
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
 import { clearAnthropicFastModeFallback } from "@oh-my-pi/pi-ai/providers/anthropic-state";
+import { noteClaudeCacheActivity } from "@oh-my-pi/pi-ai/providers/anthropic-cache-keepalive";
 import { prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-prewarm";
 import { resetOpenAICodexHistoryAfterCompaction } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
@@ -208,8 +209,10 @@ import { renderSkillDescriptions } from "../extensibility/skill-descriptions";
 import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
 import {
 	type BuiltSkillPromptMessage,
+	isSkillListed,
 	loadSkillPrompt,
 	parseSkillInvocation,
+	readonlySkillCopy,
 	renderSkillPromptMessage,
 	splitSkillDraft,
 	type Skill,
@@ -262,7 +265,7 @@ import titleForkPrompt from "../prompts/system/title-fork.md" with { type: "text
 import skillfulNoticePrompt from "../prompts/system/skillful-notice.md" with { type: "text" };
 import vibeModeActivePrompt from "../prompts/system/vibe-mode-active.md" with { type: "text" };
 import { obfuscateProviderContext, obfuscateToolArguments } from "../secrets/message-transform";
-import { obfuscateProviderError, obfuscateProviderStream } from "../secrets/provider-stream";
+import { obfuscateProviderError, obfuscateProviderStream, obfuscateRawSseEvent } from "../secrets/provider-stream";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { stripPendingSecretPlaceholderSuffix } from "../secrets/placeholder";
 import { SessionSecrets } from "../secrets/session-secrets";
@@ -2886,7 +2889,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			thinkingLevel: () => this.thinkingLevel,
 			configuredThinkingLevel: () => this.configuredThinkingLevel(),
 			setThinkingLevel: level => this.#models.setThinkingLevel(level),
-			thinkingLevelCeiling: () => this.#models.thinkingLevelCeiling,
+			thinkingLevelCeiling: model => this.#models.thinkingLevelCeilingFor(model),
 			modelFallbackDisabled: () => this.#disableModelFallback,
 			isDisposed: () => this.#isDisposed,
 			isStreaming: () => this.isStreaming,
@@ -3007,28 +3010,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const configuredOnResponse = config.onResponse;
 		this.#onResponse = configuredOnResponse
 			? async (response, model, signal) => {
-					if (!this.#obfuscator?.obfuscates()) this.rawSseDebugBuffer.recordResponse(response, model);
+					this.rawSseDebugBuffer.recordResponse(response, model);
 					this.#stats.ingestProviderUsageHeaders(response, model);
 					await this.#maybeRefreshLazyLocalContext(response, model);
 					await configuredOnResponse(response, model, signal);
 				}
 			: (response, model) => {
-					if (!this.#obfuscator?.obfuscates()) this.rawSseDebugBuffer.recordResponse(response, model);
+					this.rawSseDebugBuffer.recordResponse(response, model);
 					this.#stats.ingestProviderUsageHeaders(response, model);
 					// Returns void (no allocation) unless a one-time lazy-model
 					// refresh is actually due, preserving the sync fast path.
 					return this.#maybeRefreshLazyLocalContext(response, model);
 				};
 		const configuredOnSseEvent = config.onSseEvent;
-		this.#onSseEvent = configuredOnSseEvent
-			? (event, model) => {
-					if (this.#obfuscator?.obfuscates()) return;
-					this.rawSseDebugBuffer.recordEvent(event, model);
-					configuredOnSseEvent(event, model);
-				}
-			: (event, model) => {
-					if (!this.#obfuscator?.obfuscates()) this.rawSseDebugBuffer.recordEvent(event, model);
-				};
+		// Frames are captured masked while secrets are obfuscated: the diagnostics
+		// stay usable and only redacted text reaches the buffer or the hook.
+		this.#onSseEvent = (event, model) => {
+			const obfuscator = this.#obfuscator;
+			const shown = obfuscator?.obfuscates() ? obfuscateRawSseEvent(obfuscator, event) : event;
+			this.rawSseDebugBuffer.recordEvent(shown, model);
+			configuredOnSseEvent?.(shown, model);
+		};
 		this.agent.setProviderResponseInterceptor(this.#onResponse);
 		this.agent.setRawSseEventInterceptor(this.#onSseEvent);
 		this.agent.setOnTurnEnd(async (messages, signal, context) => {
@@ -7527,7 +7529,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Set agent.sessionId from the session manager and install a dynamic
 	 * metadata resolver so every Anthropic API request carries
 	 * `metadata.user_id` shaped like real Claude Code's `getAPIMetadata` output:
-	 * `{ session_id, account_uuid, device_id }`. `account_uuid` is included only
+	 * `{ device_id, account_uuid, session_id }`. `account_uuid` is included only
 	 * when an Anthropic OAuth credential with a known account UUID is loaded;
 	 * `device_id` is derived from both the persistent omp install id and that
 	 * account UUID. Resolving live keeps the value in sync with auth-state changes
@@ -8181,7 +8183,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// force a rewind onto the pre-reset transcript on the next turn (mirrors
 		// newSession()).
 		this.#clearCheckpointRuntimeState();
-		this.#clearSessionScopedToolState();
+		// The session id survives an in-place reset, so extension skill hides do too.
+		this.#clearSessionScopedToolState({ sameSession: true });
 
 		// Rotate provider-side session state so a provider that keeps conversation
 		// history server-side starts a brand-new exchange rather than resuming the
@@ -8565,6 +8568,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	prewarmModelConnection(): void {
 		const model = this.model;
 		if (!model || this.#isDisposed || this.isStreaming) return;
+		// The user is active: a live cache-keepalive record keeps renewing.
+		const sessionId = this.agent.sessionId;
+		if (sessionId) noteClaudeCacheActivity(sessionId);
 		void prewarmModelConnection(model);
 	}
 
@@ -9558,12 +9564,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Drop mutable tool decisions and directives owned by the previous logical session. */
-	#clearSessionScopedToolState(): void {
+	#clearSessionScopedToolState(options?: { readonly sameSession?: boolean }): void {
 		this.agent.clearDeferredToolDirectives();
 		this.#toolChoiceQueue.clear();
 		this.#tools.clearAcpPermissionDecisions();
 		this.#tools.resetAnnouncedMounts();
 		this.#tools.clearEvalPreludeCalls();
+		// Extension skill hides belong to the session id: a reload of the same session keeps them.
+		if (options?.sameSession !== true) this.#tools.clearHiddenSkills();
 		// A `/new`, session switch, or tree navigation reuses tool-call ids, so a
 		// still-cached background-task snapshot from the old conversation must not
 		// survive to be replayed by a focus rebuild in the reset session (#10447).
@@ -11340,6 +11348,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return this.#extensionRunner.createCommandContext();
 		}
 
+		// Frozen copies, as the extension runner hands out: extensions never edit the records `skill://` resolves.
+		const getSkills = () => this.skills.map(readonlySkillCopy);
 		return {
 			ui: noOpUIContext,
 			mode: "print",
@@ -11407,6 +11417,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.reload();
 			},
 			getSystemPrompt: () => this.systemPrompt,
+			get skills() {
+				return getSkills();
+			},
+			hideSkill: name => this.setSkillHidden(name, true),
+			unhideSkill: name => this.setSkillHidden(name, false),
 			runEphemeralTurn: args => this.runEphemeralTurn(args),
 			// The SDK always builds a runner (which receives the annotations factory); this runner-less
 			// context only exists for directly constructed sessions, which have no `/annotate` wiring.
@@ -13213,6 +13228,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#tools.promptSkills;
 	}
 
+	/** Skill names extensions hid from the `<skills>` listing and skill notices; still loadable. */
+	get hiddenSkillNames(): ReadonlySet<string> {
+		return this.#tools.hiddenSkillNames;
+	}
+
+	/** Hide (`hidden`) or show skill `name` in the listing, for this session only (`ctx.hideSkill`). */
+	setSkillHidden(name: string, hidden: boolean): Promise<void> {
+		return this.#tools.setSkillHidden(name, hidden);
+	}
+
 	/**
 	 * Load a user-invoked skill and authorize model tags in its arguments. A stale skill (its plugin
 	 * install was replaced or deleted) is read from this session's rediscovered same-named skill.
@@ -14899,7 +14924,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// which the model can still reach a reader.
 			const hasSkillReader = this.getEnabledToolNames().some(name => toolReadsSkillUris(this.getToolByName(name)));
 			const renderedSkills = renderSkillDescriptions(
-				hasSkillReader ? this.skills.filter(skill => skill.hide !== true) : [],
+				hasSkillReader ? this.skills.filter(skill => isSkillListed(skill, this.hiddenSkillNames)) : [],
 			);
 			// Hidden-only sessions have no catalog rows, but the notice template
 			// still carries the `skill://<name>` syntax the model needs: hidden
@@ -16378,7 +16403,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The switch has committed: a rolled-back one must not write the target's journal.
 			this.#persistRebuiltEvalStateContext(this.agent.state.messages);
 			if (switchingToDifferentSession || didReloadConversationChange) {
-				this.#clearSessionScopedToolState();
+				this.#clearSessionScopedToolState({ sameSession: !switchingToDifferentSession });
 				this.#prunedTerminalFailure = undefined;
 			}
 			this.#reconnectToAgent();
@@ -17547,6 +17572,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const provider = this.model?.provider;
 		if (!provider || this.isStreaming) return false;
 		return this.#modelRegistry.authStorage.sessions.pin(provider, this.sessionId, credentialId);
+	}
+
+	/**
+	 * Drop this session's explicit OAuth account pin for the current model provider,
+	 * so the next request re-ranks the provider's accounts. Automatic warm-cache
+	 * affinity is left alone. Returns false while streaming or when no account is pinned.
+	 */
+	unpinCurrentProviderOAuthAccount(): boolean {
+		const provider = this.model?.provider;
+		if (!provider || this.isStreaming) return false;
+		const sessions = this.#modelRegistry.authStorage.sessions;
+		// Seams without the read-only sticky view cannot tell a pin from warm affinity; release whatever is held.
+		if (sessions.sticky && sessions.sticky(provider, this.sessionId)?.explicit !== true) return false;
+		return sessions.release(provider, this.sessionId);
 	}
 
 	/**

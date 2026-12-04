@@ -16,6 +16,7 @@ import type { TspSpan, TspTableColumn, TspText, TspTone } from "@oh-my-pi/pi-wir
 import { sanitizeDisplayLine } from "../../../extensibility/inventory/display-text";
 import { formatAiuCredits } from "../../../session/aiu-billing";
 import {
+	bindExhaustedUsageWindows,
 	collapseSharedUsageReports,
 	formatLimitTitle,
 	summarizeUsageResetCredits,
@@ -631,7 +632,9 @@ const LIMIT_COLUMNS: TspTableColumn[] = [
 function DetailReport(props: { readonly model: UsageDashboardModel; readonly card: ProviderCard }): JSXNode {
 	const { model, card } = props;
 	const nowMs = model.nowMs;
-	const reports = model.data.reports.filter(report => report.provider === card.provider);
+	const reports = bindExhaustedUsageWindows(
+		collapseSharedUsageReports(model.data.reports.filter(report => report.provider === card.provider)),
+	);
 	const unavailable = card.unavailableAccounts;
 	const facts: { k: TspText; v: TspText }[] = [];
 	const notes = [...new Set(reports.flatMap(report => report.notes ?? []))];
@@ -669,7 +672,7 @@ function DetailReport(props: { readonly model: UsageDashboardModel; readonly car
 	}
 	const buckets = new Map<string, { label: string; window?: string; rows: Record<string, TspText>[] }>();
 	const limitNotes = new Set<string>();
-	for (const [index, report] of collapseSharedUsageReports(reports).entries()) {
+	for (const [index, report] of reports.entries()) {
 		for (const limit of report.limits) {
 			const source = formatLimitTitle(limit);
 			const label = sanitizeDisplayLine(model.displayText(source));

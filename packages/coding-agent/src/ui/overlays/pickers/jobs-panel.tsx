@@ -47,12 +47,13 @@ import { shortenEmbeddedPaths } from "../../../utils/render-utils";
 import { applyShellVizAction, shellVizEventAction } from "../../apps/shell-visualizer/model";
 import type { JobWidgetView } from "../../../tools/details/job-widget";
 import { ShellSteps, type ShellStepView, type ShellStream } from "../../../tools/shell-steps";
-import { defaultShellVizPreferences, isShellVizNode, readShellPresentation, shellVisualization } from "../../../tools/shell-viz";
+import { defaultShellVizPreferences, isShellVizNode } from "../../../tools/shell-viz";
 import { sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
 import { buildJobTree, type JobTreeAgent, type JobTreeRow, jobTreeGuide } from "../../../modes/view-model/overlays/job-tree";
 import "../../styles/pickers/jobs";
 import type { JobsSheetTerm, JobsTermDetail, JobsTermRow } from "../../styles/pickers/jobs";
 import { JobWidget } from "../../tools/jobs/widget";
+import { presentShellTrace } from "../../tools/shell-viz";
 import { stableKey } from "./format";
 import type { SheetAttributes } from "../sheet";
 import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
@@ -352,7 +353,9 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 			return undefined;
 		const job = selectedJob();
 		const trace = detail()?.trace;
-		return job && trace ? stepPresentation(trace, stepsFor(job.id).preferences()) : undefined;
+		return job && trace
+			? (presentShellTrace(trace, stepsFor(job.id).preferences(), job.status === "running") ?? undefined)
+			: undefined;
 	});
 	const shown = computed((): ShellStepView | undefined => {
 		outputVersion();
@@ -489,12 +492,6 @@ function jobFacts(job: JobsPanelJob, detail: JobsPanelDetail | undefined): TspKv
 		});
 	if (detail?.artifactId) items.push({ k: "Full output", v: [{ t: spillUrl(detail.artifactId), s: "mono" }] });
 	return items;
-}
-
-/** Traces already carry their native visualization owner or its cached restored form. */
-function stepPresentation(trace: ShellTrace, preferences: ShellVizPreferences): ShellVizPresentation | undefined {
-	const visualization = shellVisualization(trace);
-	return visualization ? readShellPresentation(visualization, preferences, trace) : undefined;
 }
 
 function visibleWidget(detail: JobsPanelDetail | undefined): JobWidgetView | undefined {

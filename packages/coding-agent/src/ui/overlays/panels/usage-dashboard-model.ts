@@ -25,6 +25,7 @@ import {
 import { formatProviderName } from "../../../modes/view-model/chrome/format";
 import { formatRemainingOnlyTotal, isUsedOnlyAbsoluteAmount } from "../../../slash-commands/helpers/usage-amounts";
 import {
+	bindExhaustedUsageWindows,
 	collapseSharedUsageReports,
 	formatLimitTitle,
 	summarizeUsageResetCredits,
@@ -363,7 +364,7 @@ function buildProviderCards(
 		const qualifier = section.label && formatAccountQualifier(section.label, options.maskOrganizationNames);
 		const missing = section.missing.map(account => mask.account(formatUnavailableAccountLabel(account)));
 		const buckets = new Map<string, { label: string; limits: UsageLimit[] }>();
-		for (const report of providerReports) {
+		for (const report of bindExhaustedUsageWindows(providerReports)) {
 			for (const limit of report.limits) {
 				const source = formatLimitTitle(limit);
 				const key = bucketKey(source, limit);

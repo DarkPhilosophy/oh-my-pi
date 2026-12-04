@@ -114,6 +114,8 @@ const contextActions = (overrides: Partial<ExtensionContextActions> = {}): Exten
 	getContextUsage: () => undefined,
 	compact: async () => { },
 	getSystemPrompt: () => [],
+	getSkills: () => [],
+	setSkillHidden: async () => {},
 	...overrides,
 });
 

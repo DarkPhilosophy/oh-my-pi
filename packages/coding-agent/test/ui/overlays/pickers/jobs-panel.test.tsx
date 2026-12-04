@@ -12,6 +12,7 @@ import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { isShellTrace } from "@oh-my-pi/pi-wire";
 import type { ShellStream } from "../../../../src/tools/shell-steps";
+import { attachShellTrace } from "../../../../src/tools/shell-viz";
 import { nativeShell } from "../../../helpers/native-shell";
 import {
 	type JobsPanelDetail,
@@ -446,6 +447,7 @@ test("follows, pins and releases actual native job output sources without reread
 	await new Shell().run({ command: job.label, trace: run });
 	const trace: unknown = JSON.parse(run.snapshot());
 	if (!isShellTrace(trace)) throw new Error("The shell returned an invalid trace");
+	attachShellTrace(trace, run);
 	const redirectOffset = job.label.indexOf("/dev/null");
 	const units = trace.units.flatMap((unit, u) => unit.nodes.map((node, n) => ({ node, u, n })));
 	const redirect = units.find(({ node }) => node.k === "word" && node.lo === redirectOffset);
