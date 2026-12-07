@@ -2,6 +2,83 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `relocateDemotedReasoning` to `StreamOptions`: after a switch to Claude, structured notes from other models' reasoning move into their turns' tool results instead of being left out
+
+### Changed
+
+- Tool-call validation errors for a missing or unknown argument now list the tool's expected parameters, marking which are required ([#21988](https://github.com/can1357/oh-my-pi/pull/21988) by [@abilliontokens](https://github.com/abilliontokens))
+
+### Fixed
+
+- Repaired tool calls where a GLM-style model dropped the `<arg_key>` opener of a following argument, so that argument no longer ends up inside the previous one ([#22066](https://github.com/can1357/oh-my-pi/pull/22066) by [@abilliontokens](https://github.com/abilliontokens))
+- Wrapped tool results as JSON objects for OpenRouter Gemini models so surrounding tool-output text is parsed instead of dropped
+- Switching from another model to Claude now leaves the earlier model's reasoning out instead of replaying it as assistant text, preventing `Refusal (reasoning_extraction)` errors
+- Strip HTML error-page boilerplate from non-JSON Google, OpenAI, and Anthropic HTTP errors and retry transient Cloudflare `520`–`524`, pre-output Gemini `MALFORMED_RESPONSE`, and `ECONNRESET` failures in Google streams ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield))
+
+## [19.4.8] - 2026-12-07
+
+### Added
+
+- Native judgments expose `gatewayRoute`, the provider and model that Bifrost reports actually serving the request ([#21542](https://github.com/can1357/oh-my-pi/pull/21542) by [@Xytronix](https://github.com/Xytronix)).
+
+### Fixed
+
+- Antigravity CLI preserves live conversations when older images are omitted to fit the provider’s image budget and reclaims idle processes to prevent runaway memory usage. Idle conversations resume on the next turn ([#21940](https://github.com/can1357/oh-my-pi/pull/21940) by [@y0usaf](https://github.com/y0usaf), [#21757](https://github.com/can1357/oh-my-pi/issues/21757), [#21784](https://github.com/can1357/oh-my-pi/pull/21784) by [@koeria](https://github.com/koeria)).
+- Switching from Cursor Agent to Claude no longer sends unsigned reasoning blocks or exposes them as assistant text ([#21933](https://github.com/can1357/oh-my-pi/issues/21933), [#21936](https://github.com/can1357/oh-my-pi/pull/21936) by [@ElNeMeR70](https://github.com/ElNeMeR70)).
+- Judgment requests and answers now preserve question IDs such as `__proto__` ([#21502](https://github.com/can1357/oh-my-pi/pull/21502) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- Codex and OpenAI Responses now report cache-write token counts correctly when providers report them only by cache lifetime ([#20952](https://github.com/can1357/oh-my-pi/issues/20952), [#20955](https://github.com/can1357/oh-my-pi/pull/20955) by [@koeria](https://github.com/koeria)).
+- OpenAI-compatible Chat Completions now show tool arguments as they stream, so tool cards update immediately and subagents can start sooner ([#17551](https://github.com/can1357/oh-my-pi/issues/17551), [#19960](https://github.com/can1357/oh-my-pi/pull/19960) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- Claude usage polling checks each account once per cycle regardless of API URL format. When the endpoint returns a rate limit, all accounts and sessions using it honor the server’s `Retry-After` delay ([#16950](https://github.com/can1357/oh-my-pi/issues/16950)).
+- Kiro GPT models now accept requests with reasoning effort without returning a schema validation error ([#21332](https://github.com/can1357/oh-my-pi/issues/21332)).
+- Sessions on usage-ranked providers keep their API key until it hits a usage limit or fails authentication, and subagents start with their parent’s key. Anthropic also re-ranks keys after an hour of inactivity ([#12034](https://github.com/can1357/oh-my-pi/issues/12034), [#19974](https://github.com/can1357/oh-my-pi/pull/19974) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- GitHub Copilot’s Gemini models now retain reasoning context across tool calls ([#19989](https://github.com/can1357/oh-my-pi/pull/19989) by [@ashtacore](https://github.com/ashtacore)).
+- Responses requests through Bedrock gateways now recover when the gateway rejects encrypted reasoning from a different account or provider ([#21372](https://github.com/can1357/oh-my-pi/pull/21372) by [@nick-maderight](https://github.com/nick-maderight)).
+- `auth.accountPolicies[].reservePct` now applies to Extra Usage on usage-billed Anthropic Enterprise and Team seats. Sessions switch to another account when the reserve is reached and skip accounts with no Extra Usage remaining ([#21384](https://github.com/can1357/oh-my-pi/pull/21384) by [@thiefjim](https://github.com/thiefjim)).
+- Amazon Ergo on Bedrock now displays reasoning summaries as thinking and preserves reasoning context for later turns ([#21439](https://github.com/can1357/oh-my-pi/pull/21439) by [@Giardi77](https://github.com/Giardi77)).
+- With an updated auth broker, a failed OAuth refresh no longer disables an account whose credentials another session has already rotated. Older brokers still exhibit the previous behavior ([#21428](https://github.com/can1357/oh-my-pi/pull/21428) by [@H4vC](https://github.com/H4vC)).
+
+## [19.4.7] - 2026-12-06
+
+### Fixed
+
+- Fixed Mistral's `model_length` finish reason surfacing as a provider error instead of a length stop ([#18486](https://github.com/can1357/oh-my-pi/pull/18486) by [@its-benjamin](https://github.com/its-benjamin))
+- Fixed tool calls whose arguments were one complete JSON object followed by stray closing braces or brackets (e.g. `{"a":1}}`) being rejected as unparseable ([#16644](https://github.com/can1357/oh-my-pi/pull/16644) by [@Komzpa](https://github.com/Komzpa))
+- GitHub Copilot Chat Completions replies now record their server-reported AI credits, and a finished Gemini reply that arrives without its billing frame counts as unknown spend ([#21875](https://github.com/can1357/oh-my-pi/issues/21875), [#21944](https://github.com/can1357/oh-my-pi/pull/21944) by [@Bensonluo](https://github.com/Bensonluo))
+- Fixed a deterministic 5xx chat-template failure ("got multiple values for keyword argument 'reasoning_effort'") exhausting the whole retry budget; the request now falls back to top-level `reasoning_effort` on the first failure ([#21672](https://github.com/can1357/oh-my-pi/issues/21672))
+- Fixed `omitThinking` not hiding thinking for Cursor models; Kimi K3 keeps its thinking because its history is rebuilt from it ([#21999](https://github.com/can1357/oh-my-pi/issues/21999), [#22002](https://github.com/can1357/oh-my-pi/pull/22002) by [@Orbsynated](https://github.com/Orbsynated))
+
+## [19.4.6] - 2026-12-06
+
+### Fixed
+
+- Fixed `SqliteAuthCredentialStore.unlock()` and `rekey()` holding the database write lock while waiting on the OS credential vault, which a pending keyring prompt could stretch indefinitely ([#21953](https://github.com/can1357/oh-my-pi/issues/21953))
+
+## [19.4.5] - 2026-12-05
+
+### Added
+
+- Added `AuthStorage.usage.setRefreshInterval()`: sets how long fetched usage reports stay fresh, or turns background usage polling off with `null` ([#21208](https://github.com/can1357/oh-my-pi/issues/21208), [#20812](https://github.com/can1357/oh-my-pi/issues/20812))
+- Added version exchange between auth-broker clients and the broker: clients log a warning when the broker runs a different omp version, and the broker logs each client's version and records it per client ([#19592](https://github.com/can1357/oh-my-pi/pull/19592) by [@will-bogusz](https://github.com/will-bogusz))
+
+### Fixed
+
+- Fixed account selection skipping a Claude or Codex account after a saved reset was spent on it when the follow-up usage refresh failed: the pre-reset quota no longer gates the recovered account ([#21839](https://github.com/can1357/oh-my-pi/issues/21839))
+
+## [19.4.4] - 2026-12-04
+
+### Changed
+
+- OpenCode Zen's free-tier error now uses its new name, OpenCode Console
+
+### Fixed
+
+- Fixed requests through OpenAI-compatible relays that crash with HTTP 500 on reasoning fields: the thinking probe now settles on plain requests when only the plain check succeeds ([#21656](https://github.com/can1357/oh-my-pi/issues/21656))
+- Classify `EPROTO` and TLS handshake failures as transient transport errors so provider streams and OAuth refreshes retry instead of failing immediately ([#21689](https://github.com/can1357/oh-my-pi/pull/21689) by [@adao-max](https://github.com/adao-max)).
+- `/login openai-codex` no longer fails when port 1455 is in use: it binds the second callback port OpenAI registers for this client, 1457, the same fallback the Codex CLI uses. `auth-broker login --via` stays on the one port it tunnels. Auth rules declare such a port with `fallback-port` on `callback` ([#21434](https://github.com/can1357/oh-my-pi/pull/21434) by [@Xytronix](https://github.com/Xytronix))
+- Claude Code-mode requests to a custom Anthropic `baseUrl` no longer send the top-level `diagnostics` field that strict gateways reject with 400 "Extra inputs are not permitted" ([#21756](https://github.com/can1357/oh-my-pi/issues/21756))
+
 ## [19.4.3] - 2026-12-04
 
 ### Added
@@ -7158,3 +7235,4 @@ Older entries are archived in [packages/ai/CHANGELOG.md@02eb912b7688](https://gi
 Older entries are archived in [packages/ai/CHANGELOG.md@b5ba01c350b4](https://github.com/can1357/oh-my-pi/blob/b5ba01c350b4afcc8538c9021ba53f931a91a263/packages/ai/CHANGELOG.md).
 Older entries are archived in [packages/ai/CHANGELOG.md@6160f427fd5b](https://github.com/can1357/oh-my-pi/blob/6160f427fd5b981f564bc74bd2e20f27e9dca78f/packages/ai/CHANGELOG.md).
 Older entries are archived in [packages/ai/CHANGELOG.md@40201ec6ad06](https://github.com/can1357/oh-my-pi/blob/40201ec6ad06835ab87797a1d00203aed60c8549/packages/ai/CHANGELOG.md).
+Older entries are archived in [packages/ai/CHANGELOG.md@18b6e96cb664](https://github.com/can1357/oh-my-pi/blob/18b6e96cb664018b3154b5176f04bfa0740a36e3/packages/ai/CHANGELOG.md).

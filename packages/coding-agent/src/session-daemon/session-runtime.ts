@@ -8,7 +8,7 @@ import { createProjectDirScope, getActiveProfile } from "@oh-my-pi/pi-utils/dirs
 import { reset as resetCapabilities } from "../capability";
 import { cfgAdvisorEnabled } from "../advisor/settings";
 import { cfgEnabledModels } from "../config/model-settings";
-import { cfgColorBlindMode, cfgSymbolPreset, cfgThemeDark, cfgThemeLight } from "../modes/settings";
+import { cfgColorBlindMode, cfgContinueShortcuts, cfgSymbolPreset, cfgThemeDark, cfgThemeLight } from "../modes/settings";
 import { cfgHideThinkingBlock } from "../session/settings";
 import { cfgToolsApprovalMode } from "../tools/settings";
 import { type Args, parseArgs } from "../cli/args";
@@ -244,6 +244,7 @@ function sessionState(
 	const mcpManager = result?.mcpManager;
 	return {
 		goal: session.getGoalModeState?.() ?? null,
+		continueShortcuts: result?.session.settings ? [...cfgContinueShortcuts.get(result.session.settings)] : [],
 		model: session.model,
 		thinkingLevel: session.thinkingLevel,
 		isStreaming: session.isStreaming ?? false,

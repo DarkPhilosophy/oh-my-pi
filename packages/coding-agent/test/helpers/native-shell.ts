@@ -36,13 +36,14 @@ export interface NativePage {
 export interface NativeShellOptions extends Pick<FakeTernOptions, "features" | "kinds"> {
 	/** Negotiate the same native protocol over a Herdr-style relay instead of direct terminal identity. */
 	readonly relay?: boolean;
+	readonly cols?: number;
 	/** Starts the shell on the Tern stream (default: `shell.start` in the `omp.session` role). */
 	readonly start?: (driver: TerminalDriverOptions) => Promise<void>;
 }
 
 /** Start the app's shell on a byte stream with a Tern peer and inspect its negotiated native document. */
 export async function nativeShell(shell = new Shell(), { relay, start, ...peer }: NativeShellOptions = {}) {
-	const tern = new FakeTern({ features: ["aside", "settle"], ...peer, autoAck: false });
+	const tern = new FakeTern({ ...peer, features: ["aside", "settle", ...(peer.features ?? [])], autoAck: false });
 	const term = memoryTerminal({
 		columns: tern.columns,
 		rows: tern.rows,
@@ -153,13 +154,22 @@ export async function nativeShell(shell = new Shell(), { relay, start, ...peer }
 		/** The classic projection's actual terminal writes (also contains native APC messages). */
 		output: term.output,
 		send,
-		/** Only a click actually advertised by the rendered control can be dispatched. */
-		click(kind: string, key: string) {
+		/** Program stylesheets the peer received (`s`), by name, the last of each. */
+		stylesheets(): Map<string, string> {
+			flush();
+			const sheets = tern.sent("s") as { name: string; css: string }[];
+			return new Map(sheets.map(sheet => [sheet.name, sheet.css]));
+		},
+		/**
+		 * Only a click actually advertised by the rendered control can be dispatched. Like Tern, `select` and
+		 * `activate` arrive as events of their own, not `action` events.
+		 */
+		click(kind: string, key: string, trigger: "click" | "dblclick" = "click") {
 			const { id, p } = node(kind, key);
-			const actions = p.actions;
-			if (!actions || typeof actions !== "object" || !("click" in actions) || typeof actions.click !== "string")
-				throw new Error(`${id} has no click action`);
-			send({ ev: "action", sf, id, act: actions.click });
+			const act = (p.actions as Record<string, unknown> | undefined)?.[trigger];
+			if (typeof act !== "string") throw new Error(`${id} has no ${trigger} action`);
+			if (act === "select" || act === "activate") send({ ev: act, sf, id, item: "" });
+			else send({ ev: "action", sf, id, act });
 		},
 		type(text: string) {
 			term.feed(text);

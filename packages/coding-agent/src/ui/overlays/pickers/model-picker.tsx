@@ -25,14 +25,12 @@ import {
 	type ModelBrowserItem,
 	type ModelBrowserRegistry,
 	type ModelBrowserSource,
-	measuredPerf,
 	providerMark,
 	type SessionModelScope,
 	sessionModelScopeWork,
 	thinkingDotToken,
-	tieredPerf,
 } from "../../../modes/view-model/overlays/model-browser";
-import { frontierModels, frontierPointIds, frontierPoints } from "../../../modes/view-model/overlays/model-frontier";
+import { frontierChart as buildFrontierChart } from "../../../modes/view-model/overlays/model-frontier";
 import {
 	type ModelPickerCallbacks,
 	type ModelPickerOptions,
@@ -428,24 +426,12 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 	};
 
 	// The frontier card follows the rail's scope and the catalog, never the query or the highlight.
-	const frontier = computed(() => {
+	const frontierChart = computed(() => {
 		const all = modelItems();
 		const active = scope();
 		const provider = active.slice(PROVIDER_SCOPE.length);
 		const scoped = active === ALL_SCOPE ? all : all.filter(item => item.provider === provider);
-		const perf = source.modelPerf;
-		const tiers = tieredPerf(perf);
-		return frontierModels(scoped.length > 0 ? scoped : all, {
-			providerOrder: source.modelProviderOrder,
-			speedOf: item =>
-				measuredPerf(perf, item, source.serviceTierFor?.(item.model), tiers)?.perf.tps ??
-				item.model.tps ??
-				undefined,
-		});
-	});
-	const frontierChart = computed(() => {
-		const models = frontier();
-		return { points: frontierPoints(models), pointIds: frontierPointIds(models) };
+		return buildFrontierChart(scoped.length > 0 ? scoped : all, source, browser.roles);
 	});
 
 	const current = (): string | undefined =>
@@ -603,23 +589,28 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 				props.inlineCaret || roleMode()
 					? null
 					: [
-						<text key="frontier-head" text="Frontier" role="omp.picker.title" />,
-						<chart
-							key="frontier"
-							kind="scatter"
-							frontier="up-left"
-							xLog
-							xUnit="$"
-							xLabel="$/M"
-							yLabel="Int"
-							points={() => frontierChart().points}
-							selected={() => {
-								const row = rows().selected;
-								return row ? frontierChart().pointIds.get(row) : undefined;
-							}}
-							onSelect={id => void browser.routePickerItem(id, false)}
-						/>,
-					]
+							<text key="frontier-head" text="Frontier" role="omp.picker.title" />,
+							<chart
+								key="frontier"
+								kind="scatter"
+								frontier="up-left"
+								xLog
+								xUnit="$"
+								xLabel="$/M"
+								yLabel="Int"
+								points={() => frontierChart().points}
+								selected={() => {
+									const row = rows().selected;
+									return row ? frontierChart().pointIds.get(row) : undefined;
+								}}
+								// The first of the point's model's routes the list shows (the query may hide some).
+								onSelect={id =>
+									void frontierChart()
+										.routes.get(id)
+										?.some(route => browser.routePickerItem(route, false))
+								}
+							/>,
+						]
 			}
 		</picker>
 	);

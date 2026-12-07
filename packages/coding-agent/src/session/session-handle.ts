@@ -26,6 +26,7 @@ import type {
 	RpcHostUriSchemeDefinition,
 	RpcSessionState,
 } from "../modes/rpc/rpc-types";
+import { cfgContinueShortcuts } from "../modes/settings";
 import { buildAvailableSlashCommands, getClientOwnedBuiltinSlashCommands } from "../slash-commands/available-commands";
 import type { TodoPhase } from "../tools/details/todo";
 import { calculateTokensPerSecond } from "../utils/token-rate";
@@ -36,16 +37,16 @@ export type DaemonTerminalEvent =
 	| { type: "terminal_output"; data: string }
 	| { type: "terminal_cwd"; cwd: string }
 	| {
-			type: "terminal_closed";
-			reason: "detach" | "exit" | "error";
-			error?: string;
-			// Persisted session identity at close time. The client's cached state
-			// can predate the transcript's materialization (state frames are only
-			// emitted at attach and on rare state-carrying events), so the resume
-			// hint must read the identity from here instead of stale cached state.
-			sessionId?: string;
-			sessionFile?: string;
-	  };
+		type: "terminal_closed";
+		reason: "detach" | "exit" | "error";
+		error?: string;
+		// Persisted session identity at close time. The client's cached state
+		// can predate the transcript's materialization (state frames are only
+		// emitted at attach and on rare state-carrying events), so the resume
+		// hint must read the identity from here instead of stale cached state.
+		sessionId?: string;
+		sessionFile?: string;
+	};
 export type SessionHandleEvent = AgentSessionEvent | DaemonTerminalEvent;
 export interface SessionHandleSnapshot {
 	readonly state: RpcSessionState;
@@ -58,8 +59,8 @@ export type SessionHandleConnectionState = "connecting" | "connected" | "reconne
 
 export type SessionHandleCommand = RpcCommand extends infer C
 	? C extends { id?: string }
-		? Omit<C, "id">
-		: never
+	? Omit<C, "id">
+	: never
 	: never;
 type ExtensionUIListener = (request: RpcExtensionUIRequest) => void;
 type HostToolListener = (request: RpcHostToolCallRequest | RpcHostToolCancelRequest) => void;
@@ -157,6 +158,7 @@ function freezeSnapshot(
 function defaultState(sessionId: string): RpcSessionState {
 	return {
 		goal: null,
+		continueShortcuts: [],
 		sessionId,
 		thinkingLevel: undefined,
 		fastModeEnabled: false,
@@ -183,6 +185,7 @@ function stateFromLocal(session: AgentSession): RpcSessionState {
 	const queued = session.getQueuedMessages();
 	return freezeState({
 		goal: session.getGoalModeState() ?? null,
+		continueShortcuts: [...cfgContinueShortcuts.get(session.settings)],
 		model: session.model,
 		fastModeEnabled: session.isFastModeEnabled(),
 		fastModeActive: session.isFastModeActive(),

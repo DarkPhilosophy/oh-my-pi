@@ -1,7 +1,7 @@
 import { cfgUsageMaskAccountLabels } from "@oh-my-pi/pi-coding-agent/commands/settings";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import { stripVTControlCharacters } from "node:util";
-import { AuthStorage, type UsageReport } from "@oh-my-pi/pi-ai";
+import { AuthStorage, type OAuthAccountIdentity, type UsageReport } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CommandController, renderUsageReports } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
@@ -694,6 +694,7 @@ describe("interactive /usage account visibility", () => {
 			session: {
 				sessionId,
 				model: { provider: "anthropic" },
+				settings: Settings.isolated(),
 				modelRegistry: { authStorage },
 				fetchUsageReports,
 				getUsageReportingModelSelectors: () => [],

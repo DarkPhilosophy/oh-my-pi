@@ -32,7 +32,13 @@ import type { Settings } from "../../config/settings";
 import type { AgentViewSession } from "../../session/agent-session-handle";
 import { type AiuTotals, sessionAiu } from "../../session/aiu-billing";
 import { latestJobWidget } from "../../tools/details/job-widget";
-import { BRAND_FADE_MS, type StatusFacts, type StatusLineSettings, statusModel } from "../../ui/status/facts";
+import {
+	BRAND_FADE_MS,
+	type StatusContext,
+	type StatusFacts,
+	type StatusLineSettings,
+	statusModel,
+} from "../../ui/status/facts";
 import { effectiveStatusSettings } from "../../ui/status/segments";
 import type { CollabStatus, StatusLineModel } from "../types";
 import { createStatusLineHost, type StatusLineHostSession } from "../status-line-host";
@@ -48,7 +54,7 @@ import { codexResetSnapshot, quotaFromReports } from "./status-quota";
 /** Bounds explicit run/command refreshes and the watcher fallback. */
 const VCS_READ_INTERVAL_MS = 5_000;
 const VCS_READ_TIMEOUT_MS = 5_000;
-/** Usage reports are fetched at most this often. */
+/** With `usage.refreshInterval` off, cached usage is re-read at most this often (no endpoint polls). */
 const USAGE_TTL_MS = 5 * 60_000;
 /** First usage fetch waits this long so startup paints first. */
 const USAGE_START_DELAY_MS = 1_500;
@@ -200,6 +206,9 @@ export class SessionStatusLine implements StatusLineModel {
 	#usageFailedAt: number | undefined;
 	#usageInFlight = false;
 	#usageTimer: NodeJS.Timeout | undefined;
+	/** Fires {@link #usagePoll} one refresh interval after a fetch, so an idle session's quota stays current. */
+	#usagePollTimer: NodeJS.Timeout | undefined;
+	readonly #usagePoll = signal(0);
 	/** Bumped per usage fetch. */
 	#usageSequence = 0;
 	/** The newest fetch whose answer applied: an older fetch's late answer is dropped. */
@@ -212,6 +221,8 @@ export class SessionStatusLine implements StatusLineModel {
 	#lastPr: { number: number; url: string } | undefined;
 	#disposed = false;
 	readonly #live: Signal<boolean>;
+	/** The context shown until startup reads begin (the prepainted bar's prediction); dropped on a session switch. */
+	#startupContext: StatusContext | undefined;
 
 	readonly settings: Accessor<StatusLineSettings> = computed(() => ({ ...this.#saved(), ...this.#preview() }));
 	/** Segment ids the bar renders: a built-in preset's lists, not the stored custom ones (#20911). */
@@ -239,6 +250,7 @@ export class SessionStatusLine implements StatusLineModel {
 	readonly #accountLabel = computed(() => {
 		this.#sessionFacts();
 		this.#toolRevision();
+		this.#usagePoll();
 		const session = this.#session;
 		const model = session.state.model ?? session.model;
 		const last = session.state.messages.at(-1);
@@ -297,10 +309,11 @@ export class SessionStatusLine implements StatusLineModel {
 		};
 	});
 
-	constructor(session: AgentViewSession, options?: { deferStartupReads?: boolean; settings?: Settings }) {
+	constructor(session: AgentViewSession, options?: { deferStartupReads?: boolean; startupContext?: StatusContext; settings?: Settings }) {
 		this.#session = session;
 		this.#host = createStatusLineHost(options?.settings ?? session.settings);
 		this.#live = signal(!options?.deferStartupReads);
+		this.#startupContext = options?.startupContext;
 		this.#saved = signal(this.#host.getSettings());
 		this.#attach(session);
 		this.#syncClock();
@@ -456,6 +469,7 @@ export class SessionStatusLine implements StatusLineModel {
 		if (session !== this.#session) {
 			const cwdChanged = session.sessionManager.getCwd() !== this.#session.sessionManager.getCwd();
 			this.#session = session;
+			this.#startupContext = undefined;
 			this.#attach(session);
 			if (cwdChanged) {
 				this.invalidateVcs();
@@ -509,6 +523,7 @@ export class SessionStatusLine implements StatusLineModel {
 		clearTimeout(this.#streamBump);
 		clearInterval(this.#clockTimer);
 		clearTimeout(this.#usageTimer);
+		clearTimeout(this.#usagePollTimer);
 		clearTimeout(this.#pricingTimer);
 		clearTimeout(this.#brandFade);
 		this.#stopVcs();
@@ -615,6 +630,9 @@ export class SessionStatusLine implements StatusLineModel {
 		let percent: number | null =
 			!live || usage?.percent === null || contextWindow === 0 ? null : (tokens / contextWindow) * 100;
 		const collab = this.#collab();
+		// Until startup reads begin, the prepainted bar's prediction stands in: the handoff keeps its meter.
+		const predicted = live ? undefined : this.#startupContext;
+		if (predicted) ({ tokens, window: contextWindow, percent } = predicted);
 		const override = collab?.stateOverride?.contextUsage;
 		if (override) {
 			contextWindow = override.contextWindow || contextWindow;
@@ -1058,7 +1076,8 @@ export class SessionStatusLine implements StatusLineModel {
 			this.#usageFailedAt = failedAt;
 			this.#usageFetchedAt = 0;
 		}
-		if (this.#usageInFlight || (this.#usageFetchedAt > 0 && Date.now() - this.#usageFetchedAt < USAGE_TTL_MS)) return;
+		const ttl = this.#host.usageRefreshIntervalMs() ?? USAGE_TTL_MS;
+		if (this.#usageInFlight || (this.#usageFetchedAt > 0 && Date.now() - this.#usageFetchedAt < ttl)) return;
 		this.#usageInFlight = true;
 		this.#usageTimer = setTimeout(
 			() => void this.#fetchUsage(session, key, { provider, modelId, identity }),
@@ -1075,10 +1094,11 @@ export class SessionStatusLine implements StatusLineModel {
 		const sequence = ++this.#usageSequence;
 		const controller = new AbortController();
 		// At the deadline the next refresh may run; a late answer still applies unless a newer one did.
+		// A fetch for a superseded key frees the slot but leaves the new key's TTL unstarted.
 		const release = (): void => {
 			if (this.#usageSequence !== sequence || !this.#usageInFlight) return;
 			this.#usageInFlight = false;
-			this.#usageFetchedAt = Date.now();
+			if (this.#usageKey === key) this.#usageFetchedAt = Date.now();
 		};
 		const deadline = setTimeout(() => {
 			controller.abort();
@@ -1101,6 +1121,12 @@ export class SessionStatusLine implements StatusLineModel {
 		} finally {
 			clearTimeout(deadline);
 			release();
+			const interval = this.#host.usageRefreshIntervalMs();
+			if (interval !== null && !this.#disposed) {
+				clearTimeout(this.#usagePollTimer);
+				this.#usagePollTimer = setTimeout(() => this.#usagePoll.set(this.#usagePoll.peek() + 1), interval);
+				this.#usagePollTimer.unref?.();
+			}
 		}
 	}
 }

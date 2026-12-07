@@ -26,6 +26,7 @@
  * added ones. Older references keep their rows as text fallback. Inactive
  * screen placements are untouched; retired Kitty data on the active screen
  * is freed oldest first when space is needed.
+ * iTerm2 images stay in the text grid and are not budgeted.
  */
 import { encodeSixel, encodeSixelAsync } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -306,13 +307,15 @@ export class TerminalImages {
 		if (!this.#dirty[screen]) return false;
 		this.#dirty[screen] = false;
 		const referenced = this.#ordered(screen).filter(entry => entry.uses[screen]!.refs > 0);
+		// iTerm2 images are part of the text grid and leave with the scrollback: nothing to free, so never demote them.
+		const budget = this.#capabilities().images === "iterm" ? 0 : this.#budget;
 		let changed = false;
 		const multiplexer = this.#capabilities().multiplexer;
 		batch(() => {
 			for (let index = 0; index < referenced.length; index++) {
 				const entry = referenced[index]!;
 				const use = entry.uses[screen]!;
-				const live = this.#budget <= 0 || referenced.length - index <= this.#budget;
+				const live = budget <= 0 || referenced.length - index <= budget;
 				if (use.live.peek() !== live) {
 					use.live.set(live);
 					changed = true;

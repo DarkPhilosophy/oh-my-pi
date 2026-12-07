@@ -955,14 +955,15 @@ describe("InteractiveMode subagent observer UI sync", () => {
 	});
 
 	afterEach(async () => {
+		// The terminal hand-back waits on a real timer.
 		vi.useRealTimers();
-		setSystemTime();
 		mode?.stop();
 		await mode?.shell.stop();
 		terminal?.dispose();
 		await session?.dispose();
 		authStorage?.close();
 		tempDir?.removeSync();
+		setSystemTime();
 		vi.restoreAllMocks();
 		setActiveTodoDescriptions([]);
 		resetSettingsForTest();

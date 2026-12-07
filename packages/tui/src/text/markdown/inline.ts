@@ -33,7 +33,7 @@ export interface InlineEnvironment {
 	/** Whether an href is an extension link (its scheme registered by the host). */
 	readonly extensionLink?: (href: string) => boolean;
 	readonly styledUnderlines?: boolean;
-	/** Literal runs drawn as these spans wherever they occur in prose. */
+	/** Marks drawn over their literal runs wherever those occur in prose; `from`/`to` ranges are not consulted here. */
 	readonly marks?: readonly TspSpan[];
 	/** Options forwarded to inline LaTeX rendering (color depth, italics support). */
 	readonly latex?: LatexOptions;

@@ -375,9 +375,10 @@ function normalizeCandidateArgs(args: string[]): string[] {
  * Chromium links `<profile>/SingletonLock` to `<hostname>-<pid>`; the owner must
  * still name an absolute profile in its argv; a different profile identifies a stale lock.
  */
-async function findProfileLockOwner(
-	normalizedUserDataDir: string,
+export async function findProfileLockOwner(
+	userDataDir: string,
 ): Promise<{ owner: Process; executable: string; matchesProfile: boolean } | null> {
+	const normalizedUserDataDir = normalizeUserDataDir(userDataDir);
 	const lock = await fs.readlink(path.join(normalizedUserDataDir, "SingletonLock")).catch(() => null);
 	const match = lock ? /^(.+)-(\d+)$/.exec(lock) : null;
 	if (!match || match[1] !== os.hostname()) return null;

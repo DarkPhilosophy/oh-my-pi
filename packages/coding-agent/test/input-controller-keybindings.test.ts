@@ -18,6 +18,7 @@ import { ModelPicker } from "../src/ui/overlays/pickers/model-picker";
 import type { OverlayHandle } from "../src/ui/shell";
 import { mountLayer } from "./helpers/layer-terminal";
 import type { InputHarness } from "./helpers/input-harness";
+import { trackUnhandled } from "./helpers/rejection";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 import {
 	createInputContext,
@@ -309,6 +310,48 @@ describe("InputController keybinding setup", () => {
 		expect(press("ctrl+shift+k")).toBe("composer");
 		expect(handler).toHaveBeenCalledTimes(1);
 	});
+	it.each([
+		[
+			"async rejection",
+			async () => {
+				throw new Error("boom");
+			},
+		],
+		[
+			"sync throw",
+			() => {
+				throw new Error("boom");
+			},
+		],
+	] as const)(
+		"reports an extension shortcut %s through emitError instead of an unhandled rejection",
+		async (_name, handler) => {
+			const emitError = vi.fn();
+			const extensionRunner = {
+				getShortcuts: () => new Map([["ctrl+shift+k", { extensionPath: "/ext/fail.ts", handler }]]),
+				isExtensionActive: () => true,
+				createCommandContext: () => ({}),
+				runScoped: <T>(run: () => T) => run(),
+				emitError,
+			};
+			const { press } = wired({ session: { extensionRunner } });
+			const tracker = trackUnhandled();
+			try {
+				expect(press("ctrl+shift+k")).toBe("composer");
+				// Let the event loop report any unhandled rejection before checking.
+				const { promise, resolve } = Promise.withResolvers<void>();
+				setImmediate(resolve);
+				await promise;
+				expect(tracker.capture()).toEqual([]);
+			} finally {
+				tracker.release();
+			}
+			expect(emitError).toHaveBeenCalledTimes(1);
+			expect(emitError).toHaveBeenCalledWith(
+				expect.objectContaining({ extensionPath: "/ext/fail.ts", event: "shortcut", error: "boom" }),
+			);
+		},
+	);
 
 	function withCompactionQueue(options: InputContextOptions = {}) {
 		const t = createContext(options);
