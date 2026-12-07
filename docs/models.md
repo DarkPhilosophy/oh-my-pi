@@ -968,10 +968,20 @@ Model roles assign model selectors to workloads. Configure them under `modelRole
 
 Built-in roles are grouped in the model picker:
 
-- **Chat roles:** `default`, `smol`, `slow`, `vision`, `plan`, `commit`, `tiny`, `memory`, `task`, `advisor`, and `widget`. The `tiny` and `memory` roles accept both ordinary chat models and `tiny` catalog models.
+- **Chat roles:** `default`, `smol`, `slow`, `vision`, `plan`, `commit`, `compaction`, `tiny`, `memory`, `task`, `advisor`, and `widget`. The `tiny` and `memory` roles accept both ordinary chat models and `tiny` catalog models.
 - **Model-kind roles:** `image`, `web`, `speech`, `dictation`, and `judge`. These select image generation, search/grounded chat, text-to-speech, speech-to-text, and judgment runners respectively. The `judge` role also accepts tiny and chat models.
 
 `vision` and `image` are different workloads: `vision` selects a chat model for image analysis, such as `read screenshot.png?q=...`; `image` selects a model with catalog kind `image` for `generate_image`. Assigning a model to `vision` does not give it image-input support: image questions additionally check that the model can send image input to its provider.
+
+Set `@compaction` in the model picker to choose the text summarizer for all chats. Its primary and ordered fallbacks apply to manual, automatic, and speculative **soft** compaction, without switching the conversation model. An explicit assignment replaces the existing per-model `compactionModel` and implicit candidate list for soft summaries only. Leaving the role unset preserves the previous behavior. Native remote compaction, handoff and snapcompact are unchanged.
+
+```yaml
+modelRoles:
+  compaction: opencode-go/deepseek-v4.1-flash
+retry:
+  fallbackChains:
+    compaction: [] # Add fallback selectors here, or edit the list in the model picker.
+```
 
 The `tiny` role selects lightweight models for background work such as session titles; when unset, it resolves through `@smol`. The `memory` role resolves through `@tiny` when unset. The `widget` role writes the specs for background jobs' live widgets and resolves through `@smol` when unset. See [model settings](./settings.md#models) for configuration and fallback-chain examples.
 

@@ -467,7 +467,7 @@ import type { TurnAct } from "../session/transcript/transcript-actions";
 import type { Composer } from "../ui/composer";
 import type { DialogVim } from "../ui/composer/vim-editor";
 import { enabledMagicKeywords } from "../ui/composer/magic-keywords";
-import { subagentEntries, Tape, TODO_COMPACT_ROWS, type WorkingSpec } from "../ui/dock";
+import { subagentEntries, Tape, type WorkingSpec } from "../ui/dock";
 import { markdownFenceFor } from "@oh-my-pi/pi-utils/template";
 import { showCodexResetFireworks } from "../ui/overlays/panels/codex-reset-fireworks";
 import { ErrorBanner, type ErrorBannerAction } from "../ui/overlays/panels/error-banner";
@@ -1920,7 +1920,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			untrack(() => {
 				this.#display.figureRows.set(figureRows);
 				this.#syncEditorMaxHeight();
-				this.hud.todo.compact.set(rows < TODO_COMPACT_ROWS);
 			});
 		});
 		// A chip appearing or leaving changes the terminal attachment band's height: re-reserve the editor's rows.

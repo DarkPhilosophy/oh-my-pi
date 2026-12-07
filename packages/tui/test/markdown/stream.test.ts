@@ -80,6 +80,26 @@ describe("stable prefix", () => {
 		expect(plainRows(closed.rows)[0]).not.toContain("_");
 	});
 
+	it("does not publish past a list item containing an unresolved reference", () => {
+		const options = { ...stream, streamProseRows: true };
+		const source = "1. **Done** with ordinary text.\n2. See [detail].\n3. Still streaming.";
+		const live = renderMarkdownFrame(source, 40, options);
+		const finished = renderMarkdown(`${source}\n\n[detail]: https://example.test/`, 40, {
+			...options,
+			stream: false,
+		});
+		expect(plainRows(live.rows.slice(0, live.stable))).toEqual([" 1. Done with ordinary text."]);
+		expect(live.rows.slice(0, live.stable)).toEqual(finished.slice(0, live.stable));
+	});
+
+	it("keeps a nested block live while publishing the leading simple list item", () => {
+		const options = { ...stream, streamProseRows: true };
+		const source = "- First item\n- Parent\n  - Child\n- Active";
+		const live = renderMarkdownFrame(source, 40, options);
+		expect(plainRows(live.rows.slice(0, live.stable))).toEqual([" - First item"]);
+		expect(plainRows(live.rows.slice(live.stable))).toEqual([" - Parent", "   - Child", " - Active"]);
+	});
+
 	it("offers the last newline-terminated plain fence row, without offering an unfinished row", () => {
 		const options = { ...stream, boxedCode: true, codeIndent: 0 };
 		const prefix = "A paragraph.\n\n```text\nalpha\n";

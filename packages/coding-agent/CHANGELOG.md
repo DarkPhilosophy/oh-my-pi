@@ -2,10 +2,21 @@
 
 ## [Unreleased]
 
+### Added
+
+- Assign `@compaction` and its fallback chain in the model picker to choose a soft summarizer independently of the chat model.
+
+### Changed
+
+- The collapsed terminal Todo HUD uses three rows for the current stage, the task in progress, and the next task or stage. `/todo expand` shows the full plan.
+- Todo updates in the transcript show only what changed; expand a card or request a view to see the full checklist.
+
 ### Fixed
 
 - Fixed `/shake` blocking terminal scrollback behind completed reads until the agent stopped.
 - Fixed long lines in streaming code blocks disappearing from terminal scrollback and blank rows separating the prompt from collapsed tool output.
+- File suggestions opened by Tab or by typing a path honor the terminal suggestion overlay setting.
+- Fixed queued Steer and follow-up submissions showing and sending only the first message when multiple rich-text drafts were combined.
 
 ## [19.4.3] - 2026-12-04
 

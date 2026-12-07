@@ -204,9 +204,14 @@ export function queuedUserDraftText(message: AgentMessage): string | undefined {
 
 type UserQueueMessage = Extract<AgentMessage, { role: "user" }>;
 
-/** Replaces a queued user message's content with merged text and images. */
-export function withQueuedUserContent(message: UserQueueMessage, text: string, images?: ImageContent[]): AgentMessage {
+/** Replaces both representations of a coalesced queued user message. */
+export function withQueuedUserContent(
+	message: UserQueueMessage,
+	text: string,
+	images: ImageContent[] | undefined,
+	richText: readonly RichTextPart[] | undefined,
+): UserQueueMessage {
 	const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 	if (images?.length) content.push(...images);
-	return { ...message, content, timestamp: Date.now() };
+	return { ...message, content, richText, timestamp: Date.now() };
 }

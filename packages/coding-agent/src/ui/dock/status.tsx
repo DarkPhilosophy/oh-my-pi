@@ -15,7 +15,7 @@
  *   seat for them): one node throughout, so the host keeps one element, and
  *   what it drew into it (a tray host's dots), as the line comes and goes.
  * - In a text terminal (`src/ui/styles/dock/status.ts`): the status row's
- *   rows; on a short terminal the todo HUD folds into it, docked right.
+ *   rows; the todo HUD is a separate dock slot.
  */
 import { type Accessor, computed, type JSXNode, signal } from "@oh-my-pi/pi-tui";
 import "../styles/dock";
@@ -64,7 +64,7 @@ export class StatusHudModel {
 	readonly trayCaption = signal<string | undefined>(undefined);
 	/** Native, on a tray host: the tray has cards, so an empty line stays as their seat. */
 	readonly traySeat = signal(false);
-	/** The todo HUD, shown in the activity line natively and folded in on short terminals. */
+	/** The todo HUD, shown in the activity line natively. */
 	readonly todo: TodoHudModel | undefined;
 	/** A click on a working row's stop control (the interrupt key's handler). */
 	onInterrupt: (() => void) | undefined;
@@ -82,10 +82,7 @@ export class StatusHudModel {
 	});
 
 	/** Whether the text terminal's status row draws anything (the editor gap closes under it). */
-	readonly occupied: Accessor<boolean> = () =>
-		this.current() !== undefined ||
-		this.idleTrailer() !== undefined ||
-		(this.todo?.compact() === true && this.todo.window() !== undefined);
+	readonly occupied: Accessor<boolean> = () => this.current() !== undefined || this.idleTrailer() !== undefined;
 }
 
 /** See the module docs. */

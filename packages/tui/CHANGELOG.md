@@ -5,6 +5,7 @@
 ### Fixed
 
 - Long fenced code lines can enter terminal history as they wrap, without waiting for the closing fence or the next newline.
+- Finished items in a streaming Markdown list enter terminal scrollback when they leave the viewport, without waiting for the whole list to finish.
 
 ## [19.4.3] - 2026-12-04
 

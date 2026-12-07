@@ -28,6 +28,7 @@ export type ModelRole =
 	| "slow"
 	| "vision"
 	| "plan"
+	| "compaction"
 	| "commit"
 	| "tiny"
 	| "memory"
@@ -46,6 +47,7 @@ export const MODEL_ROLE_IDS: ModelRole[] = [
 	"slow",
 	"vision",
 	"plan",
+	"compaction",
 	"commit",
 	"tiny",
 	"memory",
@@ -65,6 +67,7 @@ export const CHAT_MODEL_ROLE_IDS: ModelRole[] = [
 	"slow",
 	"vision",
 	"plan",
+	"compaction",
 	"commit",
 	"tiny",
 	"memory",

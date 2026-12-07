@@ -30,7 +30,6 @@ import {
 	SubagentHud,
 	SubagentHudModel,
 	subagentEntries,
-	TodoHudModel,
 	WorkingRow,
 	workingMessage,
 } from "../../../src/ui/dock";
@@ -290,18 +289,6 @@ describe("status row", () => {
 		} finally {
 			terminal.dispose();
 		}
-	});
-
-	test("short terminals fold the todo into the status row", () => {
-		const todo = new TodoHudModel();
-		todo.compact.set(true);
-		todo.phases.set([{ name: "Plan", tasks: [{ content: "Write it", status: "in_progress" }] }]);
-		const status = new StatusHudModel(todo);
-		const idle = paint(() => <StatusHud model={status} />).rows;
-		expect(idle).toEqual(["", `${" ".repeat(80 - 22)}TODO 0/1 · ☐ Write it`]);
-		status.row.set({ kind: "retry", retryKey: "f5" });
-		const busy = paint(() => <StatusHud model={status} />).rows;
-		expect(busy[1]).toMatch(/^ {2}F5 to retry +TODO 0\/1 · ☐ Write it$/);
 	});
 
 	test("the idle trailer keeps the styling it arrives with (the band title's faint italics)", () => {

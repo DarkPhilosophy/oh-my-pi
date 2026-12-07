@@ -1851,6 +1851,7 @@ export class Composer {
 				items: result.items,
 				prefix: result.prefix,
 				commandArgument: result.commandArgument,
+				fileList: result.fileList,
 				selected: Math.max(0, kept),
 				chosen: kept >= 0 && open?.chosen,
 				revision,
@@ -3213,7 +3214,7 @@ export class Composer {
 			const settings = this.#popupSettings();
 			const { before, lines, line } = this.#position();
 			const item = open.items[open.selected];
-			const path = item?.value.startsWith("/") || item?.value.startsWith('"');
+			const path = open.fileList || item?.value.startsWith("/") || item?.value.startsWith('"');
 			const command = open.commandArgument ?? (!path && inSubmittedSlashContext(before, lines, line));
 			const trigger = open.prefix.trimStart()[0] ?? "";
 			const slashSkill = trigger === "/" && item?.value.startsWith("skill:");
@@ -3223,7 +3224,8 @@ export class Composer {
 					reference ||
 					(slashSkill && (settings.commands || settings.suggestions)) ||
 					(settings.commands && (command || trigger === "@" || item?.renderAboveEditor)) ||
-					(settings.suggestions && !open.commandArgument && trigger !== "" && "@^#:".includes(trigger)),
+					(settings.suggestions &&
+						(open.fileList || (!open.commandArgument && trigger !== "" && "@^#:".includes(trigger)))),
 				);
 			const popupTerm: PopupTerm = {
 				...(trigger === "/" ? { columns: [12, 32], descriptionRows: 2 } : { columns: [32, 32] }),

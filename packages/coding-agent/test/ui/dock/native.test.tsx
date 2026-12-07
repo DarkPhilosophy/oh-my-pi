@@ -492,11 +492,6 @@ describe("todo", () => {
 									open: true,
 									children: [
 										{
-											id: "0.0",
-											label: [{ s: "success del", t: "Read greet.ts" }],
-											icon: "check",
-										},
-										{
 											id: "0.1",
 											label: [
 												{ s: "accent", t: "List callers" },

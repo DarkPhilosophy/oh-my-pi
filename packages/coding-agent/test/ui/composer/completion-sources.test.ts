@@ -772,6 +772,49 @@ describe("composer completion sources", () => {
 		expect(submitted).toEqual([...sent]);
 	});
 
+	test.each([
+		{ input: "\t", value: "fixture-dir/" },
+		{ input: "./", value: "./fixture-dir/" },
+	])("places the file list for $input in the suggestions overlay", async ({ input, value }) => {
+		using directory = TempDir.createSync("@omp-file-overlay-");
+		await Bun.write(directory.join("fixture-dir", "sample.txt"), "file");
+		const { composer } = commandComposer([], directory.path());
+		type(composer, input);
+		await offered(composer, value);
+		const rows = (commands: boolean, suggestions: boolean) => {
+			composer.setPopupSettings({ commands, suggestions, contextual: false, referenceStyle: "compact", fill: false });
+			return popupRows(composer, 80);
+		};
+		const inline = rows(false, false);
+		expect(inline.join("\n")).toContain("fixture-dir/");
+		expect(rows(true, false)).toEqual(inline);
+		expect(rows(false, true)).toHaveLength(inline.length + 2);
+	});
+
+	test("floats home path suggestions after prose only when suggestion overlays are enabled", async () => {
+		const provider = prompt();
+		const composer = new Composer({
+			autocomplete: {
+				async getSuggestions(lines, line, col) {
+					return lines[line]?.slice(0, col).endsWith(" ~/")
+						? { prefix: "~/", items: [{ value: "~/sample/" }], fileList: true }
+						: null;
+				},
+				applyCompletion: provider.applyCompletion.bind(provider),
+			},
+		});
+		type(composer, "see ~/");
+		type(composer, "\t");
+		await offered(composer, "~/sample/");
+		const rows = (suggestions: boolean) => {
+			composer.setPopupSettings({ commands: false, suggestions, contextual: false, referenceStyle: "compact", fill: false });
+			return popupRows(composer, 80);
+		};
+		const inline = rows(false);
+		expect(inline.join("\n")).toContain("~/sample/");
+		expect(rows(true)).toHaveLength(inline.length + 2);
+	});
+
 	test("inserts an absolute path without submitting, both at the start and after command or prose", async () => {
 		using directory = TempDir.createSync("@omp-composer-absolute-");
 		const target = path.join(directory.path(), "sample.txt").replaceAll("\\", "/");

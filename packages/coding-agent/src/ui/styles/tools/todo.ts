@@ -2,7 +2,8 @@
  * `todo`: the call as `⏳ Todo op · op`; the list in a muted rounded frame
  * headed `☑ Todo 13 tasks`.
  *
- * Expanded, every phase and item (see the `checklist` painter's rows).
+ * Mutations carry compact change rows; the full checklist is available on expansion.
+ * Legacy snapshots use the checklist painter below.
  * Collapsed, a phase the update did not touch is its dim title row, and a
  * touched phase shows a walking window: its last closed item, then the
  * active items and the open ones after the first of them, at most
@@ -34,6 +35,8 @@ const COLLAPSED_ITEMS = 8;
 
 interface TodoTerm {
 	readonly ops?: readonly string[];
+	readonly changeCount?: number;
+	readonly full?: boolean;
 }
 
 interface ChecklistTerm {
@@ -190,6 +193,18 @@ function paintTodo(node: UiNode, cx: PaintContext): Block {
 			rows: statusLine(theme, stillMark(theme, props), "Todo", term.ops, width),
 		};
 	const glyph = theme.fg("accent", theme.symbols.symbol("tool.todo"));
+	if (term.changeCount !== undefined) {
+		const count = term.changeCount;
+		const head = statusLine(
+			theme,
+			glyph,
+			"Todo",
+			[count ? `${count} change${count === 1 ? "" : "s"}` : "No changes"],
+			width,
+		);
+		const body = children[0] && width > 2 ? cx.paint(children[0], width - 2).rows : [];
+		return { rows: [...head, ...body.map(row => `  ${row}`)] };
+	}
 	if (!checklist) {
 		const note = children[0] ? `\n  ${theme.fg("dim", nodePlain(children[0]))}` : "";
 		return { rows: statusLine(theme, glyph, "Todo", ["0 tasks"], width, note) };
@@ -202,7 +217,7 @@ function paintTodo(node: UiNode, cx: PaintContext): Block {
 	const inner = Math.max(1, width - 4);
 	// The view opens natively; the terminal follows the transcript's expand state. Only a live block
 	// animates: a settled one's rows may go to scrollback, so its fresh completions draw struck.
-	const body = listRows(checklist, cx, props.term?.expanded === true, !isSettled(node), inner);
+	const body = listRows(checklist, cx, term.full === true || props.term?.expanded === true, !isSettled(node), inner);
 	return {
 		rows: frameRows(theme, width, {
 			head,

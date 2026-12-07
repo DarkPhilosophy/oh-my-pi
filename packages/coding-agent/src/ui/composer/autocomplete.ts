@@ -55,6 +55,7 @@ export interface AutocompleteSuggestions {
 	readonly items: readonly AutocompleteItem[];
 	readonly prefix: string;
 	readonly commandArgument?: boolean;
+	readonly fileList?: true;
 	/** Present when suggestions come from the unified mention palette (`@`, `^`, `#<N>`). */
 	readonly mention?: MentionPaletteView;
 }
@@ -130,6 +131,7 @@ export interface Completion {
 	readonly items: readonly AutocompleteItem[];
 	readonly prefix: string;
 	readonly commandArgument?: boolean;
+	readonly fileList?: true;
 	readonly selected: number;
 	/** The user moved the selection (Enter then applies even a description-only hit). */
 	readonly chosen?: boolean;

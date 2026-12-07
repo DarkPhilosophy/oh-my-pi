@@ -132,6 +132,7 @@ import {
 	richTextToLlmText,
 	richTextToPlainCopy,
 	SessionAtomRefs,
+	shiftImageAtoms,
 } from "../atoms";
 import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
 import { ASYNC_NOTIFY_MESSAGE_TYPE } from "./transcript/messages";
@@ -11738,6 +11739,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		companionMessages: readonly CustomMessage[],
 		onQueued: QueuedUserMessageListener | undefined,
 		rawText: string,
+		richText: readonly RichTextPart[] | undefined,
 	): boolean {
 		// The peek views include batches already claimed for delivery. Merging
 		// into one would hand the model the original while the merged copy stays
@@ -11778,7 +11780,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const shiftedPerSendText = shiftQueuedImageMarkers(perSendText, imageOffset);
 		const mergedImages = [...(tailImages ?? []), ...(images ?? [])];
 		const mergedText = `${replacedText}\n${shiftedPerSendText}`;
-		const replacement = withQueuedUserContent(tail, mergedText, mergedImages.length > 0 ? mergedImages : undefined);
+		// Both the queue preview and the provider prefer the structured document
+		// over content. Leaving the tail's document unchanged drops later sends.
+		const mergedRichText =
+			tail.richText || richText
+				? flattenRichText([
+					...(tail.richText ?? [replacedText]),
+					"\n",
+					...(richText ? shiftImageAtoms(richText, imageOffset, images?.length ?? 0) : [shiftedPerSendText]),
+				])
+				: undefined;
+		const replacement = withQueuedUserContent(
+			tail,
+			mergedText,
+			mergedImages.length > 0 ? mergedImages : undefined,
+			mergedRichText,
+		);
 		const previousRawText = this.#queuedMessageRawText.get(tail) ?? replacedText;
 		this.#queuedMessageRawText.set(replacement, `${previousRawText}\n${rawText}`);
 		const shiftedCompanions = companionMessages.map(companion => ({
@@ -11930,7 +11947,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			queueMode === "coalescing" &&
 			// An owned group must not absorb another submission that its caller cannot withdraw.
 			options?.onPromptQueued === undefined &&
-			this.#tryCoalesceQueuedUserMessage(text, normalizedImages, mode, companionMessages, onQueued, rawText)
+			this.#tryCoalesceQueuedUserMessage(
+				text, normalizedImages, mode, companionMessages, onQueued, rawText, richText,
+			)
 		) {
 			// The merged text is already on the queue: acknowledge admission like the uncoalesced path does.
 			options?.onPromptAdmitted?.();

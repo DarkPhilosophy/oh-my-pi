@@ -5,6 +5,7 @@ import {
 	type TodoItem,
 	type TodoPhase,
 	type TodoCompletionTransition,
+	type TodoToolChange,
 	type TodoToolDetails,
 	todoTaskTargets,
 } from "./details/todo";
@@ -103,6 +104,35 @@ function clonePhases(phases: TodoPhase[]): TodoPhase[] {
 
 function todoTransitionKey(phase: string, content: string): string {
 	return `${phase}\u0000${content}`;
+}
+
+function getTodoChanges(previous: TodoPhase[], updated: TodoPhase[], op: TodoOperation): TodoToolChange[] {
+	const before = new Map<string, TodoItem>();
+	for (const phase of previous) {
+		for (const task of phase.tasks) before.set(todoTransitionKey(phase.name, task.content), task);
+	}
+	const changes: TodoToolChange[] = [];
+	for (const phase of updated) {
+		for (const task of phase.tasks) {
+			const key = todoTransitionKey(phase.name, task.content);
+			const prior = before.get(key);
+			if (prior?.status !== task.status) {
+				changes.push({ phase: phase.name, content: task.content, kind: prior ? task.status : "added" });
+			}
+			before.delete(key);
+		}
+	}
+	// Append retires closed phases automatically; that is not a user-visible deletion.
+	if (op !== "append") {
+		for (const phase of previous) {
+			for (const task of phase.tasks) {
+				if (before.has(todoTransitionKey(phase.name, task.content))) {
+					changes.push({ phase: phase.name, content: task.content, kind: "removed" });
+				}
+			}
+		}
+	}
+	return changes;
 }
 
 export function getCompletionTransitions(previous: TodoPhase[], updated: TodoPhase[]): TodoCompletionTransition[] {
@@ -837,7 +867,7 @@ export class TodoTool implements AgentTool<typeof todoSchema, TodoToolDetails>, 
 		if (typeof resolved === "string") {
 			return {
 				content: [{ type: "text", text: resolved }],
-				details: { phases: previousPhases, storage },
+				details: { phases: previousPhases, storage, todoErrors: [resolved] },
 				isError: true,
 			};
 		}
@@ -869,10 +899,15 @@ export class TodoTool implements AgentTool<typeof todoSchema, TodoToolDetails>, 
 		// the ops that did land. State and rendered summary stay as they are.
 		const failed = errors.length > 0;
 		const effective = failed ? current : updated;
-		const completedTasks = readOnly || failed ? [] : getCompletionTransitions(previousPhases, updated);
+		const changes = readOnly || failed ? undefined : getTodoChanges(previousPhases, updated, op);
+		const completedTasks = changes
+			?.filter(change => change.kind === "completed")
+			.map(({ phase, content }) => ({ phase, content }));
 		const details: TodoToolDetails = { op, phases: effective, storage };
 		if (uncommitted) details.uncommitted = uncommitted;
-		if (completedTasks.length > 0) details.completedTasks = completedTasks;
+		if (completedTasks?.length) details.completedTasks = completedTasks;
+		if (changes !== undefined) details.todoChanges = changes;
+		if (failed) details.todoErrors = errors;
 
 		return {
 			content: [{ type: "text", text: formatSummary(effective, errors, readOnly) }],

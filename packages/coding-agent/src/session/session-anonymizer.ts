@@ -445,6 +445,8 @@ const FIELD_RULES: Record<string, Rule> = {
 		"phases",
 		"tasks",
 		"completedTasks",
+		"todoChanges",
+		"todoErrors",
 		"proc",
 		"cfg",
 		"terminalRows",

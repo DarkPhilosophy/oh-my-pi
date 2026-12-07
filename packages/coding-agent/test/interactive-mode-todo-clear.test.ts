@@ -19,6 +19,8 @@ import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { createModeTerminal, renderRows } from "./helpers/mode-terminal";
 import { useModeHarness } from "./helpers/tcodingagen19";
 
+import { jsx } from "@oh-my-pi/pi-tui";
+
 /** One phase whose tasks map content → status. */
 function todos(name: string, tasks: Record<string, TodoStatus>): TodoPhase[] {
 	return [{ name, tasks: Object.entries(tasks).map(([content, status]) => ({ content, status })) }];
@@ -34,7 +36,7 @@ function statusLine(mode: InteractiveMode, columns = 100): string {
 }
 
 describe("InteractiveMode todo HUD", () => {
-	// The compact todo follows the terminal's height: the shell runs on a terminal the tests resize.
+	// Run the shell on a resizable terminal to exercise the dock at different heights.
 	const harness = useModeHarness({ eventBus: true, terminal: { columns: 120, rows: 24 } });
 	let session: AgentSession;
 	let mode: InteractiveMode;
@@ -98,7 +100,7 @@ describe("InteractiveMode todo HUD", () => {
 		[0, false],
 		[-1, true],
 	])(
-		"with clear delay %d, a settled list keeps closed todos visible (%p) and history untouched",
+		"with clear delay %d, a settled plan remains discoverable (%p) and history stays untouched",
 		async (delay, visible) => {
 			vi.useFakeTimers();
 			setDelay(delay);
@@ -106,8 +108,13 @@ describe("InteractiveMode todo HUD", () => {
 			commit(phases);
 			vi.advanceTimersByTime(0);
 			await settle();
-			expect(render().includes("done task")).toBe(visible);
-			expect(render().includes("abandoned task")).toBe(visible);
+			expect(render().includes("Implementation")).toBe(visible);
+			if (visible) {
+				expect(render()).not.toContain("done task");
+				await mode.handleTodoCommand("expand");
+				expect(render()).toContain("done task");
+				expect(render()).toContain("abandoned task");
+			}
 			expect(session.getTodoPhases()).toEqual(phases);
 		},
 	);
@@ -360,6 +367,23 @@ describe("InteractiveMode todo HUD", () => {
 		expect(render()).not.toContain("old");
 	});
 
+	it("releases the two task rows while a finished header waits for auto-clear", async () => {
+		vi.useFakeTimers();
+		setDelay(60);
+		const screen = () =>
+			renderRows(() => jsx("col", { children: [TodoHud({ model: mode.hud.todo }), jsx("text", { text: "PROMPT" })] }));
+		commit(todos("Tasks", { check: "completed", build: "in_progress", ship: "pending" }));
+		expect(screen().findIndex(row => row.includes("PROMPT"))).toBe(3);
+		commit(todos("Tasks", { check: "completed", build: "completed", ship: "completed" }));
+		vi.advanceTimersByTime(59_999);
+		const rows = screen();
+		expect(rows[0]).toMatch(/TODO.*Tasks.*3\/3/);
+		expect(rows[1]).toContain("PROMPT");
+		vi.advanceTimersByTime(1);
+		await settle();
+		expect(screen()[0]).toContain("PROMPT");
+	});
+
 	it("dismisses closed todos only once the delay elapses, treating identical edits as new snapshots", async () => {
 		vi.useFakeTimers();
 		setDelay(1);
@@ -368,7 +392,7 @@ describe("InteractiveMode todo HUD", () => {
 		for (let i = 0; i < 2; i++) {
 			ids.push(commit(phases));
 			vi.advanceTimersByTime(999);
-			expect(render()).toContain("same task");
+			expect(render()).toMatch(/Done.*1\/1/);
 			vi.advanceTimersByTime(1);
 			await settle();
 			expect(render()).toBe("");
@@ -395,7 +419,7 @@ describe("InteractiveMode todo HUD", () => {
 		await Promise.resolve();
 		await session.sessionManager.flush();
 		await Promise.resolve();
-		expect(render()).toContain("same task");
+		expect(render()).toMatch(/Done.*1\/1/);
 		expect(session.getTodoPhases()).toEqual(phases);
 		expect(session.sessionManager.getBranch().map(entry => entry.id)).toEqual([newEntryId]);
 	});
@@ -418,59 +442,72 @@ describe("InteractiveMode todo HUD", () => {
 		expect(render()).toContain("ship");
 
 		await reopen();
-		expect(render()).toContain("ship");
+		expect(render()).toMatch(/Done.*1\/1/);
 		expect(session.getTodoPhases()).toEqual(phases);
 	});
 
-	const rowsWith = (lines: string[], ...parts: string[]) => lines.some(line => parts.every(p => line.includes(p)));
-
-	it("renders a Todos tree: active stage expanded with its progress, others collapsed, none when empty", () => {
+	it("keeps collapsed Todo to three rows with only the current and next task", () => {
 		mode.setTodos([
-			...todos("Foundation", { "first task": "completed", "second task": "in_progress", "third task": "pending" }),
-			...todos("Verification", { "run tests": "pending" }),
+			...todos("Volume ready", {
+				finished: "completed",
+				"finished earlier": "completed",
+				current: "in_progress",
+				"next check": "pending",
+				"hidden deploy": "pending",
+			}),
+			...todos("Publish", { upload: "pending" }),
 		]);
-		const lines = todoRows(mode, 80);
-
-		// Unboxed, with a bare title; overall progress colors the spine, not the title.
-		expect(lines).not.toContain("─".repeat(80));
-		expect(lines.find(line => line.includes("TODO"))?.trim()).toBe("TODO");
-		// The completed task stays as the active stage's lead row.
-		expect(rowsWith(lines, "I. Foundation", "1/3")).toBe(true);
-		// The test terminal draws no emoji, so one-cell icons render as their fallbacks.
-		const drawn = new ThemeSymbols({ preset: currentTheme().symbols.preset });
-		const second = lines.find(line => line.includes("second task"));
-		expect(second).toContain(drawn.symbol("tree.branch"));
-		expect(second).toContain(drawn.symbol("checkbox.unchecked"));
-		expect(lines.find(line => line.includes("first task"))).toContain(drawn.symbol("checkbox.checked"));
-		expect(rowsWith(lines, "third task")).toBe(true);
-		expect(rowsWith(lines, "II. Verification", "0/1")).toBe(true);
-		expect(rowsWith(lines, "run tests")).toBe(false);
-		expect(rowsWith(lines, "more")).toBe(false);
-
+		const lines = todoRows(mode, 80).filter(row => row.trim());
+		expect(lines).toHaveLength(3);
+		expect(lines[0]).toMatch(/TODO.*I\. Volume ready.*2\/5/);
+		expect(lines[1]).toContain("current");
+		const symbols = new ThemeSymbols({ preset: currentTheme().symbols.preset });
+		const running = symbols.symbol("status.running");
+		expect(lines[1]).toContain(running);
+		expect(lines[2]).not.toContain(running);
+		expect(lines[2]).toMatch(/^\s*\+1\s+.*next check/);
+		expect(lines.join("\n")).not.toMatch(/finished|hidden deploy|hidden build|Publish/);
+		const narrow = todoRows(mode, 20).filter(row => row.trim());
+		expect(narrow).toHaveLength(3);
+		expect(narrow[2]).toContain("+1");
 		mode.setTodos([]);
 		expect(todoRows(mode, 80)).toHaveLength(0);
 	});
 
-	it("omits the roman numeral for a lone stage and caps long stage lists with an overflow row", () => {
-		mode.setTodos(todos("Tasks", { alpha: "pending", beta: "pending" }));
-		let lines = todoRows(mode, 80);
-		expect(lines.find(line => line.includes("TODO"))?.trim()).toBe("TODO");
-		expect(rowsWith(lines, "Tasks", "0/2")).toBe(true);
-		expect(rowsWith(lines, "I. Tasks")).toBe(false);
-		expect(rowsWith(lines, "alpha")).toBe(true);
+	it("previews just the next stage on the third row, then rolls into it", () => {
+		const later = [
+			...todos("Publish", { upload: "pending", verify: "pending" }),
+			...todos("Next", { monitor: "pending" }),
+		];
+		mode.setTodos([...todos("Volume ready", { first: "completed", "last check": "in_progress" }), ...later]);
+		const before = todoRows(mode, 80).filter(row => row.trim());
+		expect(before).toHaveLength(3);
+		expect(before[1]).toContain("last check");
+		expect(before[2]).toMatch(/II\. Publish.*0\/2/);
+		expect(before.join("\n")).not.toMatch(/upload|verify|III\. Next/);
 
-		// The active stage and the four after it render; the rest collapse into one row.
-		const names = ["Discovery", "Two", "Three", "Four", "Five", "Six", "Seven"];
-		mode.setTodos(names.flatMap(name => todos(name, { [`${name} task`]: "pending" })));
-		lines = todoRows(mode, 80);
-		expect(rowsWith(lines, "II. Two")).toBe(true);
-		expect(rowsWith(lines, "V. Five")).toBe(true);
-		expect(rowsWith(lines, "Six")).toBe(false);
-		expect(rowsWith(lines, "2 more stages")).toBe(true);
-		expect(lines.find(line => line.includes("TODO"))?.trim()).toBe("TODO");
+		mode.setTodos([...todos("Volume ready", { first: "completed", "last check": "completed" }), ...later]);
+		const after = todoRows(mode, 80).filter(row => row.trim());
+		expect(after[0]).toMatch(/TODO.*II\. Publish.*0\/2/);
+		expect(after[1]).toContain("upload");
+		expect(after[2]).toContain("verify");
+		expect(after[2]).not.toMatch(/\+\d/);
 	});
 
-	it("wraps a row wider than the panel beneath its own content instead of the panel edge", () => {
+	it("follows a task started out of order instead of an earlier pending stage", () => {
+		mode.setTodos([
+			...todos("Preparation", { "unstarted setup": "pending" }),
+			...todos("Publish", { upload: "in_progress", verify: "pending" }),
+		]);
+		const lines = todoRows(mode, 80).filter(row => row.trim());
+		expect(lines[0]).toMatch(/TODO.*II\. Publish/);
+		expect(lines[1]).toContain("upload");
+		expect(lines[2]).toContain("verify");
+		expect(lines.join("\n")).not.toContain("unstarted setup");
+	});
+
+	it("wraps expanded rows beneath their own content instead of the panel edge", () => {
+		mode.setTodoExpanded(true);
 		mode.setTodos(
 			todos("A stage whose name is far too long to fit on one sixty column row, stage-end", {
 				finished: "completed",
@@ -514,6 +551,7 @@ describe("InteractiveMode todo HUD", () => {
 	});
 
 	it("keeps a wrapped task hanging when a theme switch re-renders the panel", async () => {
+		mode.setTodoExpanded(true);
 		const long =
 			"a task described at such length that it cannot fit on one row of the panel even at 120 columns, so it wraps";
 		mode.setTodos(todos("Stage", { [long]: "in_progress", short: "pending" }));
@@ -540,50 +578,23 @@ describe("InteractiveMode todo HUD", () => {
 		await mode.handleTodoCommand("collapse");
 		await mode.handleTodoCommand("collapse");
 		expect(render()).not.toContain("Task 8");
-		expect(render()).toContain("3 more todos");
+		expect(render()).toContain("+6");
 	});
 
-	describe("compact todo for small terminal height (< 18 rows)", () => {
-		beforeEach(() => harness.term.start());
-
-		async function setTerminalRows(rows: number): Promise<void> {
-			harness.term.resize(120, rows);
-			await harness.term.waitFor(() => mode.shell.size().rows === rows);
-		}
-
-		it("switches between the tree HUD and a right-aligned status line (a done summary once finished) on resize", async () => {
-			mode.setTodos(
-				todos("Phase 1", { Setup: "completed", "Create API endpoints": "in_progress", Tests: "pending" }),
-			);
-			expect(todoRows(mode, 100).length).toBeGreaterThan(0);
-			expect(statusLine(mode)).toBe("");
-
-			await setTerminalRows(15);
-			expect(todoRows(mode, 100)).toHaveLength(0);
-			const line = statusLine(mode);
-			expect(line).toContain("TODO 1/3");
-			expect(line.trimEnd()).toEndWith("Create API endpoints");
-			expect(line).toStartWith(" ");
-			mode.setTodos(todos("Tasks", { "Task 1": "completed", "Task 2": "completed" }));
-			expect(statusLine(mode)).toContain("TODO 2/2");
-			expect(statusLine(mode)).toContain("done");
-
-			await setTerminalRows(24);
-			expect(todoRows(mode, 100).length).toBeGreaterThan(0);
-			expect(statusLine(mode)).toBe("");
-		});
-
-		it("places compact todo on the right side of the active loader / intent spinner", async () => {
-			await setTerminalRows(14);
-			mode.setTodos(todos("Tasks", { "Inspect server": "in_progress", "Deploy fix": "pending" }));
-			mode.ensureWorkingRow();
-			mode.setWorkingMessage("Reading src/index.ts (esc to interrupt)");
-
-			expect(todoRows(mode)).toHaveLength(0);
-			const line = statusLine(mode, 120);
-			expect(line).toContain("Inspect server");
-			expect(line.indexOf("Reading src/index.ts")).toBeGreaterThanOrEqual(0);
-			expect(line.indexOf("Reading src/index.ts")).toBeLessThan(line.indexOf("TODO 0/2"));
-		});
+	it("keeps three Todo rows separate from status when the terminal shrinks", async () => {
+		harness.term.start();
+		mode.setTodos(todos("Plan", { Setup: "completed", "Inspect server": "in_progress", "Deploy fix": "pending" }));
+		mode.ensureWorkingRow();
+		mode.setWorkingMessage("Reading src/index.ts (esc to interrupt)");
+		harness.term.resize(120, 14);
+		await harness.term.waitFor(() => mode.shell.size().rows === 14);
+		const preview = todoRows(mode, 100).filter(row => row.trim());
+		expect(preview).toHaveLength(3);
+		expect(preview[1]).toContain("Inspect server");
+		expect(preview[2]).toContain("Deploy fix");
+		expect(statusLine(mode)).toContain("Reading src/index.ts");
+		expect(statusLine(mode)).not.toContain("TODO");
+		await mode.handleTodoCommand("expand");
+		expect(todoRows(mode, 100).join("\n")).toContain("Setup");
 	});
 });

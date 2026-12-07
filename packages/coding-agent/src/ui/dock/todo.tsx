@@ -2,16 +2,9 @@
 /**
  * The todo HUD: the session's plan, docked above the composer.
  *
- * Both renderers show one stage window. Collapsed: the active stage (its
- * open tasks, at most five, the last closed ones leading and a summary row
- * for the rest) and up to four following stages as their titles, then
- * `… n more stages`. Expanded (`/todo expand`): every stage with every task.
- *
- * - Terminal (`todo` slot, `src/ui/styles/dock/todo.ts`): a blank row, `TODO`,
- *   then the window on a spine (`├─` per stage, `│` between) that ends in a
- *   short elbow tail; overall progress fills the spine, bend and tail in
- *   reading order. Under 18 terminal rows the HUD folds into the status row
- *   (`TODO 2/5 · ☐ next task`) instead.
+ * Collapsed: the current stage and at most two open tasks. If only one task
+ * remains, preview the next stage's title. Expanded: the complete plan.
+ * The terminal preview occupies three rows at any height.
  * - Natively the todo lives in the activity line of the `status` slot:
  *   {@link TodoChecklist}, a `checklist` HUD pill holding the whole plan, or
  *   on a host without `checklist` {@link TodoHud}'s tree with a progress bar.
@@ -21,20 +14,11 @@ import type { TspChecklistItem, TspChecklistPhase, TspSpan, TspTreeNode } from "
 import {
 	formatPhaseDisplayName,
 	isClosedTodo,
-	selectCollapsedTodos,
 	type TodoItem,
 	type TodoPhase,
 	todoMatchesAnyDescription,
 } from "../../tools/details/todo";
-import { formatMoreItems } from "../../utils/render-utils";
 import "../styles/dock";
-
-/** Stages shown after the active one while collapsed. */
-const FOLLOWING_STAGES = 4;
-/** Open tasks of the active stage previewed while collapsed. */
-const ACTIVE_TASKS = 5;
-/** Terminal heights below this fold the HUD into the status row. */
-export const TODO_COMPACT_ROWS = 18;
 
 /** What the HUD shows; the controller feeds it from the session's todo state. */
 export class TodoHudModel {
@@ -44,8 +28,6 @@ export class TodoHudModel {
 	readonly expanded = signal(false);
 	/** Dismissed (`/todo hide`, the auto-clear after a finished plan). */
 	readonly hidden = signal(false);
-	/** The terminal is shorter than {@link TODO_COMPACT_ROWS}: the status row carries the plan. */
-	readonly compact = signal(false);
 	/** Descriptions of the running subagents: a pending task they match lights up. */
 	readonly descriptions = signal<readonly string[]>([]);
 
@@ -64,11 +46,8 @@ export interface TodoStageView {
 	readonly name: string;
 	readonly active: boolean;
 	readonly closed: number;
-	/** Tasks shown under the title (active or expanded stages), and the collapsed summary row. */
-	readonly tasks?: {
-		readonly items: readonly TodoItem[];
-		readonly summary: string;
-	};
+	/** Visible tasks, or undefined for a previewed next-stage title. */
+	readonly tasks?: readonly TodoItem[];
 }
 
 /** The stage window both renderers draw. */
@@ -77,8 +56,9 @@ export interface TodoWindow {
 	readonly phases: readonly TodoPhase[];
 	readonly multi: boolean;
 	readonly stages: readonly TodoStageView[];
-	/** Stages after the window (`… n more stages`). */
-	readonly hiddenStages: number;
+	readonly expanded: boolean;
+	/** Open tasks in the active stage that are not shown in the preview. */
+	readonly hiddenTasks: number;
 	readonly closed: number;
 	readonly total: number;
 	/** A pending task a running subagent works on. */
@@ -87,6 +67,8 @@ export interface TodoWindow {
 
 /** The stage the plan is at: the first with open work, else the last. */
 function activeIndex(phases: readonly TodoPhase[]): number {
+	const running = phases.findIndex(phase => phase.tasks.some(task => task.status === "in_progress"));
+	if (running !== -1) return running;
 	const index = phases.findIndex(phase => phase.tasks.some(task => !isClosedTodo(task)));
 	return index < 0 ? phases.length - 1 : index;
 }
@@ -103,26 +85,23 @@ export function todoWindow(
 		descriptions.length > 0 && todoMatchesAnyDescription(todo.content, descriptions);
 	const multi = phases.length > 1;
 	const active = activeIndex(phases);
+	const open = expanded ? [] : phases[active]!.tasks.filter(task => !isClosedTodo(task));
+	const current = open.find(task => task.status === "in_progress") ?? open.find(matched) ?? open[0];
+	const next = open.find(task => task !== current);
+	const preview = current ? (next ? [current, next] : [current]) : [];
 	const base = expanded ? 0 : active;
-	const end = expanded ? phases.length : Math.min(phases.length, base + 1 + FOLLOWING_STAGES);
+	const end = expanded ? phases.length : Math.min(phases.length, active + (next ? 1 : 2));
 	const stages: TodoStageView[] = [];
 	for (let index = base; index < end; index++) {
 		const phase = phases[index]!;
 		const isActive = index === active;
-		const open = expanded || isActive;
 		stages.push({
 			phase,
 			index,
 			name: multi ? formatPhaseDisplayName(phase.name, index + 1) : phase.name,
 			active: isActive,
 			closed: phase.tasks.filter(isClosedTodo).length,
-			...(open
-				? {
-						tasks: expanded
-							? { items: phase.tasks, summary: "" }
-							: selectCollapsedTodos(phase.tasks, matched, ACTIVE_TASKS),
-					}
-				: {}),
+			tasks: expanded ? phase.tasks : isActive ? preview : undefined,
 		});
 	}
 	let closed = 0;
@@ -135,28 +114,12 @@ export function todoWindow(
 		phases,
 		multi,
 		stages,
-		hiddenStages: phases.length - end,
+		expanded,
+		hiddenTasks: open.length - preview.length,
 		closed,
 		total,
 		matched,
 	};
-}
-
-/** The task the plan is on: the one in progress, else the first pending. */
-export function nextTodo(phases: readonly TodoPhase[]): TodoItem | undefined {
-	let pending: TodoItem | undefined;
-	for (const phase of phases) {
-		for (const task of phase.tasks) {
-			if (task.status === "in_progress") return task;
-			if (!pending && task.status === "pending") pending = task;
-		}
-	}
-	return pending;
-}
-
-/** `… 3 more stages`. */
-export function moreStages(count: number): string {
-	return formatMoreItems(count, "stage");
 }
 
 function taskNode(todo: TodoItem, id: string, matched: boolean): TspTreeNode {
@@ -177,14 +140,9 @@ function taskNode(todo: TodoItem, id: string, matched: boolean): TspTreeNode {
 /** The window as tree nodes: stages (open ones with their tasks) and the summary rows. */
 export function todoTreeNodes(view: TodoWindow): TspTreeNode[] {
 	const nodes: TspTreeNode[] = view.stages.map(stage => {
-		const children = stage.tasks?.items.map(todo =>
+		const children = stage.tasks?.map(todo =>
 			taskNode(todo, `${stage.index}.${stage.phase.tasks.indexOf(todo)}`, view.matched(todo)),
 		);
-		if (children && stage.tasks?.summary)
-			children.push({
-				id: `${stage.index}.more`,
-				label: [{ t: stage.tasks.summary, s: "muted" }],
-			});
 		return {
 			id: `${stage.index}`,
 			label: [
@@ -195,11 +153,6 @@ export function todoTreeNodes(view: TodoWindow): TspTreeNode[] {
 			children,
 		};
 	});
-	if (view.hiddenStages > 0)
-		nodes.push({
-			id: "more",
-			label: [{ t: moreStages(view.hiddenStages), s: "muted" }],
-		});
 	return nodes;
 }
 

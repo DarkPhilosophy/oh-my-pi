@@ -33,6 +33,11 @@ export interface TodoCompletionTransition {
 	content: string;
 }
 
+/** A committed change, retained so replay does not have to infer it from tool arguments. */
+export interface TodoToolChange extends TodoCompletionTransition {
+	kind: "added" | "removed" | TodoStatus;
+}
+
 /** Todo snapshot and transitions displayed after an operation. */
 export interface TodoToolDetails {
 	/** Operation that produced this snapshot; absent on legacy transcript entries. */
@@ -40,6 +45,8 @@ export interface TodoToolDetails {
 	phases: TodoPhase[];
 	storage: "session" | "memory";
 	completedTasks?: TodoCompletionTransition[];
+	todoChanges?: TodoToolChange[];
+	todoErrors?: string[];
 	/** The todo backend kept a valid change from committing: the payload was fine, so the call gets no retry reminder. */
 	uncommitted?: "refused" | "stale";
 }

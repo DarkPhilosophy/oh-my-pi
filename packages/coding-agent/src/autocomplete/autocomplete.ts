@@ -177,6 +177,14 @@ export interface SlashCommand {
 	getInlineHint?(argumentText: string): string | null;
 }
 
+export interface AutocompleteResult {
+	items: AutocompleteItem[];
+	prefix: string;
+	commandArgument?: boolean;
+	/** A filesystem listing, not a command, mention, or text prediction. */
+	fileList?: true;
+}
+
 export interface AutocompleteProvider {
 	/**
 	 * Get autocomplete suggestions for current text/cursor position. Expensive providers SHOULD stop when `signal` aborts.
@@ -187,13 +195,8 @@ export interface AutocompleteProvider {
 		cursorLine: number,
 		cursorCol: number,
 		signal?: AbortSignal,
-		onPartial?: (suggestions: { items: AutocompleteItem[]; prefix: string }) => void,
-	): Promise<{
-		items: AutocompleteItem[];
-		prefix: string; // What we're matching against (e.g., "/" or "src/")
-		/** Suggestions supplied by a matched slash command's argument provider. */
-		commandArgument?: boolean;
-	} | null>;
+		onPartial?: (suggestions: AutocompleteResult) => void,
+	): Promise<AutocompleteResult | null>;
 
 	/** Apply the selected item and return new text + cursor position */
 	applyCompletion(
@@ -243,7 +246,7 @@ export interface AutocompleteProvider {
 		cursorLine: number,
 		cursorCol: number,
 		signal?: AbortSignal,
-	): Promise<{ items: AutocompleteItem[]; prefix: string; commandArgument?: boolean } | null>;
+	): Promise<AutocompleteResult | null>;
 
 	/** Whether a Tab press should attempt file completion at the cursor. */
 	shouldTriggerFileCompletion?(lines: string[], cursorLine: number, cursorCol: number): boolean;
@@ -562,8 +565,8 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 		cursorLine: number,
 		cursorCol: number,
 		signal?: AbortSignal,
-		onPartial?: (suggestions: { items: AutocompleteItem[]; prefix: string; commandArgument?: boolean }) => void,
-	): Promise<{ items: AutocompleteItem[]; prefix: string; commandArgument?: boolean } | null> {
+		onPartial?: (suggestions: AutocompleteResult) => void,
+	): Promise<AutocompleteResult | null> {
 		if (signal?.aborted) return null;
 		const currentLine = lines[cursorLine] || "";
 		const textBeforeCursor = currentLine.slice(0, cursorCol);
@@ -690,7 +693,7 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 			const suggestions = await this.#getFileSuggestions(pathMatch);
 			if (suggestions.length === 0) return null;
 
-			return { items: suggestions, prefix: pathMatch, commandArgument };
+			return { items: suggestions, prefix: pathMatch, commandArgument, fileList: true };
 		}
 
 		return null;
@@ -1113,7 +1116,7 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 		cursorLine: number,
 		cursorCol: number,
 		signal?: AbortSignal,
-	): Promise<{ items: AutocompleteItem[]; prefix: string; commandArgument?: boolean } | null> {
+	): Promise<AutocompleteResult | null> {
 		if (signal?.aborted) return null;
 		const currentLine = lines[cursorLine] || "";
 		const textBeforeCursor = currentLine.slice(0, cursorCol);
@@ -1136,7 +1139,7 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 			const suggestions = await this.#getFileSuggestions(pathMatch);
 			if (suggestions.length === 0) return null;
 
-			return { items: suggestions, prefix: pathMatch, commandArgument };
+			return { items: suggestions, prefix: pathMatch, commandArgument, fileList: true };
 		}
 
 		return null;

@@ -84,7 +84,7 @@ export interface MarkdownOptions {
 	 * at the end of a table keeps the table's layout and height.
 	 */
 	readonly stream?: boolean;
-	/** Offer wrapped rows from an unfinished paragraph or fence line to terminal history. */
+	/** Offer finished list items and wrapped prose or fence lines to terminal history. */
 	readonly streamProseRows?: boolean;
 	/** Retained by each terminal Markdown node; only acknowledged table rows can pin column widths. */
 	readonly tableLayout?: MarkdownTableLayout;
@@ -631,10 +631,17 @@ function listMarker(token: Tokens.List, index: number): string {
 	return `${start + index}. `;
 }
 
-function renderList(r: Renderer, token: Tokens.List, width: number, ctx: InlineContext): Row[] {
+function renderList(
+	r: Renderer,
+	token: Tokens.List,
+	width: number,
+	ctx: InlineContext,
+	progress?: { items: number; rows: number },
+): Row[] {
 	const out: Row[] = [];
 	token.items.forEach((item, index) => {
 		out.push(...renderListItem(r, item, listMarker(token, index), width, ctx));
+		if (progress && index + 1 === progress.items) progress.rows = out.length;
 	});
 	return out;
 }
@@ -1128,6 +1135,42 @@ function streamingFence(
 	return { rows: padRows(rows, width, options.paddingX ?? 0), stable: complete.rows };
 }
 
+/** Once a new list item begins, the preceding items can leave the viewport. */
+function streamingList(
+	tokens: readonly Token[],
+	start: number,
+	inner: number,
+	width: number,
+	options: MarkdownOptions,
+): MarkdownFrame | undefined {
+	let list: Tokens.List | undefined;
+	for (let i = start; i < tokens.length; i++) {
+		const token = tokens[i]!;
+		if (isBlank(token)) continue;
+		if (list || token.type !== "list") return undefined;
+		list = token as Tokens.List;
+	}
+	if (!list || list.items.length < 2) return undefined;
+	// Publish only simple prose items. Leave nested blocks and constructs
+	// that may depend on later input in the mutable tail.
+	let items = 0;
+	while (items < list.items.length - 1) {
+		const item = list.items[items]!;
+		if (
+			item.raw.includes("[") ||
+			CROSS_BLOCK.test(item.raw) ||
+			item.tokens.some(token => !isBlank(token) && token.type !== "text" && token.type !== "paragraph")
+		)
+			break;
+		items++;
+	}
+	if (items === 0) return undefined;
+	const r = createRenderer([list], width, options, true);
+	const progress = { items, rows: 0 };
+	const rows = renderList(r, list, inner, r.prose, progress);
+	return { rows: padRows(rows, width, options.paddingX ?? 0), stable: progress.rows };
+}
+
 /**
  * Keep the unfinished word and its soft-wrap seam live. A plain paragraph can still become a
  * Setext heading on a later update; the terminal verifies written rows and replays on that change.
@@ -1190,9 +1233,9 @@ function withHostLook(options: MarkdownOptions): MarkdownOptions {
 /**
  * Rows of `source` at `width` and the stable prefix among them: the rows of
  * every block before the last one being written (and the blank row after
- * them), plus the top padding, plus the finished lines when that last block
- * is a fenced code block ({@link streamingFence}). With `stream` off nothing is
- * stable: the caller owns the whole document.
+ * them), plus the top padding, plus finished fence lines, list items, or
+ * table rows in the live block when eligible. With `stream` off nothing
+ * is stable: the caller owns the whole document.
  */
 export function renderMarkdownFrame(source: string, width: number, given: MarkdownOptions): MarkdownFrame {
 	if (!source.trim()) return { rows: [], stable: 0 };
@@ -1225,14 +1268,18 @@ export function renderMarkdownFrame(source: string, width: number, given: Markdo
 	// With reference definitions every block resolves them against the ones before it, the open tail
 	// too: rows are a function of the source up to them, whatever the settled count is.
 	const defined = lexed.links !== "";
-	const fence = streamingFence(tokens, settled, inner, width, options);
+	const liveBlock =
+		streamingFence(tokens, settled, inner, width, options) ??
+		(options.streamProseRows && !defined && figureIndex < 0
+			? streamingList(tokens, settled, inner, width, options)
+			: undefined);
 	if (settled === 0) {
 		const rows =
-			fence?.rows ??
+			liveBlock?.rows ??
 			(defined
 				? renderPriorDefinitions(tokens, 0, inner, width, options, true, copy, tables)
 				: renderPart(tokens, inner, width, options, key, true, copy, tables));
-		const ready = fence?.stable ?? (options.streamProseRows ? streamingProseRows(tokens, 0, inner, rows.length) : 0);
+		const ready = liveBlock?.stable ?? (options.streamProseRows ? streamingProseRows(tokens, 0, inner, rows.length) : 0);
 		const stable = ready > 0 ? paddingY + ready : 0;
 		return {
 			rows: paddingY > 0 ? padVertically(rows, width, paddingY, []) : rows,
@@ -1266,7 +1313,7 @@ export function renderMarkdownFrame(source: string, width: number, given: Markdo
 		if (settledKey !== undefined) settledHeads.set(settledKey, headRows);
 	} else if (tables) tables.index += headTables;
 	const tailRows =
-		fence?.rows ??
+		liveBlock?.rows ??
 		(defined
 			? renderPriorDefinitions(tokens, settled, inner, width, options, true, copy, tables)
 			: renderPart(tokens.slice(settled), inner, width, options, key, true, copy, tables));
@@ -1277,7 +1324,7 @@ export function renderMarkdownFrame(source: string, width: number, given: Markdo
 	const prose =
 		options.streamProseRows && figureIndex < 0 ? streamingProseRows(tokens, settled, inner, tailRows.length) : 0;
 	const tailStart = rows.length + (separator ? 1 : 0);
-	const stable = tailStart + (fence?.stable ?? prose);
+	const stable = tailStart + (liveBlock?.stable ?? prose);
 	if (separator) rows.push(spaces(width));
 	for (const row of tailRows) rows.push(row);
 	for (let i = 0; i < paddingY; i++) rows.push(spaces(width));

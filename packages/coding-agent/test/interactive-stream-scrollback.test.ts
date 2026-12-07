@@ -79,3 +79,51 @@ it.each(["continuous", "paragraph", "text", "typescript", "partial-fence"])(
 	},
 	30_000,
 );
+
+it.each([
+	{ label: "without resize", resize: false, smooth: false },
+	{ label: "across resize", resize: true, smooth: false },
+	{ label: "across resize during smooth reveal", resize: true, smooth: true },
+])("publishes the finished items of a list after a table $label", async ({ resize, smooth }) => {
+	const { mode, session, term } = fixture;
+	cfgDisplaySmoothStreaming.override(session.settings, smooth);
+	await mode.init({ suppressWelcomeIntro: true });
+
+	let text = "| Phase | Work |\n| --- | --- |\n| Decode | TABLE_MARK |\n";
+	await mode.eventController.handleEvent({ type: "message_start", message: reply(text) });
+	for (let index = 1; index <= 8; index++) {
+		text += `| Render | Frame ${index} |\n`;
+		await mode.eventController.syncAssistantMessage(reply(text));
+		await paint();
+	}
+	expect(term.scrollback().join("\n")).toContain("TABLE_MARK");
+
+	text += "\n";
+	for (let index = 1; index <= 12; index++) {
+		if (resize && index === 7) {
+			term.resize(46, 12);
+			await term.waitFor(() => mode.shell.size().rows === 12 && mode.shell.size().columns === 46);
+		}
+		const lastWord = `tail-${index}`;
+		text += `${index}. **ITEM_${index}** ${"wrapped content ".repeat(9)}${lastWord}\n`;
+		await mode.eventController.syncAssistantMessage(reply(text));
+		if (smooth) await term.waitFor(screen => screen.some(row => row.includes(lastWord)));
+		await paint();
+	}
+
+	const history = term.scrollback().join("\n");
+	expect(history).toContain("TABLE_MARK");
+	expect(history).toContain("ITEM_1 ");
+	const expected = Array.from({ length: 12 }, (_, i) => `ITEM_${i + 1}`);
+	for (const ending of ["", "\nFinished response."]) {
+		if (ending) {
+			const final = reply(text + ending);
+			session.sessionManager.appendMessage(final);
+			await mode.eventController.handleEvent({ type: "message_end", message: final });
+			await paint();
+		}
+		const screenAndHistory = term.text();
+		expect(Array.from(screenAndHistory.matchAll(/ITEM_\d+/g), match => match[0])).toEqual(expected);
+		expect(screenAndHistory).toMatch(/└[─┴]+┘[ \t]*\n[ \t]*\n[ \t]*1\. ITEM_1 /);
+	}
+}, 30_000);

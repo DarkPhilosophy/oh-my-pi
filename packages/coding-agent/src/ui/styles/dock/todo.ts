@@ -1,5 +1,6 @@
 /**
- * Terminal look of the todo HUD (`col` `omp.hud.todo`): a blank row, a bold
+ * Collapsed: a fixed three-row preview (stage, current task, next task or stage).
+ * Expanded: a blank row, a bold
  * accent `TODO`, then the stage window one cell in on a spine. Each stage
  * block opens with `├─ ` and continues with `│  `; stage titles are bold
  * accent (active) or muted, with a dim ` · done/total`; tasks hang off dim
@@ -8,17 +9,15 @@
  * dim), notes counted as a dim italic superscript. An elbow tail `└─────`
  * closes the spine; overall progress paints spine, bend and tail accent in
  * reading order. Wide rows wrap under their own content beside the spine.
- *
- * `todoCompactLine` is the folded form the status row docks right on short
- * terminals: `TODO 2/5 · ☐ next task`.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
-import { replaceTabs, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { singleLine } from "@oh-my-pi/pi-tui/text/sanitize";
+import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { terminalPaddingX } from "../terminal-padding";
 import type { TodoItem } from "../../../tools/details/todo";
-import { moreStages, nextTodo, type TodoHudModel, type TodoWindow } from "../../dock/todo";
+import type { TodoHudModel, TodoStageView, TodoWindow } from "../../dock/todo";
 import { termOf } from "../messages/fill";
 
 /** Cells of the closing tail (hook plus horizontals). */
@@ -77,8 +76,7 @@ function windowRows(theme: Theme, view: TodoWindow): ContentRow[] {
 		});
 		const tasks = stage.tasks;
 		if (!tasks) continue;
-		const lines = tasks.items.map(todo => todoLine(theme, todo, view.matched(todo)));
-		if (tasks.summary) lines.push(theme.fg("muted", tasks.summary));
+		const lines = tasks.map(todo => todoLine(theme, todo, view.matched(todo)));
 		lines.forEach((body, index) => {
 			const last = index === lines.length - 1;
 			const branch = tree.symbol(last ? "tree.last" : "tree.branch");
@@ -92,14 +90,6 @@ function windowRows(theme: Theme, view: TodoWindow): ContentRow[] {
 			});
 		});
 	}
-	if (view.hiddenStages > 0)
-		rows.push({
-			lead: "",
-			hang: "",
-			leadWidth: 0,
-			body: theme.fg("muted", moreStages(view.hiddenStages)),
-			opens: true,
-		});
 	return rows;
 }
 
@@ -135,21 +125,51 @@ export function todoHudRows(theme: Theme, view: TodoWindow, width: number): stri
 	return rows;
 }
 
-/** `TODO 2/5 · ☐ next task` (or `☑ done`): the plan folded into the status row. */
-export function todoCompactLine(theme: Theme, view: TodoWindow): string {
-	const header = `${theme.style("strong", theme.fg("accent", "TODO"))} ${theme.fg("dim", `${view.closed}/${view.total}`)}`;
-	const next = nextTodo(view.phases);
-	const task = next
-		? todoLine(theme, next, view.matched(next))
-		: theme.fg("success", `${theme.symbols.symbol("checkbox.checked")} done`);
-	return `${header} ${theme.fg("dim", "·")} ${task}`;
+function previewRows(cx: PaintContext, view: TodoWindow): string[] {
+	const { theme } = cx;
+	const symbols = theme.symbols;
+	const dim = (text: string) => theme.fg("dim", text);
+	const title = theme.style("strong", theme.fg("accent", "TODO"));
+	const hidden = view.hiddenTasks > 0 ? `+${view.hiddenTasks}` : "";
+	const gutter = Math.max(visibleWidth(title), hidden.length);
+	const pad = " ".repeat(terminalPaddingX());
+	const width = Math.max(0, cx.width - pad.length * 2);
+	const line = (label: string, content: string) =>
+		`${pad}${truncate(singleLine(`${label}${" ".repeat(gutter - visibleWidth(label) + 1)}${content}`), width)}`;
+	const branch = dim(symbols.symbol("tree.branch"));
+	const spine = dim(symbols.symbol("tree.vertical"));
+	const stageRow = (label: string, stage: TodoStageView) => {
+		const name = stage.active ? theme.style("strong", theme.fg("accent", stage.name)) : theme.fg("muted", stage.name);
+		return line(label, `${branch} ${name}${dim(` · ${stage.closed}/${stage.phase.tasks.length}`)}`);
+	};
+	const [stage, following] = view.stages;
+	if (!stage) return [];
+	const [current, next] = stage.tasks ?? [];
+	if (!current) return [stageRow(title, stage)];
+	const running = current.status === "in_progress" || view.matched(current);
+	const indicator = symbols.symbol("status.running");
+	const indicatorWidth = visibleWidth(indicator);
+	const taskRow = (label: string, task: TodoItem, active: boolean) =>
+		line(
+			label,
+			`${spine}${active ? theme.fg("accent", indicator) : " ".repeat(indicatorWidth)} ${branch} ${todoLine(
+				theme,
+				task,
+				view.matched(task),
+			)}`,
+		);
+	return [
+		stageRow(title, stage),
+		taskRow("", current, running),
+		next ? taskRow(dim(hidden), next, false) : following ? stageRow("", following) : "",
+	];
 }
 
 function paintTodoHud(node: UiNode, cx: PaintContext): Block {
 	const model = termOf<{ todo: TodoHudModel }>(node).todo;
 	const view = model?.window();
-	if (!model || !view || model.compact()) return EMPTY_BLOCK;
-	return { rows: todoHudRows(cx.theme, view, cx.width) };
+	if (!view) return EMPTY_BLOCK;
+	return { rows: view.expanded ? todoHudRows(cx.theme, view, cx.width) : previewRows(cx, view) };
 }
 
 defineRolePainter("col", "omp.hud.todo", paintTodoHud);

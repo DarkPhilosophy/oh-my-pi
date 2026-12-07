@@ -159,6 +159,69 @@ describe("AgentSession queued steer delivery", () => {
 		);
 	}
 
+	it.each(["steer", "followUp"] as const)("preserves each rich or plain %s in a coalesced burst", async mode => {
+		const { session, sessionManager, mock } = createSession(["initial answer", "queued answer"]);
+		if (mode === "steer") session.setSteeringMode("coalescing", false);
+		else session.setFollowUpMode("coalescing", false);
+		const ctx = createInteractiveModeContext({
+			session,
+			sessionManager,
+			withLocalSubmission: async (_text, submit) => submit(),
+			hasActiveBtw: () => false,
+			hasActiveOmfg: () => false,
+		});
+		const input = new InputController(ctx);
+		input.setupEditorSubmitHandler();
+		const submit = async (text: string, structured = true) => {
+			if (mode === "steer") {
+				ctx.composer.onSubmit!(text, [text]);
+				await input.waitForSubmissionDispatches();
+			} else if (structured) await session.prompt(text, { streamingBehavior: mode, richText: [text] });
+			else await session.followUp(text);
+		};
+		const queue = mode === "steer" ? "steering" : "followUp";
+		const long = `second paragraph\n\n${"many words ".repeat(1200)}end of second paragraph`;
+		const later = Array.from({ length: 8 }, (_, index) => `paragraph ${index + 3}`);
+		const expected = ["first paragraph", long, ...later].join("\n");
+		const queued = await runWithYield(session, async () => {
+			await submit("first paragraph");
+			await submit(long);
+			for (const [index, paragraph] of later.entries()) await submit(paragraph, index % 2 !== 0);
+			return session.getQueuedMessages();
+		});
+
+		expect(mock.calls).toHaveLength(2);
+		const delivered = mock.calls[1]!.context.messages.filter(message => message.role === "user").at(-1);
+		expect(delivered && userText(delivered)).toContain(expected);
+		expect(queued[queue]).toEqual([expected]);
+		expect(queued.richText?.[queue]).toEqual([[expected]]);
+		const stored = sessionManager.getBranch().flatMap(entry => (entry.type === "message" ? [entry.message] : []));
+		const persisted = stored.filter(message => message.role === "user").at(-1);
+		expect(persisted && userText(persisted)).toContain(expected);
+		expect(session.getQueuedMessages()[queue]).toEqual([]);
+	});
+
+	it("restores every coalesced Steer paragraph and both image atoms through dequeue", async () => {
+		const { session, mock } = createSession(["initial answer"]);
+		session.setSteeringMode("coalescing", false);
+		const restored = await runWithYield(session, async () => {
+			await session.steer("first ", [IMAGE], { richText: ["first ", { type: "image", n: 1 }] });
+			await session.steer("second ", [PATH_PASTED_IMAGE], { richText: ["second ", { type: "image", n: 1 }] });
+			await session.steer("third");
+			return session.popLastQueuedMessage();
+		});
+		expect(restored?.text).toBe("first \nsecond \nthird");
+		expect(restored?.richText).toMatchObject([
+			"first ",
+			{ type: "image", n: 1 },
+			"\nsecond ",
+			{ type: "image", n: 2 },
+			"\nthird",
+		]);
+		expect(restored?.images).toHaveLength(2);
+		expect(mock.calls).toHaveLength(1);
+	});
+
 	it("delivers a collab steer that lands at the run's yield boundary", async () => {
 		const { session, sessionManager, mock } = createSession(["host answer", "ack guest"]);
 		const streamingAtInject = await runWithYield(session, async () => {

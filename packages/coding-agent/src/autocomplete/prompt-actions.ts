@@ -13,6 +13,7 @@ import { formatKeyHints } from "../ui/keys/hints";
 import {
 	type AutocompleteItem,
 	type AutocompleteProvider,
+	type AutocompleteResult,
 	CombinedAutocompleteProvider,
 	findLeadingSlashCommandStart,
 	type ModelMentionCompletion,
@@ -275,8 +276,8 @@ export class PromptActionAutocompleteProvider implements AutocompleteProvider {
 		cursorLine: number,
 		cursorCol: number,
 		signal?: AbortSignal,
-		onPartial?: (suggestions: { items: AutocompleteItem[]; prefix: string; commandArgument?: boolean }) => void,
-	): Promise<{ items: AutocompleteItem[]; prefix: string; commandArgument?: boolean } | null> {
+		onPartial?: (suggestions: AutocompleteResult) => void,
+	): Promise<AutocompleteResult | null> {
 		if (signal?.aborted) return null;
 		const textBeforeCursor = (lines[cursorLine] || "").slice(0, cursorCol);
 		const argumentCommand = this.#argumentCommand(lines, cursorLine, textBeforeCursor);

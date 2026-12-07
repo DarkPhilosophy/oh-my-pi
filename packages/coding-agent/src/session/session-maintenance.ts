@@ -113,6 +113,8 @@ import {
 	replaceLiveMessages,
 	stripImagesFromMessage,
 } from "./messages";
+import { collectOnlineTinyCandidates } from "../tiny/online-candidates";
+import { retryFallbackAdmits } from "./retry-fallback-chains";
 import { type CompletionJournal, journalCompletion } from "./model-usage-journal";
 import { isTerminalTextAssistantAnswer } from "./queued-messages";
 import {
@@ -1569,6 +1571,7 @@ export class SessionMaintenance {
 				selectedMethod === "handoff"
 					? []
 					: this.#getCompactionModelCandidates(
+							selectedMethod,
 							this.#host.modelRegistry.getAvailable(),
 							requireProviderRemote || remoteReader
 								? candidate =>
@@ -2809,6 +2812,7 @@ export class SessionMaintenance {
 			// the guard just narrows the union.
 			if (compactionPrep.kind === "fromHook") return clear();
 			const candidates = this.#getCompactionModelCandidates(
+				method,
 				this.#host.modelRegistry.getAvailable(),
 				method === "remote" && !effectiveSettings.remoteEndpoint
 					? candidate => canUseLiveProviderNativeCompaction(candidate, model, effectiveSettings)
@@ -4077,7 +4081,33 @@ export class SessionMaintenance {
 		return candidate;
 	}
 
-	#getCompactionModelCandidates(availableModels: Model[], filter?: (model: Model) => boolean): Model[] {
+	#usesSummaryRole(method: CompactionMethod): boolean {
+		return method === "soft" && !!this.#host.settings.getModelRole("compaction");
+	}
+
+	#allowsSummaryFallback(id: number): boolean {
+		const retry = cfgRetry.get(this.#host.settings);
+		return (
+			retry.enabled &&
+			retry.modelFallback &&
+			!AIError.is(id, AIError.Flag.Abort) &&
+			!AIError.is(id, AIError.Flag.UserInterrupt) &&
+			retryFallbackAdmits(retry.fallbackOn, AIError.is(id, AIError.Flag.UsageLimit))
+		);
+	}
+
+	#getCompactionModelCandidates(
+		method: CompactionMethod,
+		availableModels: Model[],
+		filter?: (model: Model) => boolean,
+	): Model[] {
+		if (this.#usesSummaryRole(method)) {
+			const settings = this.#host.settings;
+			const offline = cfgOffline.get(settings);
+			return collectOnlineTinyCandidates(["compaction"], settings, availableModels)
+				.map(({ model }) => this.#host.modelRegistry.fitContextWindow(model, settings))
+				.filter(model => (!offline || model.provider === this.#model?.provider) && (!filter || filter(model)));
+		}
 		return this.resolveCompactionModelCandidates(this.#model, availableModels, filter);
 	}
 
@@ -4116,6 +4146,7 @@ export class SessionMaintenance {
 		}
 		addCandidate(preferredModel ?? undefined);
 		for (const role of CHAT_MODEL_ROLE_IDS) {
+			if (role === "compaction") continue; // Only the soft summarizer consumes this role.
 			addCandidate(
 				resolveRoleModelFull(this.#host.settings, role, availableModels, preferredModel ?? undefined).model,
 			);
@@ -4189,7 +4220,7 @@ export class SessionMaintenance {
 		onAttempt?: (message: AssistantMessage) => void,
 	): Promise<CompactionResult> {
 		const candidates =
-			precomputedCandidates ?? this.#getCompactionModelCandidates(this.#host.modelRegistry.getAvailable());
+			precomputedCandidates ?? this.#getCompactionModelCandidates(method, this.#host.modelRegistry.getAvailable());
 		const telemetry = resolveTelemetry(this.#host.agent.telemetry, this.#host.sessionId());
 		let nativeCompactionFailure: { error: NativeCompactionError; provider: string } | undefined;
 		const compactionJournal = this.#journalCompaction(method);
@@ -4241,6 +4272,10 @@ export class SessionMaintenance {
 				);
 			} catch (error) {
 				const id = AIError.classify(error instanceof NativeCompactionError ? error.cause : error, candidate.api);
+				if (this.#usesSummaryRole(method)) {
+					if (signal.aborted || candidate === candidates.at(-1) || !this.#allowsSummaryFallback(id)) throw error;
+					continue;
+				}
 				if (AIError.is(id, AIError.Flag.AuthFailed)) continue;
 				if (error instanceof NativeCompactionError) {
 					nativeCompactionFailure ??= { error, provider: candidate.provider };
@@ -6435,6 +6470,7 @@ export class SessionMaintenance {
 			} else {
 				const liveModel = this.#model;
 				const candidates = this.#getCompactionModelCandidates(
+					method,
 					availableModels,
 					method === "remote" && !effectiveSettings.remoteEndpoint && liveModel
 						? candidate => canUseLiveProviderNativeCompaction(candidate, liveModel, effectiveSettings)
@@ -6521,6 +6557,7 @@ export class SessionMaintenance {
 								error instanceof NativeCompactionError ? error.cause : error,
 								candidate.api,
 							);
+							if (this.#usesSummaryRole(method) && hasMoreCandidates && !this.#allowsSummaryFallback(id)) throw error;
 							if (AIError.is(id, AIError.Flag.AuthFailed)) {
 								if (!nativeCompactionFailure) lastError = this.#buildCompactionAuthError();
 								break;

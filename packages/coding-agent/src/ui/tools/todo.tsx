@@ -1,8 +1,8 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
  * Todo: the call names its operations (`done 2 tasks`, `append Ship 2
- * items`); the result is the phased list as one `checklist` (`closed/total`
- * in the head), always open.
+ * items`); a mutation shows only its committed changes until expanded.
+ * Explicit views and legacy snapshots without changes retain the checklist.
  *
  * Terminal look: `todo` (`src/ui/styles/tools/todo.ts`). The checklist's
  * `term` carries what only the terminal's collapsed view uses: the phases
@@ -13,8 +13,14 @@
  * ({@link setActiveTodoDescriptions}), as the dock's todo HUD lights it.
  */
 import { signal } from "@oh-my-pi/pi-tui";
+import { singleLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import type { TspChecklistItem, TspChecklistPhase } from "@oh-my-pi/pi-wire";
-import { todoMatchesAnyDescription, todoTaskTargets } from "../../tools/details/todo";
+import {
+	todoMatchesAnyDescription,
+	todoTaskTargets,
+	type TodoToolChange,
+	type TodoToolDetails,
+} from "../../tools/details/todo";
 import type { ToolPresenter, ToolView } from "./contract";
 import { cleanText, countText, ErrorText, NoteText } from "./agent-common";
 import { resultText } from "./default";
@@ -35,6 +41,10 @@ export interface TodoPhase {
 export interface TodoDetails {
 	readonly phases?: readonly TodoPhase[];
 	readonly storage?: string;
+	readonly op?: TodoToolDetails["op"];
+	readonly todoChanges?: readonly TodoToolChange[];
+	readonly todoErrors?: readonly string[];
+	readonly uncommitted?: TodoToolDetails["uncommitted"];
 	/** Tasks this update completed. */
 	readonly completedTasks?: readonly {
 		readonly phase: string;
@@ -126,7 +136,11 @@ export function setActiveTodoDescriptions(descriptions: readonly string[]): void
 	activeTodoDescriptions.set(descriptions);
 }
 
-function checklistPhases(phases: readonly TodoPhase[], descriptions: readonly string[]): TspChecklistPhase[] {
+function checklistPhases(
+	phases: readonly TodoPhase[],
+	descriptions: readonly string[],
+	full: boolean,
+): TspChecklistPhase[] {
 	const matched = (task: TodoItem): boolean =>
 		descriptions.length > 0 && task.status === "pending" && todoMatchesAnyDescription(task.content, descriptions);
 	return phases.map((phase, p) => ({
@@ -137,9 +151,18 @@ function checklistPhases(phases: readonly TodoPhase[], descriptions: readonly st
 			text: cleanText(task.content),
 			status: matched(task) ? "active" : STATUS[task.status],
 		})),
-		collapsed: phase.tasks.length > 0 && phase.tasks.every(isClosed),
+		collapsed: !full && phase.tasks.length > 0 && phase.tasks.every(isClosed),
 	}));
 }
+
+const CHANGE_LABEL = {
+	added: { label: "Added", tone: "accent" },
+	removed: { label: "Removed", tone: "muted" },
+	pending: { label: "Pending", tone: "muted" },
+	in_progress: { label: "Started", tone: "accent" },
+	completed: { label: "Completed", tone: "success" },
+	abandoned: { label: "Dropped", tone: "warning" },
+} as const satisfies Record<TodoToolChange["kind"], { label: string; tone: string }>;
 
 export const todoPresenter: ToolPresenter<TodoArgs, TodoDetails> = {
 	merge: true,
@@ -155,16 +178,49 @@ export const todoPresenter: ToolPresenter<TodoArgs, TodoDetails> = {
 		};
 	},
 	result(result, state, args): ToolView {
+		const details = result.details ?? {};
 		if (result.isError) {
 			return {
-				head: { title: "Todo" },
+				head: { title: "Todo", ...(details.uncommitted ? { note: "Not applied" } : {}) },
 				tone: "error",
-				body: <ErrorText message={resultText(result) || "Todo operation failed"} />,
+				body: (
+					<ErrorText message={details.todoErrors?.join("\n") || resultText(result) || "Todo operation failed"} />
+				),
 			};
 		}
-		const details = result.details ?? {};
 		const phases = (details.phases ?? []).filter(phase => phase.tasks.length > 0);
 		const total = phases.reduce((sum, phase) => sum + phase.tasks.length, 0);
+		const changes = details.todoChanges;
+		if (changes && !state.expanded) {
+			return {
+				head: {
+					title: "Todo",
+					target: changes.length ? countText(changes.length, "change") : "No changes",
+					targetKind: "text",
+				},
+				body: changes.length ? (
+					<col>
+						{changes.map(change => {
+							const { label, tone } = CHANGE_LABEL[change.kind];
+							return (
+								<text
+									wrap="none"
+									truncate="end"
+									spans={[
+										{ t: `${label}  `, s: tone },
+										{ t: singleLine(cleanText(change.content)) },
+										{ t: ` · ${singleLine(cleanText(change.phase))}`, s: "dim" },
+									]}
+								/>
+							);
+						})}
+					</col>
+				) : undefined,
+				term: { changeCount: changes.length },
+				preview: "none",
+				open: true,
+			};
+		}
 		if (total === 0)
 			return {
 				head: { title: "Todo" },
@@ -186,10 +242,13 @@ export const todoPresenter: ToolPresenter<TodoArgs, TodoDetails> = {
 				<checklist
 					key="checklist"
 					mode="full"
-					phases={() => checklistPhases(phases, state.expanded ? [] : activeTodoDescriptions())}
+					phases={() =>
+						checklistPhases(phases, state.expanded ? [] : activeTodoDescriptions(), details.op === "view")
+					}
 					term={{ touched: touchedPhases(args, phases, details), struck }}
 				/>
 			),
+			term: { full: details.op === "view" },
 			preview: "none",
 			open: true,
 		};

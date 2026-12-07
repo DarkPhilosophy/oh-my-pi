@@ -178,6 +178,27 @@ describe("compaction prefers the current session model over modelRoles.default",
 		expect(key(session!.model!)).toBe(key(current));
 	});
 
+	it.each([
+		{ status: 429, admitted: true },
+		{ status: 400, admitted: false },
+	])("uses the compaction role and its configured fallback policy on HTTP $status", async ({ status, admitted }) => {
+		const current = bundled("anthropic", "claude-sonnet-4-5");
+		const primary = bundled("opencode-go", "deepseek-v4.1-flash");
+		const fallback = bundled("openai", "gpt-5");
+		await createSession(current, makeSettings({
+			"retry.fallbackChains": { compaction: [key(fallback)] },
+			"retry.fallbackOn": "usage-limit",
+		}, { compaction: primary }), { anthropic: "test", "opencode-go": "test", openai: "test" });
+		const { attempts } = stubCompact(model =>
+			key(model) === key(fallback) ? "summary from fallback" : new AIError.ProviderHttpError("summary rejected", status, { code: admitted ? "insufficient_quota" : undefined }),
+		);
+		const pass = session!.compact(undefined, { mode: "soft" });
+		if (admitted) expect((await pass).summary).toBe("summary from fallback");
+		else await expect(pass).rejects.toThrow("summary rejected");
+		expect(attempts).toEqual(admitted ? [key(primary), key(fallback)] : [key(primary)]);
+		expect(key(session!.model!)).toBe(key(current));
+	});
+
 	it("/compact remote skips a non-remote-capable compactionModel and uses the active remote-capable model", async () => {
 		// Without filtering, the Anthropic compactionModel would run a silent local summary.
 		const current = withCompactionModel(bundled("openai", "gpt-5"), bundled("anthropic", "claude-sonnet-4-5"));

@@ -191,6 +191,44 @@ describe("markdownToPhases (/todo edit)", () => {
 });
 
 describe("TodoTool operations", () => {
+	it("renders only committed changes in the Todo card, including after replay without arguments", async () => {
+		const { run } = await init({ Volume: ["inspect mount", "run checks", "ship build"], Publish: ["tag release"] });
+		const card = async (args: Record<string, unknown>, expanded = false) => {
+			const persisted: TodoResult = JSON.parse(JSON.stringify(await run(args)));
+			return Bun.stripANSI(resultRows(persisted, expanded));
+		};
+		const done = await card({ op: "done", task: "inspect mount" });
+		expect(done).toMatch(/Completed.*inspect mount/);
+		expect(done).toMatch(/Started.*run checks/);
+		expect(done).not.toMatch(/ship build|tag release/);
+		const dropped = await card({ op: "drop", task: "run checks" });
+		expect(dropped).toMatch(/Dropped.*run checks/);
+		expect(dropped).not.toContain("inspect mount");
+		const appended = await card({ op: "append", phase: "Publish", items: ["verify upload"] });
+		expect(appended).toMatch(/Added.*verify upload/);
+		expect(appended).not.toContain("tag release");
+		const removed = await card({ op: "rm", task: "verify upload" });
+		expect(removed).toMatch(/Removed.*verify upload/);
+		const unchanged = await card({ op: "done", task: "inspect mount" });
+		expect(unchanged).toContain("No changes");
+		expect(unchanged).not.toContain("ship build");
+		const refused = await card({ op: "done", task: "missing task" });
+		expect(refused).toMatch(/Task "missing task" not found/);
+		expect(refused).not.toContain("Overall:");
+		expect(await card({ op: "view" })).toContain("tag release");
+		expect(await card({ op: "done", task: "ship build" }, true)).toContain("tag release");
+	});
+
+	it("shows the blocker without implying a refused Todo update committed", async () => {
+		const { session, run } = await init({ Volume: ["inspect mount", "run checks"] });
+		session.applyTodoChange = async () => ({ kind: "refused", message: "Waiting for approval" });
+		const result = await run({ op: "done", task: "inspect mount" });
+		const card = Bun.stripANSI(resultRows(result, false));
+		expect(card).toContain("Waiting for approval");
+		expect(card).not.toMatch(/Completed|run checks|Overall:/);
+		expect(session.getTodoPhases?.()[0]?.tasks[0]?.status).toBe("in_progress");
+	});
+
 	it("auto-starts the first task and promotes the next on done", async () => {
 		const { run } = setup();
 		const initial = await run({ op: "init", list: [{ phase: "Execution", items: ["status", "diagnostics"] }] });
@@ -504,7 +542,10 @@ describe("todo result card", () => {
 	/** `done a1` keeps the active task inside Alpha (auto-promotes a2), leaving Beta and Gamma untouched. */
 	async function threePhaseAfterDone() {
 		const { run } = await init({ Alpha: ["a1", "a2"], Beta: ["b1", "b2"], Gamma: ["c1", "c2"] });
-		return run({ op: "done", task: "a1" });
+		const result = await run({ op: "done", task: "a1" });
+		// Simulate older on-disk results, before the tool persisted per-operation changes.
+		if (result.details) delete result.details.todoChanges;
+		return result;
 	}
 	const doneArgs = { op: "done", task: "a1" };
 
