@@ -139,6 +139,7 @@ function focusHarness(): FocusHarness {
 			},
 			resetTranscriptAnchors() {},
 			setSession() {},
+			watchRequests() {},
 			restorePendingToolResults() {},
 			runSerialized: (run: () => Promise<void>) => run(),
 			markViewIdle() {},

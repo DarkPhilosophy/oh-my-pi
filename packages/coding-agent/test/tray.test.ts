@@ -28,6 +28,7 @@ import type { JobWidgetView } from "@oh-my-pi/pi-coding-agent/tools/details/job-
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { createRoot, resolveChildren } from "@oh-my-pi/pi-tui";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import type { TspTapeCommand } from "@oh-my-pi/pi-wire";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { type TapeView, Tray, type TrayAgentItem, type TrayItem, TrayModel, trayDoingText } from "../src/ui/dock";
@@ -908,13 +909,15 @@ function host(f: Fixture, main = () => f.main) {
 		focusAgent: vi.fn(),
 		showAgentHub: vi.fn(),
 		showJobsSheet: vi.fn(),
+		sheetJobs: () => new Set(f.jobs.map(job => job.id)),
 		steer: vi.fn(),
 		stopTurn: vi.fn(),
 		killAgent: vi.fn(),
 		retryAgent: vi.fn(),
 		retryJob: vi.fn(),
 		cancelJob: vi.fn(),
-		openThread: vi.fn((_ref: string) => false),
+		openThread: vi.fn((_ref: string) => {}),
+		canOpenThread: vi.fn((_ref: string) => false),
 		showTape: vi.fn(),
 	} satisfies TrayHost;
 }
@@ -1010,11 +1013,16 @@ describe("TrayFeed", () => {
 		expect(refs(after)).toEqual(["Scout", "bg_1", "done"]);
 		expect(JSON.stringify(children(after).find(node => prop(node, "ref") === "done"))).toContain('"2 done"');
 
+		// A dismissed job has no card but the sheet still lists it: its mention opens the sheet on it.
+		expect([...tray.feed.openableMentions(["bg_2"], () => false)]).toEqual(["bg_2"]);
+		tray.act("fleet.open", "bg_2");
+		expect(host.showJobsSheet).toHaveBeenLastCalledWith("bg_2");
+
 		// A host that shows no tray (Tern's phone) opens the hub through it.
 		tray.act("agents.open", "");
 		expect(host.showAgentHub).toHaveBeenCalledTimes(1);
 		tray.act("jobs.open", "");
-		expect(host.showJobsSheet).toHaveBeenCalledTimes(2);
+		expect(host.showJobsSheet).toHaveBeenCalledTimes(3);
 	});
 
 	it("opens a mentioned agent's chat; a mentioned job or agent with no chat unfolds its thread", () => {
@@ -1032,8 +1040,16 @@ describe("TrayFeed", () => {
 
 		tray.act("fleet.open", "bg_1");
 		tray.act("fleet.open", "Advisor");
-		expect(host.openThread.mock.calls.map(call => call[0])).toEqual(["bg_1", "Advisor"]);
+		expect(host.canOpenThread.mock.calls.map(call => call[0])).toEqual(["bg_1", "Advisor"]);
+		expect(host.openThread).not.toHaveBeenCalled();
 		expect(host.focusAgent).toHaveBeenCalledTimes(1);
+
+		// An agent with no chat to open unfolds at its card in the transcript, when there is one.
+		host.canOpenThread.mockImplementation(ref => ref === "Advisor");
+		tray.act("fleet.open", "Advisor");
+		expect(host.openThread.mock.calls).toEqual([["Advisor"]]);
+		expect([...tray.feed.openableMentions(["Advisor"], ref => ref === "Advisor")]).toEqual(["Advisor"]);
+		expect([...tray.feed.openableMentions(["Advisor"], () => false)]).toEqual([]);
 	});
 
 	it("drops the closer look when its card goes, and ignores a peek at no card", () => {
@@ -1343,14 +1359,31 @@ describe("fleet", () => {
 		expect(host.steer.mock.calls).toEqual([["Live"]]);
 
 		// The thread unfolds where the host can; else the closer look, else the jobs sheet.
-		host.openThread.mockImplementation(ref => ref === "Live");
+		host.canOpenThread.mockImplementation(ref => ref === "Live");
 		tray.act("tray.thread", "Live");
 		expect(tray.describe().p?.peek).toBeUndefined();
 		tray.act("tray.thread", "bg_2");
 		expect(tray.describe().p?.peek).toBe("bg_2");
+		// A ref the sheet does not list, or an agent with no card and no chat, opens nothing.
 		tray.act("tray.thread", "bg_9");
-		expect(host.showJobsSheet).toHaveBeenCalledWith("bg_9");
-		expect(host.openThread.mock.calls.map(call => call[0])).toEqual(["Live", "bg_2", "bg_9"]);
+		f.refs.push(ref("Gone", "idle", 4));
+		tray.act("tray.thread", "Gone");
+		expect(host.showJobsSheet).not.toHaveBeenCalled();
+		expect(host.openThread.mock.calls.map(call => call[0])).toEqual(["Live"]);
+		expect(host.canOpenThread.mock.calls.map(call => call[0])).toEqual(["Live", "bg_2", "bg_9", "Gone"]);
+		// A mention is a chip exactly where its click goes somewhere.
+		const mentions = ["Live", "Broke", "Fine", "bg_1", "bg_2", "bg_9", "Gone", "done", ""];
+		const routed = () =>
+			host.focusAgent.mock.calls.length + host.openThread.mock.calls.length + host.showJobsSheet.mock.calls.length;
+		const clicked = mentions.filter(mention => {
+			tray.act("tray.peek", "");
+			const before = routed();
+			tray.act("fleet.open", mention);
+			return routed() > before || tray.describe().p?.peek !== undefined;
+		});
+		// `Gone` now sits in the done card, whose entry opens its chat.
+		expect(clicked).toEqual(["Live", "Broke", "Fine", "bg_1", "bg_2", "Gone"]);
+		expect([...tray.feed.openableMentions(mentions, ref => ref === "Live")]).toEqual(clicked);
 	});
 
 	it("records the Tape: each call from start to end, the result, and a job's life", () => {
@@ -1420,6 +1453,7 @@ describe("fleet", () => {
 				label: "Read a.ts",
 				target: { kind: "file", value: "src/a.ts" },
 				tool: "read",
+				commands: undefined,
 			},
 			{
 				t0: 16_000,
@@ -1428,11 +1462,28 @@ describe("fleet", () => {
 				label: "Edit a.ts",
 				target: { kind: "file", value: "src/a.ts" },
 				tool: "edit",
+				commands: undefined,
 			},
-			{ t0: 24_000, t1: undefined, state: "run", label: "Bash rm -rf build", target: undefined, tool: "bash" },
+			{
+				t0: 24_000,
+				t1: undefined,
+				state: "run",
+				label: "Bash rm -rf build",
+				target: undefined,
+				tool: "bash",
+				commands: undefined,
+			},
 		]);
 		expect(open.lanes[1]!.spans).toEqual([
-			{ t0: 12_000, t1: undefined, state: "run", label: "cargo build", target: undefined, tool: undefined },
+			{
+				t0: 12_000,
+				t1: undefined,
+				state: "run",
+				label: "cargo build",
+				target: undefined,
+				tool: undefined,
+				commands: undefined,
+			},
 		]);
 
 		// Done: the call ends, and the result closes the lane.
@@ -1456,13 +1507,102 @@ describe("fleet", () => {
 		// Done, it moves after what still runs.
 		expect(later.lanes.map(lane => lane.ref)).toEqual(["bg_1", "Scout"]);
 		expect(later.lanes[1]!.spans.slice(2)).toEqual([
-			{ t0: 24_000, t1: 36_000, state: "ok", label: "Bash rm -rf build", target: undefined, tool: "bash" },
-			{ t0: 36_000, t1: 40_000, state: "ok", label: "Done: Cleaned the build", target: undefined, tool: undefined },
+			{
+				t0: 24_000,
+				t1: 36_000,
+				state: "ok",
+				label: "Bash rm -rf build",
+				target: undefined,
+				tool: "bash",
+				commands: undefined,
+			},
+			{
+				t0: 36_000,
+				t1: 40_000,
+				state: "ok",
+				label: "Done: Cleaned the build",
+				target: undefined,
+				tool: undefined,
+				commands: undefined,
+			},
 		]);
 
 		tray.act("fleet.tape", "off");
 		expect(host.showTape).toHaveBeenLastCalledWith(false);
 		expect(tray.model.tape.peek()).toBeUndefined();
+	});
+
+	it("breaks a shell call on the Tape into the programs it ran, live and once it ends, and names it by them", () => {
+		const f = fixture();
+		let now = 10_000;
+		const { tray } = fleetHost(f, () => now);
+		f.refs.push(ref("Scout", "running", 1));
+		const args = "rg -n foo a; rg -n bar b; rg baz c | head -3; python3 sum.py";
+		const rg = (t0: number, runs?: number): TspTapeCommand => ({
+			t0,
+			t1: t0 + 100,
+			state: "ok",
+			name: "rg",
+			label: "rg -n foo a",
+			...(runs ? { runs } : {}),
+		});
+		const ran = [
+			rg(11_000),
+			rg(11_200, 2),
+			{ t0: 11_400, t1: 11_500, state: "ok", name: "head", label: "head -3" },
+		] satisfies TspTapeCommand[];
+		const frame = (at: number, session: ObservableSession): TapeView => {
+			now = at;
+			f.sessions[0] = { ...session, lastUpdate: at, progressAt: at };
+			tray.feed.refresh();
+			return tray.model.tape.peek()!;
+		};
+		tray.act("fleet.tape", "on");
+
+		// Running: the programs it started so far, the last one open.
+		const python = { t0: 11_500, state: "run", name: "python3", label: "python3 sum.py" } satisfies TspTapeCommand;
+		const running = frame(
+			20_000,
+			observed("Scout", "active", {
+				currentTool: "bash",
+				currentToolArgs: args,
+				currentToolArgsKey: "command",
+				currentToolStartMs: 10_900,
+				currentToolCommands: [...ran, python],
+			}),
+		);
+		expect(running.lanes[0]!.spans).toEqual([
+			{
+				t0: 10_900,
+				t1: undefined,
+				state: "run",
+				// Consecutive runs of one program are counted together.
+				label: "Bash rg ×3 · head · python3",
+				target: undefined,
+				tool: "bash",
+				commands: [...ran, python],
+			},
+		]);
+
+		// Ended: the breakdown the result's trace gives.
+		const done = [...ran, { ...python, t1: 19_000, state: "err" }] satisfies TspTapeCommand[];
+		const ended = frame(
+			30_000,
+			observed("Scout", "active", {
+				recentTools: [{ tool: "bash", args, argsKey: "command", isError: true, commands: done, endMs: 19_100 }],
+			}),
+		);
+		expect(ended.lanes[0]!.spans).toEqual([
+			{
+				t0: 10_900,
+				t1: 19_100,
+				state: "err",
+				label: "Bash rg ×3 · head · python3",
+				target: undefined,
+				tool: "bash",
+				commands: done,
+			},
+		]);
 	});
 });
 

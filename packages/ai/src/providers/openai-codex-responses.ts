@@ -17,6 +17,7 @@ import {
 	asRecord,
 	toError,
 	cloneJsonTree,
+	type FetchRetry,
 	fetchWithRetry,
 	getInstallId,
 	logger,
@@ -82,6 +83,7 @@ import {
 } from "../utils/retry-after";
 import { adaptSchemaForStrict, NO_STRICT, sanitizeSchemaForOpenAIResponses, toolWireSchema } from "../utils/schema";
 import { toWebSocketHeaders, toWebSocketUrl } from "../utils/websocket";
+import { notifyProviderRetry } from "../utils/retry-wait";
 import { compactGrammarDefinition } from "./grammar";
 import {
 	type CodexLiteShapedBody,
@@ -1960,6 +1962,7 @@ async function openCodexSseTransport(
 				options?.onResponse
 					? response => notifyProviderResponse(options, response, model, response.headers.get("x-request-id"))
 					: undefined,
+				retry => notifyProviderRetry(options, model, retry),
 			),
 		);
 	};
@@ -4168,6 +4171,7 @@ async function openCodexSseEventStream(
 	onSseEvent?: OpenAICodexResponsesOptions["onSseEvent"],
 	fetchOverride?: FetchImpl,
 	onResponse?: (response: Response) => Promise<void>,
+	onRetry?: (retry: FetchRetry) => void,
 ): Promise<AsyncGenerator<Record<string, unknown>>> {
 	const headers = createCodexHeaders(
 		requestHeaders,
@@ -4223,6 +4227,7 @@ async function openCodexSseEventStream(
 			headers,
 			body: JSON.stringify(withCodexRoutingFieldsFirst(body)),
 			signal,
+			onRetry,
 			prepareInit: () => {
 				// A retried non-2xx attempt leaves its guard armed for the retry-status
 				// body read; disarm it before arming the next attempt's guard.

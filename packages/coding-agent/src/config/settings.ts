@@ -3150,6 +3150,9 @@ export class Settings {
 		delete raw.collapseChangelog;
 		delete raw["startup.changelogMode"];
 
+		// encourageEdits was retired: the system prompt always forbids python edits.
+		delete raw.encourageEdits;
+
 		// Migrate old flat "theme" string to nested theme.dark/theme.light
 		if (typeof raw.theme === "string") {
 			const oldTheme = raw.theme;
