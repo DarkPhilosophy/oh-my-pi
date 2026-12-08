@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- `/advisor configure` uses consistent setting rows when opening an advisor and shows the selection marker only in the focused pane.
 - Fixed `/shake` blocking terminal scrollback behind completed reads until the agent stopped.
 - Fixed long lines in streaming code blocks disappearing from terminal scrollback and blank rows separating the prompt from collapsed tool output.
 - File suggestions opened by Tab or by typing a path honor the terminal suggestion overlay setting.

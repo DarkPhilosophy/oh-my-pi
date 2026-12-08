@@ -9,7 +9,7 @@
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
-import { inputLine, selectList } from "@oh-my-pi/pi-tui/term/painters/prefs";
+import { inputLine, selectList, settingRow, windowStart } from "@oh-my-pi/pi-tui/term/painters/prefs";
 import { defineRoleWidget, nodeState } from "@oh-my-pi/pi-tui/term/widgets";
 import { padTo, sliceColumns, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -36,6 +36,8 @@ export interface AdvisorPreviewLine {
 export interface AdvisorListOption {
 	readonly label: string;
 	readonly detail?: string;
+	readonly warning?: boolean;
+	readonly changed?: boolean;
 }
 
 /** One row of the model browser: a model, or the rule between the recent and the other models. */
@@ -53,7 +55,7 @@ export type AdvisorModelRow =
 /** What the body shows. */
 export type AdvisorScreenLook =
 	| { readonly k: "roster"; readonly preview: readonly AdvisorPreviewLine[] }
-	| { readonly k: "list"; readonly options: readonly AdvisorListOption[]; readonly cursor: number }
+	| { readonly k: "list" | "detail"; readonly options: readonly AdvisorListOption[]; readonly cursor: number }
 	| { readonly k: "input"; readonly text: string; readonly cursor: number }
 	| {
 			readonly k: "models";
@@ -209,7 +211,6 @@ function modelRows(
 	width: number,
 	height: number,
 ): { rows: string[]; ids: (string | undefined)[] } {
-	const cursor = theme.symbols.symbol("nav.cursor") || ">";
 	const rows: string[] = [];
 	const ids: (string | undefined)[] = [];
 	const search = " 🔍 > ";
@@ -238,10 +239,10 @@ function modelRows(
 			continue;
 		}
 		const selected = row.id === screen.selected;
-		const prefix = selected ? `${theme.fg("accent", cursor)} ` : "  ";
 		const label = `${theme.fg("dim", `${row.provider}/`)}${selected ? theme.fg("accent", row.name) : row.name}`;
 		const facts = `${theme.fg("dim", `${row.ctx.padStart(ctxWidth)} ◫`)}  ${theme.fg("dim", row.price.padEnd(priceWidth))} `;
-		rows.push(`${prefix}${padTo(truncate(label, labelWidth), labelWidth)} ${facts}`);
+		const line = `  ${padTo(truncate(label, labelWidth), labelWidth)} ${facts}`;
+		rows.push(selected ? theme.bg("selectedBg", line) : line);
 		ids.push(row.id);
 	}
 	while (rows.length < MODEL_LIST_TOP + budget) {
@@ -385,12 +386,32 @@ function advisorList(
 	cursor: number,
 	width: number,
 	height: number,
+	mode: "menu" | "inactive" | "settings" = "menu",
 ): { rows: string[]; first: number; count: number } {
 	const overflow = options.length > height && height > 1;
 	const budget = overflow ? height - 1 : height;
 	if (budget <= 0) return { rows: [], first: 0, count: 0 };
-	const { rows, first } = selectList(theme, options, cursor, width, budget);
-	const count = Math.min(options.length, budget);
+	const first = windowStart(options.length, cursor, budget);
+	const visible = options.slice(first, first + budget);
+	const count = visible.length;
+	const rowWidth = Math.max(0, width - (options.length > budget ? 1 : 0));
+	const labelWidth = Math.min(30, Math.floor(rowWidth / 2), options.reduce((widest, option) => Math.max(widest, visibleWidth(option.label)), 0));
+	const rows =
+		mode === "settings"
+			? visible.map((option, index) =>
+				settingRow(theme, {
+					label: option.label,
+					value: option.detail ?? "",
+					warning: option.warning,
+					changed: option.changed,
+					selected: first + index === cursor,
+					labelWidth,
+					width: rowWidth,
+					dimmed: false,
+					hovered: false,
+				}),
+			)
+			: selectList(theme, visible, mode === "menu" ? cursor - first : -1, rowWidth, budget).rows;
 	rows.length = Math.min(rows.length, height);
 	if (overflow) rows[budget] = overflowMarker(theme, options.length - first - budget);
 	return { rows, first, count };
@@ -415,7 +436,14 @@ function paintAdvisorConfig(node: UiNode, cx: PaintContext): Block {
 		if (size > 1 && roster.state !== "ready") {
 			left.push(theme.fg("dim", roster.state === "loading" ? "  Loading…" : "  Unable to load configuration"));
 		} else if (roster.state === "ready") {
-			const list = advisorList(theme, roster.options, roster.cursor, sidebar, size - 1);
+			const list = advisorList(
+				theme,
+				roster.options,
+				roster.cursor,
+				sidebar,
+				size - 1,
+				roster.active && screen.k === "roster" ? "menu" : "inactive",
+			);
 			hits.push({ row: start + 1, col: 2, width: sidebar, height: size, node, item: `roster-pane:${roster.scope}` });
 			for (let r = 0; r < list.count; r++) {
 				hits.push({
@@ -443,8 +471,9 @@ function paintAdvisorConfig(node: UiNode, cx: PaintContext): Block {
 				right.push(...previewWindow(theme, previewLines(theme, screen.preview, pane), room, offset));
 				break;
 			}
+			case "detail":
 			case "list": {
-				const list = advisorList(theme, screen.options, screen.cursor, pane, room);
+				const list = advisorList(theme, screen.options, screen.cursor, pane, room, screen.k === "detail" ? "settings" : "menu");
 				right.push(...list.rows);
 				for (let r = 0; r < list.count; r++) {
 					hits.push({ row: 2 + r, col: at, width: pane, height: 1, node, item: `row:${list.first + r}` });

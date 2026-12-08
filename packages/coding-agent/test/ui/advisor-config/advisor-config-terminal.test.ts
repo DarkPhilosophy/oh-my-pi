@@ -94,6 +94,34 @@ test.each([false, true])(
 	},
 );
 
+test("moves a single selection marker from the active roster to the advisor settings and back", async () => {
+	using ui = mount(
+		{ advisors: [{ name: "Architecture", reviewInterval: 7 }] },
+		{ effects: { loadDoc: async () => ({ advisors: [{ name: "Global reviewer" }] }) } },
+	);
+	await Promise.resolve();
+	await Promise.resolve();
+	const cursor = currentTheme().symbols.symbol("nav.cursor") || ">";
+	const focused = (): string[] =>
+		ui
+			.lines()
+			.flatMap(line => line.split(currentTheme().symbols.box.vertical))
+			.filter(pane => pane.trimStart().startsWith(`${cursor} `));
+	expect(ui.text()).toContain("Global reviewer");
+	expect(focused()).toEqual([expect.stringContaining("Architecture")]);
+	ui.press("enter");
+	expect(focused()).toEqual([expect.stringMatching(/Enabled\s+true/)]);
+	expect(ui.text()).toMatch(/Review interval\s+7/);
+	ui.press("down");
+	expect(focused()).toEqual([expect.stringContaining(`${cursor} Name`)]);
+	ui.press("enter");
+	expect(focused()).toEqual([]);
+	ui.press("escape");
+	expect(focused()).toEqual([expect.stringContaining(`${cursor} Name`)]);
+	ui.press("escape");
+	expect(focused()).toEqual([expect.stringContaining("Architecture")]);
+});
+
 test("paints full-height roster and preview without leaking control sequences from names", () => {
 	const hostile = "Sec\turity\x1b[31m\nreview";
 	using ui = mount({ advisors: [{ name: hostile }, { name: "No tools", tools: [] }] }, { rows: 24 });

@@ -28,6 +28,7 @@ import {
 	type UiEvent,
 	untrack,
 } from "@oh-my-pi/pi-tui";
+import { rowValue } from "@oh-my-pi/pi-tui/term/painters/prefs-model";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspPickerAction, TspPickerItem, TspPrefsProps, TspPrefsRow } from "@oh-my-pi/pi-wire";
 import {
@@ -1448,6 +1449,23 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			look = {
 				k: "roster",
 				preview: preview(current.cursor),
+			};
+		} else if (current.k === "detail") {
+			const rows = new Map(sections().find(section => section.id === "advisor")?.rows.map(row => [row.id, row]));
+			look = {
+				k: "detail",
+				cursor: current.cursor,
+				options: itemsOf(current).map(item => {
+					const row = rows.get(item.value);
+					return row
+						? {
+							label: sanitizeDisplayLine(row.label),
+							detail: sanitizeDisplayLine(row.warning || rowValue(row, undefined)),
+							warning: Boolean(row.warning),
+							changed: row.changed === true,
+						}
+						: { label: item.label };
+				}),
 			};
 		} else if (isListScreen(current)) {
 			look = { k: "list", options: options(itemsOf(current)), cursor: current.cursor };
