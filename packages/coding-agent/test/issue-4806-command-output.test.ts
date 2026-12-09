@@ -108,7 +108,7 @@ describe("issue #4806 command output during streaming", () => {
 
 	beforeEach(async () => {
 		resetSettingsForTest();
-		tempDir = TempDir.createSync("@pi-issue-4806-");
+		tempDir = TempDir.createSync("pi-issue-4806-");
 		await Settings.init({ inMemory: true, cwd: tempDir.path() });
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		const modelRegistry = new ModelRegistry(authStorage);

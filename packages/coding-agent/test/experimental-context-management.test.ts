@@ -716,7 +716,7 @@ describe("experimental context management", () => {
 	});
 
 	it("retains the newer parent assignment after repeated rollovers and journal reopening", async () => {
-		using tempDir = TempDir.createSync("@pi-parent-irc-rollover-");
+		using tempDir = TempDir.createSync("pi-parent-irc-rollover-");
 		const sessionDir = path.join(tempDir.path(), "sessions");
 		const manager = SessionManager.create(tempDir.path(), sessionDir);
 		try {
@@ -975,7 +975,7 @@ describe("experimental context management", () => {
 	});
 
 	it("commits no boundary when the run aborts mid-rollover while the compaction hook is parked", async () => {
-		using tempDir = TempDir.createSync("@pi-experimental-abort-");
+		using tempDir = TempDir.createSync("pi-experimental-abort-");
 		const manager = SessionManager.inMemory(tempDir.path());
 		const enteredHook = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
@@ -1004,7 +1004,7 @@ describe("experimental context management", () => {
 			append: (manager: SessionManager) => { manager.appendMessage(user("a message that must survive the boundary")); },
 		},
 	])("handles $kind writes during the compaction hook", async ({ rollsOver, append }) => {
-		using hookDir = TempDir.createSync("@pi-experimental-rollover-hook-");
+		using hookDir = TempDir.createSync("pi-experimental-rollover-hook-");
 		const { session, manager } = await createRolloverSession(undefined, true, { cwd: hookDir.path(), callback: append });
 		const events = observe(session);
 		await session.prompt("Implement the task.");

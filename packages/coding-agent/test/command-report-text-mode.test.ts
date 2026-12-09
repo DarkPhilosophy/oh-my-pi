@@ -13,7 +13,7 @@ const shows = (screen: string[], text: string) => screen.some(row => row.include
 describe("text-mode command reports on a real terminal core", () => {
 	let firstWrite: number;
 	afterEach(() => vi.restoreAllMocks());
-	const h = useModeHarness("@pi-command-report-", ROWS, { "startup.quiet": true });
+	const h = useModeHarness("pi-command-report-", ROWS, { "startup.quiet": true });
 
 	async function mountTranscript(rows: number): Promise<string> {
 		await h.mode.init({ suppressWelcomeIntro: true });

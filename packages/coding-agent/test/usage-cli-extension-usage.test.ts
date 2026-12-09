@@ -39,7 +39,7 @@ let extPath: string;
 let authStorage: AuthStorage;
 
 beforeEach(async () => {
-	tmp = await TempDir.create("@issue-13579-");
+	tmp = await TempDir.create("issue-13579-");
 	extPath = tmp.join("ext.ts");
 	await Bun.write(extPath, extensionSource("ext-usage", CREDITS));
 	authStorage = memoryAuthStorage();
@@ -205,4 +205,35 @@ test("organization-only CLI privacy preserves email and uses the same organizati
 		expect(output).toContain(`Notes for ${alias}`);
 		expect(output).toContain(`Limit for ${alias}`);
 	}
+});
+
+test("omp usage prefers extension usage over the broker's retry-after report for that provider", async () => {
+	class BlockedBrokerStore extends SqliteAuthCredentialStore {
+		async fetchUsageReports(): Promise<UsageReport[]> {
+			return [
+				{
+					provider: "ext-usage",
+					fetchedAt: Date.now(),
+					limits: [
+						{
+							id: "retry-after",
+							label: "Usage limit",
+							scope: { provider: "ext-usage" },
+							window: { id: "retry-after", label: "Retry-after", resetsAt: Date.now() + 60_000 },
+							amount: { usedFraction: 1, unit: "unknown" },
+							status: "exhausted",
+						},
+					],
+				},
+			];
+		}
+	}
+	authStorage.close();
+	authStorage = new AuthStorage(new BlockedBrokerStore(new Database(":memory:")));
+	await authStorage.credentials.reload();
+	await authStorage.credentials.set("ext-usage", { type: "api_key", key: "sk-test" });
+	useUsageEnv(authStorage);
+
+	const output = await usageJson({ extensions: [extPath], noExtensions: true });
+	expect(limitIds(output)).toEqual([["ext-usage", ["credits"]]]);
 });

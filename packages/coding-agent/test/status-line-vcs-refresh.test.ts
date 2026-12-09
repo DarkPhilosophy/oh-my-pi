@@ -491,7 +491,7 @@ describe("status line VCS refresh", () => {
 	});
 
 	it("follows consecutive atomic replacements of the actual Git HEAD file", async () => {
-		await using temp = await TempDir.create("@status-line-head-watch-");
+		await using temp = await TempDir.create("status-line-head-watch-");
 		const dir = path.join(temp.path(), ".git");
 		await fs.mkdir(path.join(dir, "refs", "heads"), { recursive: true });
 		await fs.mkdir(path.join(dir, "objects"));

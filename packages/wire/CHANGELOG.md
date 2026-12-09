@@ -4,7 +4,13 @@
 
 ### Added
 
-- Added `omp.tape.cmd` rows under an `omp.tape.span` (`t0`, `t1`, `state`, `label`, `runs`): the programs a shell call or job ran, oldest first. `AgentProgress` carries them, with the program's `name`, as `currentToolCommands` and `recentTools[].commands`.
+- Added `isCompacting` and `isRetrying` to the collaboration `SessionState` API ([#22275](https://github.com/can1357/oh-my-pi/pull/22275) by [@asuffield](https://github.com/asuffield))
+
+## [19.4.9] - 2026-12-08
+
+### Added
+
+- Track which programs shell calls and jobs run, in execution order. Command details are available as `omp.tape.cmd` rows within `omp.tape.span` and by program name in `AgentProgress.currentToolCommands` and `AgentProgress.recentTools[].commands`.
 
 ## [19.4.8] - 2026-12-07
 

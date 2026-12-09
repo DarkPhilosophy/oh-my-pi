@@ -132,6 +132,8 @@ interface DescribeState {
 	readonly nowMs: number;
 	readonly expanded: boolean;
 	readonly background: boolean;
+	readonly frozen: boolean;
+	readonly cancelled: boolean;
 	readonly seen: Set<object>;
 	readonly fleet: FleetView | undefined;
 }
@@ -163,8 +165,15 @@ function nestedAgents(
 
 function progressAgent(progress: AgentProgress, state: DescribeState, depth: number): JSXNode {
 	const { nowMs } = state;
-	const running = progress.status === "running";
-	const status: TspAgentProps["status"] = progress.status === "completed" ? "done" : progress.status;
+	const running = progress.status === "running" && !state.frozen;
+	const status: TspAgentProps["status"] =
+		state.frozen && (progress.status === "running" || progress.status === "pending")
+			? state.cancelled
+				? "aborted"
+				: progress.status
+			: progress.status === "completed"
+				? "done"
+				: progress.status;
 	// Only top-level rows unfold: a nested agent's thread lives in its parent's transcript.
 	const thread = depth === 0 ? state.fleet?.thread(progress.id) : undefined;
 	const tool =
@@ -217,7 +226,7 @@ function progressAgent(progress: AgentProgress, state: DescribeState, depth: num
 				...(running ? { age: Math.max(0, progress.durationMs) } : { took: progress.durationMs }),
 			}}
 			retry={retry}
-			badges={state.background ? [{ text: "background" }] : undefined}
+			badges={state.background && !state.frozen ? [{ text: "background" }] : undefined}
 			depth={depth > 0 ? depth : undefined}
 			collapsible
 			collapsed={!state.expanded && !thread}
@@ -330,7 +339,7 @@ function termFacts(
 			args,
 			hasResult: context.hasResult === true,
 			nowMs: context.nowMs ?? Date.now(),
-			frozen: context.frozen === true,
+			frozen: context.frozen === true || state.cancelled === true,
 			...extra,
 		},
 	};
@@ -373,7 +382,7 @@ function resultView(
 		details,
 		text,
 		isError: result.isError === true,
-		isPartial: state.isPartial,
+		isPartial: state.isPartial && !state.cancelled,
 	});
 	// An aborted or synthetic TASK result persists details without `results`
 	// (`{}`, `{"__synthetic":true,…}`): render it as the plain result, or the
@@ -398,6 +407,8 @@ function resultView(
 		nowMs: term.task.nowMs,
 		expanded: state.expanded,
 		background: details.async !== undefined,
+		frozen: term.task.frozen,
+		cancelled: state.cancelled === true,
 		seen: new Set(),
 		fleet: renderContextOf(state).fleet,
 	};
@@ -419,7 +430,7 @@ function resultView(
 			target,
 			targetKind: target ? "text" : undefined,
 			meta: summary.length > 0 ? [summary.join(" · ")] : undefined,
-			badges: describe.background ? [{ text: "background" }] : undefined,
+			badges: !describe.frozen && describe.background ? [{ text: "background" }] : undefined,
 		},
 		tone: tally.aborted + tally.failed > 0 ? "error" : undefined,
 		preview: "none",

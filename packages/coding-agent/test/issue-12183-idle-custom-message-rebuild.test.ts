@@ -47,7 +47,7 @@ afterAll(() => {
 });
 
 beforeEach(() => {
-	tempDir = TempDir.createSync("@pi-issue-12183-");
+	tempDir = TempDir.createSync("pi-issue-12183-");
 });
 
 afterEach(async () => {

@@ -102,6 +102,11 @@ export interface AgentRef {
 	history?: AgentHistorySummary;
 	/** Run lifecycle milestones (launch is {@link createdAt}). */
 	lifecycle?: AgentRunLifecycle;
+	/**
+	 * Driven by an extension that runs it elsewhere (`ctx.startAgent`): it never has a local session, its `status` is
+	 * the truth about whether it runs, its transcript is `sessionFile`, and messages reach it through its bus receiver.
+	 */
+	runsElsewhere?: true;
 }
 
 export type AgentRefExpectation = AgentRef | AgentSessionHandle;
@@ -152,6 +157,8 @@ export interface RegisterInput {
 	history?: AgentHistorySummary;
 	/** Run lifecycle milestones restored from persisted history, when known. */
 	lifecycle?: AgentRunLifecycle;
+	/** See {@link AgentRef.runsElsewhere}. */
+	runsElsewhere?: true;
 }
 
 const registryScope = new AsyncLocalStorage<AgentRegistry>();
@@ -305,6 +312,7 @@ export class AgentRegistry implements AgentRegistryApi {
 			activity: input.activity,
 			history: input.history,
 			lifecycle: input.lifecycle,
+			...(input.runsElsewhere ? { runsElsewhere: true as const } : {}),
 		};
 		Object.defineProperty(ref, kMintedRef, { value: true });
 		this.#refs.set(ref.id, ref);
@@ -590,7 +598,8 @@ export class AgentRegistry implements AgentRegistryApi {
 	 */
 	isRunning(ref: AgentRef): boolean {
 		if (ref.status !== "running") return false;
-		return ref.session?.runStartedAt !== undefined;
+		// An agent run elsewhere has no local session to corroborate; its extension keeps `status` true.
+		return ref.runsElsewhere === true || ref.session?.runStartedAt !== undefined;
 	}
 
 	/** Mirror a session's authoritative run-state notifications into its owned registry ref. */

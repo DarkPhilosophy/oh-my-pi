@@ -211,6 +211,7 @@ export class ToolCall {
 	/** A native fold/unfold since the last expand change. */
 	readonly #fold = signal<boolean | undefined>(undefined);
 	readonly #sealed = signal(false);
+	readonly #backgroundParked = signal(false);
 	readonly #activityVisible = signal(true);
 	readonly #showImages = signal(true);
 	readonly #presentation = signal<ToolPresentation>("full");
@@ -417,6 +418,9 @@ export class ToolCall {
 			}
 			this.#result.set(shown);
 			this.#partial.set(partial);
+			if (!partial && (shown.details as { async?: { state?: string } } | undefined)?.async?.state !== "running") {
+				this.#backgroundParked.set(false);
+			}
 			if (!partial && this.#settledAt.peek() === undefined) this.#settledAt.set(at ?? this.#now());
 		});
 	}
@@ -430,6 +434,11 @@ export class ToolCall {
 	/** A native fold toggle. */
 	toggle(collapsed: boolean): void {
 		this.#fold.set(collapsed);
+	}
+
+	/** Marks this tool call as parked in the background (live viewport-only card). */
+	parkAsBackground(): void {
+		this.#backgroundParked.set(true);
 	}
 
 	/** No more events will arrive (turn over, or aborted while running). */
@@ -552,6 +561,7 @@ export class ToolCall {
 		const output = (): string => (result ? resultOutput(result) : "");
 		if (this.name === "bash") {
 			if (result) context.output = output();
+			context.frozen = this.#sealed() || (result !== undefined && !this.#partial() && !this.#backgroundParked());
 			context.expanded = this.#expanded();
 			context.previewLines = SHELL_PREVIEW_LINES;
 			const timeout =
@@ -575,6 +585,7 @@ export class ToolCall {
 		} else if (this.name === "task") {
 			context.hasResult = result !== undefined;
 			context.nowMs = untrack(() => this.#now());
+			context.frozen = this.#sealed() || (result !== undefined && !this.#partial());
 		} else if (this.name === "wait") {
 			context.openJob = this.#openJob();
 			context.toggleJob = this.#toggleJob;

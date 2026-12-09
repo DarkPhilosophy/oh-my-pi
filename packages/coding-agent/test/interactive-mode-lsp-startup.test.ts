@@ -39,7 +39,7 @@ describe("InteractiveMode LSP startup events", () => {
 		await term.start();
 
 		resetSettingsForTest();
-		tempDir = TempDir.createSync("@pi-interactive-mode-lsp-startup-");
+		tempDir = TempDir.createSync("pi-interactive-mode-lsp-startup-");
 		const isolatedSettings = await Settings.loadIsolated({ inMemory: true, cwd: tempDir.path() });
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		const modelRegistry = new ModelRegistry(authStorage);

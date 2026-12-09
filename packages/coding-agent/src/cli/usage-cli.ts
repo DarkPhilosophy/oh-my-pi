@@ -48,7 +48,7 @@ import {
 	resetLockPath,
 	withResetFence,
 } from "../session/reset-fence";
-import { collapseSharedUsageReports, summarizeUsageResetCredits } from "../session/usage-display";
+import { collapseSharedUsageReports, shownWindowLabel, summarizeUsageResetCredits } from "../session/usage-display";
 import { reportMatchesStatus } from "../session/claude-auto-reset";
 import {
 	classifyResetExpiry,
@@ -320,11 +320,8 @@ function limitTitle(limit: UsageLimit): string {
 	let label = limit.label;
 	const tier = limit.scope.tier;
 	if (tier && !label.toLowerCase().includes(tier.toLowerCase())) label = `${label} (${tier})`;
-	const windowLabel = limit.window?.label ?? limit.scope.windowId;
-	if (!windowLabel) return label;
-	if (windowLabel.toLowerCase() === "quota window") return label;
-	if (label.toLowerCase().includes(windowLabel.toLowerCase())) return label;
-	return `${label} (${windowLabel})`;
+	const windowLabel = shownWindowLabel(label, limit.window?.label ?? limit.scope.windowId);
+	return windowLabel ? `${label} (${windowLabel})` : label;
 }
 
 function reportAccountLabel(report: UsageReport, index: number): string {
@@ -533,9 +530,12 @@ export interface ProviderWindowStat {
  * reporting it separately keeps a spent scoped cap visible next to the umbrella remainder.
  * Only Anthropic and Codex use `tier` for such a pool; other providers (Copilot, Devin, Muse Code)
  * put the subscription plan there, which must not split one window per plan. Codex meters that
- * carry no tier fall back to the limit-id slug.
+ * carry no tier fall back to the limit-id slug. Google AI Ultra answers its allowance once per
+ * model and the answers differ (a model spent on an account whose other models are untouched),
+ * so each model id is its own meter.
  */
 function meterForLimit(report: UsageReport, limit: UsageLimit): string | undefined {
+	if (report.provider === "google-ai-ultra") return limit.scope.modelId;
 	if (report.provider !== "anthropic" && report.provider !== "openai-codex") return undefined;
 	const tier = limit.scope.tier?.trim().toLowerCase();
 	if (tier) return tier;
@@ -549,8 +549,9 @@ function meterForLimit(report: UsageReport, limit: UsageLimit): string | undefin
  *
  * Limits are bucketed by window duration (5h, 7d, ...). Within a bucket each
  * account contributes its single highest used fraction. Limits that hold their
- * own pool inside a window keep their own bucket: a model-scoped tier cap, and
- * Codex chat versus Spark, which can share a window duration.
+ * own pool inside a window keep their own bucket: a model-scoped tier cap,
+ * Codex chat versus Spark, which can share a window duration, and each Google
+ * AI Ultra model's allowance.
  */
 export function computeProviderWindowStats(reports: UsageReport[]): ProviderWindowStat[] {
 	const buckets = new Map<string, { window: string; durationMs?: number; meter?: string; fractions: number[] }>();
@@ -1055,9 +1056,13 @@ export function formatUsageBreakdown(
 
 		const stats = computeProviderWindowStats(providerReports);
 		if (stats.length > 0) {
+			const limits = providerReports.flatMap(report => report.limits);
 			const parts = stats.map(stat => {
+				// A model's own allowance goes by its rows' title (`Carbon`), other meters by window and meter.
+				const model = stat.meter && limits.find(limit => !limit.scope.tier && limit.scope.modelId === stat.meter);
 				const meterLabel = stat.meter ? ` (${stat.meter.charAt(0).toUpperCase()}${stat.meter.slice(1)})` : "";
-				return `${stat.window}${meterLabel} → ${stat.usedAccounts.toFixed(2)}/${stat.accounts} ${stat.accounts === 1 ? "account" : "accounts"} used (${stat.remainingAccounts.toFixed(2)}× quota left)`;
+				const name = model ? limitTitle(model) : `${stat.window}${meterLabel}`;
+				return `${name} → ${stat.usedAccounts.toFixed(2)}/${stat.accounts} ${stat.accounts === 1 ? "account" : "accounts"} used (${stat.remainingAccounts.toFixed(2)}× quota left)`;
 			});
 			lines.push(`  ${chalk.dim(`capacity: ${parts.join(" · ")}`)}`);
 		}
@@ -1096,12 +1101,8 @@ interface HistoryAccount {
 
 /** Mirror of {@link limitTitle} for history rows (no scope/tier available). */
 function historySeriesTitle(entry: UsageHistoryEntry): string {
-	const label = entry.label;
-	const windowLabel = entry.windowLabel;
-	if (!windowLabel) return label;
-	if (windowLabel.toLowerCase() === "quota window") return label;
-	if (label.toLowerCase().includes(windowLabel.toLowerCase())) return label;
-	return `${label} (${windowLabel})`;
+	const windowLabel = shownWindowLabel(entry.label, entry.windowLabel);
+	return windowLabel ? `${entry.label} (${windowLabel})` : entry.label;
 }
 
 function historyAccount(entry: UsageHistoryEntry): HistoryAccount {

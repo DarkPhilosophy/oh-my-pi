@@ -219,7 +219,7 @@ describe("InteractiveMode todo HUD", () => {
 		mode.setTodos(session.getTodoPhases());
 		await mode.init({ suppressWelcomeIntro: true });
 
-		using focusedDir = TempDir.createSync("@pi-focused-reconcile-");
+		using focusedDir = TempDir.createSync("pi-focused-reconcile-");
 		const focusedSession = newSession(SessionManager.create(focusedDir.path(), focusedDir.path()));
 		focusedSession.setTodoPhases([
 			{
@@ -283,7 +283,7 @@ describe("InteractiveMode todo HUD", () => {
 		mode.setTodos(session.getTodoPhases());
 		await mode.init({ suppressWelcomeIntro: true });
 
-		using workerDir = TempDir.createSync("@pi-owner-reconcile-");
+		using workerDir = TempDir.createSync("pi-owner-reconcile-");
 		const workerSession = newSession(SessionManager.create(workerDir.path(), workerDir.path()));
 		workerSession.setTodoPhases([
 			{ name: "Worker plan", tasks: [{ content: "run the delegated fix", status: "in_progress" }] },

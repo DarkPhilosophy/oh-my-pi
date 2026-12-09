@@ -43,7 +43,7 @@ describe("startup cache status prediction", () => {
 	});
 
 	function open(): StartupCache {
-		dir ??= TempDir.createSync("@pi-startup-cache-status-");
+		dir ??= TempDir.createSync("pi-startup-cache-status-");
 		cache = StartupCache.open(path.join(dir.path(), "composer.db"));
 		return cache;
 	}
@@ -108,7 +108,7 @@ describe("startup cache status prediction", () => {
 	it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 		"resolves the first cache path using the isolated home dotenv",
 		async () => {
-			dir = TempDir.createSync("@pi-startup-cache-home-");
+			dir = TempDir.createSync("pi-startup-cache-home-");
 			const home = path.join(dir.path(), "home");
 			const xdg = path.join(dir.path(), "xdg");
 			await fs.mkdir(path.join(xdg, "omp"), { recursive: true });
@@ -206,7 +206,7 @@ describe("interactive mode status prediction", () => {
 
 	it("caches the fresh session's automatic default, not the current model", async () => {
 		resetSettingsForTest();
-		dir = TempDir.createSync("@pi-status-prediction-");
+		dir = TempDir.createSync("pi-status-prediction-");
 		cache = StartupCache.open(path.join(dir.path(), "composer.db"));
 		vi.spyOn(startupCache, "sharedStartupCache").mockReturnValue(cache);
 		await Settings.init({ inMemory: true, cwd: dir.path() });
@@ -239,7 +239,7 @@ describe("interactive mode status prediction", () => {
 });
 
 describe("configured startup status prediction", () => {
-	const h = useModeHarness("@pi-status-prediction-", 24, {
+	const h = useModeHarness("pi-status-prediction-", 24, {
 		"statusLine.segmentOptions": { model: { showProvider: true } },
 	});
 	afterEach(() => vi.restoreAllMocks());
@@ -313,7 +313,7 @@ describe("startup frame appearance", () => {
 	}
 
 	it("paints the next launch for the background the terminal reported", async () => {
-		dir = TempDir.createSync("@pi-startup-appearance-");
+		dir = TempDir.createSync("pi-startup-appearance-");
 		cache = StartupCache.open(path.join(dir.path(), "composer.db"));
 		vi.spyOn(startupCache, "sharedStartupCache").mockReturnValue(cache);
 		const cwd = dir.path();
@@ -332,7 +332,7 @@ describe("startup frame appearance", () => {
 	});
 
 	it("shows the cached model at first paint before the next session exists", async () => {
-		dir = TempDir.createSync("@pi-startup-welcome-");
+		dir = TempDir.createSync("pi-startup-welcome-");
 		cache = StartupCache.open(path.join(dir.path(), "composer.db"));
 		cache.writeWelcomeModel(dir.path(), { modelName: "Cached model", providerName: "Provider" });
 		vi.spyOn(startupCache, "sharedStartupCache").mockReturnValue(cache);
@@ -346,7 +346,7 @@ describe("startup frame appearance", () => {
 	});
 
 	it("shows project-only recent sessions and LSP metadata before loading the live session", async () => {
-		dir = TempDir.createSync("@pi-startup-project-welcome-");
+		dir = TempDir.createSync("pi-startup-project-welcome-");
 		cache = StartupCache.open(path.join(dir.path(), "composer.db"));
 		const cwd = path.join(dir.path(), "first");
 		const secondCwd = path.join(dir.path(), "second");

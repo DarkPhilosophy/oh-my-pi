@@ -1,6 +1,13 @@
 import { deserialize, serialize } from "bun:jsc";
 import * as path from "node:path";
-import type { ApiKeyResolver, FetchImpl, OAuthAccess, ResolvedApiKey, UsageProvider } from "@oh-my-pi/pi-ai";
+import type {
+	ApiKeyResolver,
+	CredentialSource,
+	FetchImpl,
+	OAuthAccess,
+	ResolvedApiKey,
+	UsageProvider,
+} from "@oh-my-pi/pi-ai";
 import { resolveApiKeyOnce } from "@oh-my-pi/pi-ai";
 import { type AuthApiKeyOptions, type AuthPeekOptions, oauthAccountKey } from "@oh-my-pi/pi-ai/auth-storage";
 import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
@@ -5781,6 +5788,7 @@ export class ModelRegistry {
 		if (this.#owner) return;
 		this.authStorage.keys.removeConfig(providerName);
 		this.authStorage.usage.removeProvider(providerName);
+		this.authStorage.credentials.removeSource(providerName);
 	}
 
 	/**
@@ -5960,6 +5968,10 @@ export class ModelRegistry {
 		// the owning extension is unregistered or replaced.
 		if (config.usage && !this.#owner) {
 			this.authStorage.usage.setProvider(providerName, config.usage, config.apiKey);
+		}
+		// Lent logins live in the owner's AuthStorage, which mirrors resolve keys through.
+		if (config.credentials && !this.#owner) {
+			this.authStorage.credentials.setSource(providerName, config.credentials);
 		}
 		const previousGateway = config.models?.length ? this.#piNativeGateway(providerName) : undefined;
 		if (config.apiKey) {
@@ -6421,6 +6433,8 @@ export interface ProviderConfigInput {
 	transport?: Model<Api>["transport"];
 	/** Optional normalized usage fetcher; takes precedence over built-in usage providers. */
 	usage?: UsageProvider;
+	/** Lends this provider's pool OAuth logins kept fresh elsewhere, beside the stored ones ({@link CredentialSource}). */
+	credentials?: CredentialSource;
 	/** Streams every request to this provider's models in place of their api's adapter ({@link ProviderHooks.stream}). */
 	stream?(model: Model<Api>, context: Context, options: StreamOptions): AssistantMessageEventStream;
 	/** Generates images with this provider's image models ({@link ProviderHooks.generateImage}). */

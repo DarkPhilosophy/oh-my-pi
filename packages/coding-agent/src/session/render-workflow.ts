@@ -94,10 +94,7 @@ export function createRenderWorkflow(
 		...localSession,
 		asyncJobManager: jobs,
 		getAgentId: () => jobOwner,
-		settings: Settings.isolated({
-			"bash.autoBackground.enabled": true,
-			"bash.autoBackground.thresholdMs": 500,
-		}),
+		settings: Settings.isolated(),
 	};
 	const files = FIXTURE_ROWS.map((_, index) => `${directory.path()}/sample-${index + 1}.txt`);
 	let currentContext: Context | undefined;
@@ -156,12 +153,13 @@ export function createRenderWorkflow(
 			`${files[index]}.small`,
 			Array.from({ length: 10 }, (_, row) => `SMALL_${index + 1}_${row + 1}: short streamed row`).join("\n"),
 		);
-	const bash = (command: string, timeout = 15, async = false): RenderAction => ({
+	const bash = (command: string, timeout = 15): RenderAction => ({
 		name: "bash",
-		args: () => ({ command, timeout, ...(async ? { async: true } : {}) }),
+		args: () => ({ command, timeout }),
 	});
+	// A child left running by `&` becomes its own background job with its own output.
 	const backgroundJob = (index: number, seconds: number): RenderAction =>
-		bash(`sleep ${seconds} && printf 'Background job ${index + 1} completed\\n'`, seconds + 7, true);
+		bash(`(sleep ${seconds} && printf 'Background job ${index + 1} completed\\n') &`, seconds + 7);
 	const wait = (): RenderAction => ({ name: "wait", args: () => ({}) });
 	const todo = (args: Record<string, unknown>): RenderAction => ({ name: "todo", args: () => args });
 	const evalCell = (title: string, code: string): RenderAction => ({

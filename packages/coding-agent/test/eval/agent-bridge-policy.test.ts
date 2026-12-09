@@ -76,7 +76,6 @@ async function runEvalAgentAndWait(args: unknown, options: EvalAgentBridgeOption
 
 function settings(overrides: Record<string, unknown> = {}): Settings {
 	return Settings.isolated({
-		"async.enabled": false,
 		"task.isolation.enabled": false,
 		"task.enableLsp": true,
 		"task.perCallModel": "on",
@@ -199,7 +198,7 @@ interface EvalEnv {
 }
 
 function evalEnv(sessionSettings?: Settings): EvalEnv {
-	const tempDir = TempDir.createSync("@omp-eval-agent-");
+	const tempDir = TempDir.createSync("omp-eval-agent-");
 	tempDirs.push(tempDir);
 	const sessionFile = path.join(tempDir.path(), "session.jsonl");
 	const artifactsDir = sessionFile.slice(0, -6);

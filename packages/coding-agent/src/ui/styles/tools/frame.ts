@@ -2,10 +2,11 @@
  * Shared pieces of the `omp.tool.*` terminal looks: the rounded frame with a
  * head in its top edge, labelled section dividers and a footer in its bottom
  * edge; status glyphs (spinner while running); the expand hints collapsed
- * bodies end with.
+ * bodies end with; the bounds of JSON bodies.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import type { JsonLimits } from "@oh-my-pi/pi-tui/term/painters/json";
 import { spinnerFrame } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { padTo, replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -265,6 +266,11 @@ export function paintFrame(
 	return { rows, sourceRows, sourceWidth, liveWidth };
 }
 
+/** JSON body of a collapsed tool: one level of wide containers open, six rows. */
+export const COLLAPSED_JSON: JsonLimits = { open: 1, rows: 6, scalar: 60 };
+/** JSON body of an expanded tool, and a tool's args. */
+export const EXPANDED_JSON: JsonLimits = { open: 5, rows: 200, scalar: 2000 };
+
 /** The bracketed hint to expand tool output, dim. */
 export function expandHint(theme: Theme): string {
 	return theme.fg("dim", bracketed(theme, `${expandKeyLabel(theme)}: Expand`));
@@ -318,6 +324,7 @@ export function statusGlyph(node: UiNode, cx: PaintContext): string {
 
 /** Ms a running tool has been running at the terminal clock (its `age` when no start time is known). */
 export function runningMs(props: ToolProps, cx: PaintContext): number {
+	if (!isActive(props)) return props.took ?? 0;
 	const startedAt = props.term?.startedAt;
 	return startedAt === undefined ? (props.age ?? 0) : Math.max(0, cx.now() - startedAt);
 }
@@ -407,6 +414,13 @@ export function capCommandLines(theme: Theme, lines: readonly string[], max: num
 	const tail = Math.max(0, max - head.length - 1);
 	const shown = head.length + tail;
 	return [...head, earlierLinesHint(theme, lines.length - shown, shown, width), ...(tail ? lines.slice(-tail) : [])];
+}
+
+/** A collapsed preview: at most `max` rows, the end kept behind one row naming the clipped count. */
+export function capLines(theme: Theme, lines: readonly string[], max: number, width = Infinity): string[] {
+	if (lines.length <= max) return [...lines];
+	const visible = max <= 1 ? [] : lines.slice(lines.length - (max - 1));
+	return [earlierLinesHint(theme, lines.length - visible.length, visible.length, width), ...visible];
 }
 
 /** Counts for the portion hidden above and kept in a tail preview. */

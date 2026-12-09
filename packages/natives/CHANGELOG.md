@@ -2,9 +2,23 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `PipeStreamInfo.kind` replaces `file`: it distinguishes a job's own output (`output`), a pipeline (`pipe`), and a redirected file (`file`).
+
+### Added
+
+- Embedded shell callers can track individual background jobs, read their output by absolute line number, receive exit and output events without keeping the process alive, and cancel a job independently.
+
 ### Fixed
 
-- Fixed the commit helper skipping `pre-commit`, `commit-msg`, and other hooks when `core.hooksPath` starts with `~/` ([#22113](https://github.com/can1357/oh-my-pi/issues/22113)).
+- Fixed built-in `mv -h` printing help and moving nothing: as on macOS, it now replaces a destination that is a symbolic link to a directory instead of moving into the directory (`mv -fh new current`). Help is `mv --help`.
+
+## [19.4.9] - 2026-12-08
+
+### Fixed
+
+- Fixed the commit helper so it runs `pre-commit`, `commit-msg`, and other Git hooks when `core.hooksPath` starts with `~/` ([#22113](https://github.com/can1357/oh-my-pi/issues/22113)).
 
 ## [19.4.8] - 2026-12-07
 

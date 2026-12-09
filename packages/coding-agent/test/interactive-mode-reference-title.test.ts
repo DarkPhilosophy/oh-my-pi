@@ -45,7 +45,7 @@ describe("InteractiveMode #N card title wiring", () => {
 	beforeEach(async () => {
 		savedEnv = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
 		resetSettingsForTest();
-		tempDir = TempDir.createSync("@pi-reference-title-");
+		tempDir = TempDir.createSync("pi-reference-title-");
 		process.env.OMP_GITHUB_CACHE_DB = path.join(tempDir.path(), "github-cache.db");
 		process.env.GH_CONFIG_DIR = path.join(tempDir.path(), "gh-config");
 		process.env.GH_TOKEN = "token-one";
