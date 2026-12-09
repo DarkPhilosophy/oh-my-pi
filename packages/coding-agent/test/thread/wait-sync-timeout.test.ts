@@ -56,7 +56,7 @@ async function startWorker({ agents = false } = {}): Promise<Started> {
 		"main↔w1",
 	);
 	const crash = Promise.withResolvers<never>();
-	crash.promise.catch(() => {});
+	crash.promise.catch(() => { });
 	worker.addEventListener("error", event => crash.reject(new Error(`worker crashed: ${event.message}`)));
 	const peer: WorkerPeer = { threadId: "w1", link };
 	started.push({ worker, peer });
@@ -100,6 +100,27 @@ async function mainSession(id: string): Promise<AgentSession> {
 }
 
 describe("wait on a worker", () => {
+	it("lists and cancels only the worker's background jobs through the main-thread manager", async () => {
+		const manager = new AsyncJobManager({});
+		managers.push(manager);
+		const { probe } = await startWorker();
+		const work = Promise.withResolvers<string>();
+		const mine = manager.register("bash", "timer", () => work.promise, { ownerId: "Worker" });
+		const other = manager.register("eval", "timer", () => work.promise, { ownerId: "Main" });
+		try {
+			expect(await probe("list", manager)).toEqual([mine]);
+			// Let main service the worker's synchronous job lookup before asserting on the rejection.
+			const refusal = await probe("cancel", manager, other).then(() => undefined, error => String(error));
+			expect(refusal).toContain("No owned background job");
+			expect(await probe("cancel", manager, mine)).toEqual([{ id: mine, status: "cancelled" }]);
+			expect(manager.getJob(mine)?.abortController.signal.aborted).toBe(true);
+			expect(manager.getJob(other)?.abortController.signal.aborted).toBe(false);
+			expect(await probe("list", manager)).toEqual([]);
+		} finally {
+			work.resolve("done");
+		}
+	});
+
 	it(
 		"keeps the worker and finishes the wait when main answers a progress tick's job read late",
 		async () => {

@@ -41,6 +41,7 @@ class VtDriver extends FakeDriver {
 		this.vt.writer.stop();
 	}
 	override present(frame: FramePlan): number | undefined {
+		this.frames.push(frame);
 		return this.vt.present(frame);
 	}
 	override resize(columns: number, rows: number): void {
@@ -227,7 +228,7 @@ describe("exactly-once in-order ledger (ECH, Lemma 4.6, Corollary 4.14)", () => 
 			const driver = preserving(from);
 			const { surface, backend } = mount(driver, () => <md key="answer" text={text} stream={stream} />);
 			backend.renderNow();
-			// History keeps its width on a resize here, so the head goes whole.
+			// History keeps its width; only the overflowing part of the stable head went there.
 			expect(marks(driver.history)).toContain("p1");
 
 			driver.resize(to, 6);
@@ -263,6 +264,54 @@ describe("exactly-once in-order ledger (ECH, Lemma 4.6, Corollary 4.14)", () => 
 		expect(driver.history.filter(row => row.length > 12)).toEqual([]);
 	});
 
+	it.each(["preserve", "in-place"] as const)("%s retires only the overflow while streaming and on tool completion", mode => {
+		const driver = new VtDriver({ columns: 40, rows: 20, resizeScrollback: mode === "in-place" ? "rebuild" : "preserve", inPlaceResize: () => mode === "in-place" });
+		const content = signal(lines("tool-", 19));
+		defineRolePainter("rows", "test.incremental-tool", node => {
+			const rows = (node.props() as { lines: string[] }).lines;
+			return { rows, stable: rows.length - 1 };
+		});
+		const reply = signal<string[]>([]);
+		const { surface, backend } = mount(driver, () => [
+			<rows role="test.incremental-tool" lines={content} />,
+			<rows lines={reply} />,
+		], { dock });
+		backend.renderNow();
+		const tool = surface.main()[0]!;
+		content.set(lines("tool-", 20));
+		backend.renderNow();
+		expect(driver.vt.scrollback()).toEqual(["tool-0"]);
+		expect(driver.viewport).toEqual([...lines("tool-", 20).slice(1), "dock"]);
+		settle(tool);
+		reply.set(["reply-1"]);
+		backend.renderNow();
+		expect(driver.viewport).toEqual([...lines("tool-", 20).slice(2), "reply-1", "dock"]);
+		expect(driver.vt.screen()).toEqual([...lines("tool-", 20).slice(2), "reply-1", "dock"]);
+		// Viewport rows still belong to the card and must reflect a change below its published prefix.
+		content.set([...lines("tool-", 19), "updated-last"]);
+		backend.renderNow();
+		expect(driver.vt.screen().at(-3)).toBe("updated-last");
+	});
+
+	it.each(["alpha", "()⇒[]", "界👩‍💻e\u0301"])('preserve: a widened split row retains the unseen suffix of "%s" without replay', prefix => {
+		const driver = preserving(12);
+		driver.rows = 4;
+		defineRolePainter("rows", "test.width-seam", (node, cx) => {
+			const rows = cx.width < 20 ? [prefix, "新: suffix!", "live2", "live3"] : [`${prefix} 新: suffix!`, "live2", "live3"];
+			return { rows, stable: rows.length - 1 };
+		});
+		const { backend, surface } = mount(driver, () => <rows role="test.width-seam" lines={[]} />, { dock });
+		backend.renderNow();
+		expect(driver.history).toEqual([prefix]);
+		driver.resize(40, 4);
+		backend.renderNow();
+		expect(driver.history).toEqual([prefix]);
+		expect(driver.viewport.map(row => row.trim())).toEqual(["新: suffix!", "live2", "live3", "dock"]);
+		settle(surface.main()[0]!);
+		backend.flush();
+		expect(driver.history.map(row => row.trim())).toEqual([prefix, "新: suffix!", "live2", "live3"]);
+	});
+
 	it("keeps content live when only its separator overflows under preserve mode", () => {
 		const driver = preserving();
 		const { surface, backend } = mount(
@@ -280,7 +329,8 @@ describe("exactly-once in-order ledger (ECH, Lemma 4.6, Corollary 4.14)", () => 
 
 		driver.resize(20, 5);
 		backend.renderNow();
-		expect(driver.history).toEqual(["Earlier", "", ...lines("card", 6)]);
+		expect(driver.history).toEqual(["Earlier", "", "card0"]);
+		expect(driver.viewport).toEqual(lines("card", 6).slice(1));
 		expect(backend.contentInHistory(card!)).toBe(true);
 	});
 

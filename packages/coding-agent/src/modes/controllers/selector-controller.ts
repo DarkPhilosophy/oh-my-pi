@@ -1082,6 +1082,8 @@ export class SelectorController {
 				return this.ctx.session.scopedModels;
 			},
 			onCancel: done,
+			// The picker closed as on Escape; `/` lands in the prompt and opens the command menu.
+			onCommand: () => this.ctx.composer.typeText("/"),
 		};
 		const options: ModelPickerProps["options"] = {
 			currentContextTokens,

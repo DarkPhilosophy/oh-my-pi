@@ -37,13 +37,14 @@ function createPicker(options: {
 	const onPick = vi.fn<(model: Model, selector: string, meta: { overContext: boolean }) => void>();
 	const onPickRole = vi.fn<(entry: ResolvedRoleModel) => void>();
 	const onCancel = vi.fn<() => void>();
+	const onCommand = vi.fn<() => void>();
 	const picker = mountLayer(
 		() =>
 			ModelPicker({
 				source: createModelBrowserSource(options.settings ?? Settings.isolated({})),
 				registry,
 				scopedModels: options.scoped ? modelsFn().map(model => ({ model })) : [],
-				callbacks: { onPick, onPickRole, onCancel, onCatalogRefreshed: options.onCatalogRefreshed },
+				callbacks: { onPick, onPickRole, onCancel, onCommand, onCatalogRefreshed: options.onCatalogRefreshed },
 				options: options.picker ?? {},
 				terminalRows: () => 40,
 			}),
@@ -51,12 +52,29 @@ function createPicker(options: {
 	);
 	openPickers.push(picker);
 	const text = () => stripVTControlCharacters(picker.render().join("\n")).replace(/\s+/g, " ");
-	return { picker, text, onPick, onPickRole, onCancel, picked: () => onPick.mock.calls[0]?.[0] };
+	return { picker, text, onPick, onPickRole, onCancel, onCommand, picked: () => onPick.mock.calls[0]?.[0] };
 }
 
 describe("ModelPicker", () => {
 	afterEach(() => {
 		for (const picker of openPickers.splice(0)) picker.dispose();
+	});
+
+	test("/ on an empty query closes the picker and hands the command to the prompt", () => {
+		const { picker, onCancel, onCommand, onPick } = createPicker({ models: [makeModel("chat-model")], scoped: true });
+		picker.handleInput("/");
+		expect(onCancel).toHaveBeenCalledTimes(1);
+		expect(onCommand).toHaveBeenCalledTimes(1);
+		expect(onCancel.mock.invocationCallOrder[0]).toBeLessThan(onCommand.mock.invocationCallOrder[0]!);
+		expect(onPick).not.toHaveBeenCalled();
+	});
+
+	test("/ inside a query stays in the search, where it separates provider and model", () => {
+		const { picker, text, onCancel, onCommand } = createPicker({ models: [makeModel("chat-model")], scoped: true });
+		picker.handleInput("test/");
+		expect(onCommand).not.toHaveBeenCalled();
+		expect(onCancel).not.toHaveBeenCalled();
+		expect(text()).toContain("test/");
 	});
 
 	test("shows kind-role metadata only on accepted model kinds", () => {

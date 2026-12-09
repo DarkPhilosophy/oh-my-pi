@@ -3,10 +3,11 @@ import {
 	type AgentTool,
 	type AgentToolContext,
 	type AgentToolResult,
+	type ToolTier,
 	type AgentToolUpdateCallback,
 	TOOL_INTERRUPT_ABORT_REASON,
 } from "@oh-my-pi/pi-agent-core";
-import { formatDuration, logger, prompt } from "@oh-my-pi/pi-utils";
+import { formatDuration, isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import { IrcBus } from "../irc/bus";
 import { agentMesh } from "../irc/mesh";
 import { parsePeerAddress } from "../irc/mesh-protocol";
@@ -25,11 +26,14 @@ import { RpcTimeoutError } from "../thread/rpc";
 import type { IrcMessage } from "../irc/irc-types";
 import { earlierCalls, everyCall } from "./earlier-calls";
 import type { CoordinationDetails } from "./details/wait";
-import { throwIfAborted } from "./tool-errors";
+import { throwIfAborted, ToolError } from "./tool-errors";
 
 import { cfgLaunchEnabled, type WaitIdleTimeout, waitIdleTimeout } from "./settings";
 
-const waitSchema = type({});
+const waitSchema = type({
+	"op?": type('"wait" | "list" | "cancel"').describe("Defaults to wait; list and cancel return immediately"),
+	"id?": type("string").describe("Exact background Bash/Eval job ID for cancel"),
+});
 /**
  * Windows (ms) a blocking wait gives its first wake before it returns with
  * nothing new under `wait.idleTimeout: ladder` (the default; a job or service
@@ -328,12 +332,12 @@ function skipLateRead(error: unknown, what: string): void {
 export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetails> {
 	readonly name = "wait";
 	readonly label = "Wait";
-	readonly summary = "Wait for the next result of a background job or service you started, or a reply you asked for";
+	readonly summary = "Wait for results or replies, list your running background jobs, or cancel one by ID";
 	readonly parameters = waitSchema;
 	readonly strict = true;
 	readonly interruptible = true;
 	readonly handlesToolInterrupt = true;
-	readonly approval = "read";
+	readonly approval = (args: unknown): ToolTier => (isRecord(args) && args.op === "cancel" ? "exec" : "read");
 	/** Later calls of its batch (reading `proc://`/`agent://` output) wait for it like for a write. */
 	readonly effect = "write";
 	readonly loadMode = "essential";
@@ -369,11 +373,34 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 
 	async execute(
 		_toolCallId: string,
-		_params: typeof waitSchema.infer,
+		params: typeof waitSchema.infer,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<CoordinationDetails>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<CoordinationDetails>> {
+		if (params.op === "list" || params.op === "cancel") {
+			throwIfAborted(signal);
+			const manager = this.session.asyncJobManager;
+			const ownerId = this.session.getAgentId?.() ?? undefined;
+			if (params.op === "list") {
+				if (params.id !== undefined) throw new ToolError("list does not take a job ID");
+				const running = manager?.getRunningJobs({ ownerId }).filter(job => job.type !== "task") ?? [];
+				const jobs = snapshotJobs(this.session, running);
+				const text = jobs.length ? jobs.map(job => `${job.id} [${job.type}] — ${job.intent ?? job.label}`).join("\n") : "No running background Bash/Eval jobs.";
+				return { content: [{ type: "text", text }], details: { op: "list", jobs } };
+			}
+			if (!params.id?.trim()) throw new ToolError("cancel requires an exact background job ID from list");
+			const id = params.id;
+			const job = manager?.getJob(id);
+			if (!manager || !job || job.ownerId !== ownerId || job.foreground || job.type === "task")
+				throw new ToolError(`No owned background job with ID ${id}`);
+			const cancelled = manager.cancel(id, { ownerId });
+			return {
+				content: [{ type: "text", text: cancelled ? `Cancelled background job ${id}.` : `Background job ${id} is no longer running.` }],
+				details: { op: "cancel", cancelled: [{ id, status: cancelled ? "cancelled" : "already_completed" }], jobs: snapshotJobs(this.session, [job]) },
+			};
+		}
+		if (params.id !== undefined) throw new ToolError("A job ID requires op: cancel");
 		// The earlier `task`/`bash`/`eval` calls of the batch register the jobs this call waits on.
 		try {
 			const earlier = earlierCalls(context, signal, everyCall);

@@ -1,4 +1,5 @@
-Wait only when blocked with nothing else to do.
+`{"op":"list"}` lists your running background Bash/Eval jobs without waiting or consuming their results. `{"op":"cancel","id":"<exact job ID>"}` stops one of them immediately. Use the ID from the launch receipt or list, not a PID. Neither operation controls subagents or services. If using a harness without these operations, read `proc://` to list jobs and call `write` with `path: "proc://<id>/kill", content: ""` to cancel.
+With no arguments, wait only when blocked with nothing else to do.
 Blocks on background jobs/services you started, or on the answer to a question you sent this run{% if subagent %}, or on your parent's next message{% endif %}.
 Nothing you started running and no answer owed? Returns at once; so does a wait on an agent that is idle with nothing to wake it, or that is waiting on you.
 - MUST wait only on your own jobs/services, or rarely the answer to a question that blocks you.

@@ -121,17 +121,27 @@ export interface ImageOpening {
 	readonly key?: string;
 }
 
-const placeholders = new WeakMap<UiNode, { key?: string; renderer: ImagePlaceholder }>();
+const placeholders = new WeakMap<object, { key?: string; renderer: ImagePlaceholder }>();
 
-export function paintOpenableImage(node: UiNode, cx: PaintContext, label: string, opening: ImageOpening): Block {
-	if (!cx.images) return paintImage(node, cx, label);
-	let cached = placeholders.get(node);
+/**
+ * `picture` over its openable placeholder (`owner`: the object its placeholder is cached on).
+ * The placeholder is text, so a terminal that shows no pixels still shows the frame and its link.
+ */
+export function paintOpenablePicture(
+	picture: Picture,
+	cx: PaintContext,
+	label: string,
+	opening: ImageOpening,
+	owner: object,
+): Block {
+	if (!cx.images) return paintPicture(picture, cx, label);
+	let cached = placeholders.get(owner);
 	if (!cached || cached.key !== opening.key) {
 		cached = { key: opening.key, renderer: new ImagePlaceholder(opening.key) };
-		placeholders.set(node, cached);
+		placeholders.set(owner, cached);
 	}
 	const { renderer } = cached;
-	const rows = pictureRows(node.props() as TspImageProps, cx, {
+	const rows = pictureRows(picture, cx, {
 		label,
 		underlay: (columns, height) =>
 			renderer.render(columns, height, cx.hyperlinks ? opening.uri : undefined, {
@@ -139,6 +149,10 @@ export function paintOpenableImage(node: UiNode, cx: PaintContext, label: string
 			}),
 	});
 	return { rows: rows?.rows ?? [truncate(label, cx.width)] };
+}
+
+export function paintOpenableImage(node: UiNode, cx: PaintContext, label: string, opening: ImageOpening): Block {
+	return paintOpenablePicture(node.props() as TspImageProps, cx, label, opening, node);
 }
 
 definePainter("image", (node, cx) => paintImage(node, cx));

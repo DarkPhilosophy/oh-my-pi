@@ -7,6 +7,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveLocalRoot } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 
 let tempDir: string;
 let localRoot: string;
@@ -181,6 +182,19 @@ describe("bash writes to handler-written URLs", () => {
 		expect(manager.getJob(id)?.status).toBe("cancelled");
 		expect(text).toContain(`proc://${id}/kill:`);
 		expect(text).toContain(`Cancelled background job ${id}`);
+	});
+
+	it("gives the model a usable cancellation handle for a real background bash job", async () => {
+		const started = await new BashTool(session).execute("timer", { command: "sleep 30", async: true, timeout: 35 });
+		const id = started.details?.async?.jobId;
+		if (!id) throw new Error("expected a background job");
+		expect(textOf(started)).toContain(`proc://${id}/kill`);
+		const wait = new WaitTool(session);
+		expect((await wait.execute("list", { op: "list" })).details?.jobs?.map(job => job.id)).toEqual([id]);
+		const result = await wait.execute("cancel", { op: "cancel", id });
+		expect(result.details?.cancelled).toEqual([{ id, status: "cancelled" }]);
+		await manager.getJob(id)?.promise;
+		expect(manager.getJob(id)?.status).toBe("cancelled");
 	});
 
 	it("fails the command with the handler's reason when it refuses a write, and refuses appends that would replace", async () => {

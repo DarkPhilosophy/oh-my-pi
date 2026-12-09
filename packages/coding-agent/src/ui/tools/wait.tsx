@@ -60,6 +60,7 @@ export type WaitTerm =
 	| { readonly kind: "interrupted" }
 	| {
 			readonly kind: "jobs";
+			readonly op?: CoordinationDetails["op"];
 			readonly jobs: readonly JobSnapshot[];
 			readonly agents: readonly AgentActivitySnapshot[];
 			readonly meta?: CoordinationDetails["meta"];
@@ -98,7 +99,9 @@ export function jobTile(job: JobSnapshot, live: boolean): JobTile {
 }
 
 /** `waiting on 2 of 5 jobs`, `5 jobs settled`, `2 running agents — no jobs`. */
-export function waitTitle(jobs: readonly JobSnapshot[], agents: readonly unknown[]): string {
+export function waitTitle(jobs: readonly JobSnapshot[], agents: readonly unknown[], op?: CoordinationDetails["op"]): string {
+	if (op === "list") return `${jobs.length} running background job${jobs.length === 1 ? "" : "s"}`;
+	if (op === "cancel") return jobs[0]?.status === "cancelled" ? "Job cancelled" : "Job no longer running";
 	const running = jobs.filter(job => job.status === "running").length;
 	const noun = jobs.length === 1 ? "job" : "jobs";
 	if (jobs.length === 0) return `${agents.length} running agent${agents.length === 1 ? "" : "s"} — no jobs`;
@@ -206,7 +209,7 @@ function resultView(result: ToolResult<CoordinationDetails>, state: ToolViewStat
 	}
 	const counts = { completed: 0, failed: 0, cancelled: 0, running: 0 };
 	for (const job of jobs) counts[job.status]++;
-	const head: TspSpan[] = [{ s: "toolTitle strong", t: waitTitle(jobs, agents) }];
+	const head: TspSpan[] = [{ s: "toolTitle strong", t: waitTitle(jobs, agents, details?.op) }];
 	if (counts.completed > 0) head.push({ s: "success", t: ` ${counts.completed} done` });
 	if (counts.failed > 0) head.push({ s: "error", t: ` ${counts.failed} failed` });
 	if (counts.cancelled > 0) head.push({ s: "warning", t: ` ${counts.cancelled} cancelled` });
@@ -265,7 +268,7 @@ function jobsTerm(result: ToolResult<CoordinationDetails>): WaitTerm {
 	const agents = details?.agents ?? [];
 	if (jobs.length === 0 && agents.length === 0)
 		return { kind: "empty", text: resultText(result) || "No jobs to process" };
-	return { kind: "jobs", jobs, agents, meta: details?.meta };
+	return { kind: "jobs", jobs, agents, op: details?.op, meta: details?.meta };
 }
 
 export const waitPresenter: ToolPresenter<Record<string, unknown>, CoordinationDetails> = {

@@ -6,8 +6,8 @@
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { terminalIdentity } from "@oh-my-pi/pi-tui/driver/session";
-import { type Block, type PaintContext, roleOf } from "@oh-my-pi/pi-tui/term/paint";
-import { paintImage, paintOpenableImage } from "@oh-my-pi/pi-tui/term/painters/image";
+import { type Block, definePainter, type PaintContext, roleOf } from "@oh-my-pi/pi-tui/term/paint";
+import { imageLabel, type Picture, paintOpenablePicture, paintPicture } from "@oh-my-pi/pi-tui/term/painters/image";
 import { hyperlink } from "@oh-my-pi/pi-tui/text/osc";
 import { visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { TspImageProps } from "@oh-my-pi/pi-wire";
@@ -15,6 +15,7 @@ import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { diagnosticOrder, type FileDiagnostics, type ParsedDiagnostic, parseDiagnostic } from "../../tools/file-common";
 import { fileUriForTerminal } from "../../../utils/file-links";
 import { imageLinkTarget, READ_IMAGE_ROLE, RESULT_IMAGE_ROLE } from "../../transcript/image-links";
+import { termOf } from "../messages/fill";
 import { expandHint } from "./frame";
 import { toolProps } from "./look";
 
@@ -54,21 +55,39 @@ export function imageLink(
 	return cx.hyperlinks ? fileLink(cx, text, imageLinkTarget(blob, source)) : text;
 }
 
-/** Paint an image whose original file or one cached blob copy can be opened from the terminal. */
+/**
+ * Paint `picture` over its openable frame, linked to its original file or one cached blob copy.
+ * The frame is text, so a terminal that shows no pixels (Tabby behind Herdr) still shows the
+ * picture's link. `key` names the occurrence across stream rebuilds; `owner` caches its frame.
+ */
+export function paintTranscriptPicture(
+	picture: Picture,
+	cx: PaintContext,
+	label: string,
+	opening: { readonly key: string; readonly owner: object; readonly source?: string },
+): Block {
+	const file = cx.hyperlinks ? imageLinkTarget(picture.blob, opening.source) : undefined;
+	const uri = file ? fileUriForTerminal(file, undefined, terminalIdentity().id) : undefined;
+	if (!opening.source && !uri) return paintPicture(picture, cx, label);
+	const linked = uri ? hyperlink(label, uri) : label;
+	return paintOpenablePicture(picture, cx, linked, { key: opening.key, uri }, opening.owner);
+}
+
+/** Paint image node `picture` that way; its label, owner and source file default to the node's own. */
 export function paintTranscriptImage(
 	picture: UiNode,
 	cx: PaintContext,
-	label: string,
-	owner: UiNode,
-	source?: string,
+	label = imageLabel(picture, cx),
+	owner: UiNode = picture,
+	source = termOf<{ source?: string }>(picture).source,
 ): Block {
-	const props = picture.props() as TspImageProps;
-	const file = cx.hyperlinks ? imageLinkTarget(props.blob, source) : undefined;
-	const uri = file ? fileUriForTerminal(file, undefined, terminalIdentity().id) : undefined;
-	if (!source && !uri) return paintImage(picture, cx, label);
 	const key = `${owner.key() ?? owner.id}:${picture.key() ?? picture.id}`;
-	return paintOpenableImage(picture, cx, uri ? hyperlink(label, uri) : label, { key, uri });
+	return paintTranscriptPicture(picture.props() as TspImageProps, cx, label, { key, owner: picture, source });
 }
+
+// Every image node without a role look of its own takes the transcript look, so an image surface
+// added later (an upstream merge included) keeps the openable frame without wiring it again.
+definePainter("image", (node, cx) => paintTranscriptImage(node, cx));
 
 /**
  * The result images a graphics-capable terminal draws under the card while

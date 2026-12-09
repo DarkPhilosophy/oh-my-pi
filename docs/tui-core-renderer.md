@@ -91,11 +91,11 @@ nothing is replayed for it: the prefix in history (as written, at its width)
 is mapped to the rows of the new width by its letters and digits, so wrapping
 and padding do not matter (the leading rows whose content is all in history
 stay out of the viewport; back at the width it was written at, nothing is
-mapped). A block cut inside a paragraph repeats that row's words once; a cut
-between blocks maps exactly. When the driver keeps history at its old width on
-a resize (`TerminalDriver.replaysOnResize()` false: `preserve` or in-place
-resize), pressure moves whole blocks and whole stable heads only, so every cut
-is between blocks; one that still does not map (the block changed) replays.
+mapped). If the new width joins a published prefix and live text on one line,
+only the matching prefix is masked, so the suffix remains visible and is written
+once. All resize policies retire only overflowing stable rows at the current
+width (an anchored raster is indivisible). An unrecognizable changed prefix
+under a preserving driver requires replay.
 
 ## 2. Rendering a frame
 

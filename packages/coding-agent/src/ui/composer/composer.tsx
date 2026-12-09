@@ -129,6 +129,7 @@ import {
 } from "./autocomplete";
 import type { VimMode } from "./vim";
 import { type Addressee, type DraftAddress, draftAddress } from "./address";
+import { type CompletionFacts, contextualPopups, popupFloats, popupGroups } from "./popup-groups";
 import { UndoHistory, type UndoStacks, VimEditor, type VimSnapshot } from "./vim-editor";
 import { holdText, SpaceHoldGesture, type SpaceHoldHandler } from "../../config/keybindings/space-hold";
 import { MAIN_AGENT_ID } from "../../registry/agent-hub-types";
@@ -375,6 +376,16 @@ function isVisionAtomPart(
 
 const KILL_RING_LIMIT = 60;
 const SHELL_SIGIL = /^\s*(?:!!?|\$\$?|\?)[ \t]?/;
+/** The unified mention picker, for popup placement. */
+const MENTION_FACTS: CompletionFacts = {
+	command: false,
+	commandArgument: false,
+	trigger: "@",
+	fileList: false,
+	skill: false,
+	aboveEditor: false,
+	mention: true,
+};
 const SHELL_TITLES: Record<"bash" | "python" | "btw", string> = {
 	bash: "Runs in your shell",
 	python: "Runs in Python",
@@ -1175,6 +1186,13 @@ export class Composer {
 		this.#insert(text);
 	}
 
+	/** Type `text` over the selection as the keyboard would, so completion opens (a leading `/` opens the command menu). */
+	typeText(text: string): void {
+		const { from, to } = this.#selectionRange();
+		this.#change(from, to, text, from + text.length, "type");
+		this.#afterEdit(text, from < to);
+	}
+
 	/** Move the caret to UTF-16 offset `offset` (clamped). */
 	setCursor(offset: number): void {
 		this.#closeCompletion();
@@ -1297,8 +1315,7 @@ export class Composer {
 
 	/** `:` on an empty prompt: type `/` as the field would, so the command menu opens. */
 	#typeCommandSlash(): void {
-		this.#change(0, 0, "/", 1, "type");
-		this.#afterEdit("/", false);
+		this.typeText("/");
 	}
 
 	/**
@@ -2132,8 +2149,7 @@ export class Composer {
 
 	/** Keep the same reference card visible during digit edits, but only accept refreshed provider items. */
 	#previewReference(before: string, previous: Completion): boolean {
-		const settings = this.#popupSettings();
-		if (!settings?.contextual || !(settings.suggestions || settings.commands)) return false;
+		if (!contextualPopups(this.#popupSettings())) return false;
 		const old = getGithubRefContext(previous.prefix);
 		const next = getGithubRefContext(before);
 		if (!old || !next || old.number === next.number) return false;
@@ -2674,7 +2690,7 @@ export class Composer {
 		})
 		| undefined {
 		const settings = this.#popupSettings();
-		if (!settings?.contextual || !(settings.suggestions || settings.commands)) return undefined;
+		if (!settings || !contextualPopups(settings)) return undefined;
 		const reference = getGithubRefContext(this.#position().before);
 		if (!reference) return undefined;
 		const number = reference.number;
@@ -3134,7 +3150,7 @@ export class Composer {
 				const mentionTerm: MentionPopupTerm = {
 					maxLines: this.#autocompleteMaxVisible(),
 					glyphs,
-					floating: Boolean(settings?.suggestions || settings?.commands),
+					floating: popupFloats(settings, popupGroups(MENTION_FACTS)),
 					fill: settings?.fill,
 				};
 				const scopeLabel = palette.scopes.find(scope => scope.id === palette.scope)?.label;
@@ -3218,15 +3234,16 @@ export class Composer {
 			const command = open.commandArgument ?? (!path && inSubmittedSlashContext(before, lines, line));
 			const trigger = open.prefix.trimStart()[0] ?? "";
 			const slashSkill = trigger === "/" && item?.value.startsWith("skill:");
-			const floating =
-				settings &&
-				Boolean(
-					reference ||
-					(slashSkill && (settings.commands || settings.suggestions)) ||
-					(settings.commands && (command || trigger === "@" || item?.renderAboveEditor)) ||
-					(settings.suggestions &&
-						(open.fileList || (!open.commandArgument && trigger !== "" && "@^#:".includes(trigger)))),
-				);
+			const groups = popupGroups({
+				command: Boolean(command),
+				commandArgument: Boolean(open.commandArgument),
+				trigger,
+				fileList: Boolean(open.fileList),
+				skill: Boolean(slashSkill),
+				aboveEditor: Boolean(item?.renderAboveEditor),
+				mention: false,
+			});
+			const floating = settings !== undefined && (Boolean(reference) || popupFloats(settings, groups));
 			const popupTerm: PopupTerm = {
 				...(trigger === "/" ? { columns: [12, 32], descriptionRows: 2 } : { columns: [32, 32] }),
 				floating,

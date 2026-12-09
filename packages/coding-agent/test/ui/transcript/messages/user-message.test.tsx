@@ -1,22 +1,26 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { expect, test } from "bun:test";
+import { rasterizeSvg } from "@oh-my-pi/pi-natives";
 import { signal } from "@oh-my-pi/pi-tui";
 import { replaysPromptMarks } from "@oh-my-pi/pi-tui/driver/caps/identity";
 import { createTerminalDriver } from "@oh-my-pi/pi-tui/driver/index";
 import { createSurface, settle } from "@oh-my-pi/pi-tui/surface";
-import { TermBackend } from "@oh-my-pi/pi-tui/term/backend";
-import { paintNode } from "@oh-my-pi/pi-tui/term/paint";
+import { TerminalImages } from "@oh-my-pi/pi-tui/driver/images/store";
+import { driverImages, TermBackend } from "@oh-my-pi/pi-tui/term/backend";
+import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 import { type MemoryTerminalInit, memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { hyperlinkTarget } from "@oh-my-pi/pi-tui/text/osc";
 import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
 import { legacyTextToRichText } from "../../../../src/atoms";
+import { setImageBlobWriter } from "../../../../src/ui/transcript/image-links";
 import { UserMessage, type UserMessageModel } from "../../../../src/ui/transcript/messages/user-message";
 import { setCopyChipHandlerReady } from "../../../../src/utils/copy-chip";
 import { resolveCopyBlock } from "../../../../src/utils/copy-store";
 import { createModeTerminal } from "../../../helpers/mode-terminal";
 import { nativeShell } from "../../../helpers/native-shell";
+import { KITTY } from "../figures/harness";
 import { screenSuite, single } from "./harness";
 
 interface UserInputs {
@@ -68,6 +72,40 @@ screenSuite("user-message", corpusCase => {
 			else throw new Error(`unknown stage ${label}`);
 		},
 	};
+});
+
+test("a sent image in a Herdr pane keeps its openable frame under the raster instead of bare image cells", async () => {
+	const svg = new TextEncoder().encode(
+		'<svg width="160" height="160"><rect width="160" height="160" fill="blue"/></svg>',
+	);
+	const png = Buffer.from(await rasterizeSvg(svg, 160, 160)).toString("base64");
+	const capabilities = () => ({ ...KITTY, hyperlinks: true });
+	// A Herdr pane draws Kitty images as Unicode placeholders; Tabby behind it shows no pixels.
+	const images = new TerminalImages({ capabilities, placeholders: () => true });
+	const env = staticEnvironment(PLAIN_THEME, { hyperlinks: true, images: driverImages(images, capabilities) });
+	const restore = setImageBlobWriter((_bytes, { hash }) => ({ displayPath: `/tmp/omp-prompt-${hash}.png` }));
+	const node = single(
+		<UserMessage
+			model={{
+				richText: ["Prompt ", { type: "image", n: 1 }],
+				images: [{ type: "image", mimeType: "image/png", data: png }],
+				showImages: true,
+			}}
+		/>,
+	);
+	try {
+		paintNode(env, node, 80);
+		await images.whenEncoded();
+		const output = paintNode(env, node, 80).rows.join("\n");
+		expect(output).not.toContain("\u{10eeee}");
+		expect(output).toMatch(/\x1b_Ga=p/);
+		expect(stripEscapes(output)).toMatch(/╭─+╮[\s\S]*(Click To Open|▧)[\s\S]*╰─+╯/);
+		expect(
+			hyperlinkTarget(output.split("\n").find(row => stripEscapes(row).includes("Click To Open")) ?? ""),
+		).toContain("omp-prompt-");
+	} finally {
+		restore();
+	}
 });
 
 test("offers the unformatted user message only after the terminal copy handler is available", () => {

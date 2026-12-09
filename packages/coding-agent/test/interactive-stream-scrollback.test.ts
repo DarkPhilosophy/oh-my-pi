@@ -34,6 +34,36 @@ function markers(): string[] {
 	return fixture.term.text().match(/ROW_\d{3}/g) ?? [];
 }
 
+it.each(["replaced preview", "matching late preview"])("keeps the %s above the streaming answer", async kind => {
+	const { mode, session, term } = fixture;
+	cfgDisplaySmoothStreaming.override(session.settings, false);
+	await mode.init({ suppressWelcomeIntro: true });
+	const model = session.model;
+	if (!model) throw new Error("Missing test model");
+	const image = {
+		type: "image" as const,
+		mimeType: "image/png",
+		data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+	};
+	if (kind === "replaced preview") mode.startPendingSubmission({ text: "", images: [image] });
+	mode.eventController.watchRequests(session);
+	session.requests.begin(model);
+	await mode.eventController.runSerialized(async () => { });
+	if (kind === "matching late preview") mode.startPendingSubmission({ text: "CANONICAL_IMAGE", images: [image] });
+	await mode.eventController.handleEvent({
+		type: "message_start",
+		message: { role: "user", content: [{ type: "text", text: "CANONICAL_IMAGE" }, image], timestamp: Date.now() },
+	});
+	const answer = reply("ANSWER_TO_IMAGE");
+	await mode.eventController.handleEvent({ type: "message_start", message: reply("") });
+	await mode.eventController.syncAssistantMessage(answer);
+	await paint();
+	expect(term.text().match(/CANONICAL_IMAGE|ANSWER_TO_IMAGE/g)).toEqual(["CANONICAL_IMAGE", "ANSWER_TO_IMAGE"]);
+	await mode.eventController.handleEvent({ type: "message_end", message: answer });
+	await paint();
+	expect(term.text().match(/CANONICAL_IMAGE|ANSWER_TO_IMAGE/g)).toEqual(["CANONICAL_IMAGE", "ANSWER_TO_IMAGE"]);
+});
+
 it.each(["continuous", "paragraph", "text", "typescript", "partial-fence"])(
 	"keeps every completed %s row in native history while streaming and after finalization",
 	async kind => {

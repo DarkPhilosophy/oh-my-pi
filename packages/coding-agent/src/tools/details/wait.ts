@@ -8,12 +8,12 @@ import type { IrcDeliveryReceipt } from "../../irc/irc-types";
 export function isWaitingPollDetails(details: unknown): boolean {
 	const d = details as CoordinationDetails | undefined;
 	if (!d || !Array.isArray(d.jobs) || d.jobs.length === 0) return false;
-	if (d.cancelled?.length) return false;
+	if (d.op === "list" || d.cancelled?.length) return false;
 	return d.jobs.every(job => job?.status === "running");
 }
 
 /** Coordination details retained by wait and background job operations. */
-export type CoordinationOp = "send" | "wait" | "cancel";
+export type CoordinationOp = "send" | "wait" | "list" | "cancel";
 
 /** Background-job row surfaced by `wait`/`cancel` results and `proc://` listings. */
 export interface JobSnapshot {

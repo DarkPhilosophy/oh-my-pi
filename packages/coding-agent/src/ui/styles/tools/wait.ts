@@ -235,7 +235,7 @@ function jobsRows(paint: WaitPaint, term: WaitTermJobs): string[] {
 		cx,
 		counts.failed > 0 ? "warning" : counts.running > 0 || agents.length > 0 ? "info" : "success",
 	);
-	const header = statusLine(theme, { glyph, title: waitTitle(jobs, agents), meta });
+	const header = statusLine(theme, { glyph, title: waitTitle(jobs, agents, term.op), meta });
 	const rootMeta = term.meta;
 	// A root capture failure shows only when no row owns it (or the report itself failed).
 	const aggregate =

@@ -238,6 +238,65 @@ describe("wait", () => {
 		IrcBus.resetGlobalForTests();
 	});
 
+	test("lists only owned background work and cancels one live timer without waiting for its deadline", async () => {
+		const manager = quietManager();
+		const tool = new WaitTool(session(manager));
+		const started = Promise.withResolvers<void>();
+		const stopped = Promise.withResolvers<void>();
+		const id = manager.register("bash", "test timer", async ({ signal }) => {
+			const child = Bun.spawn([process.execPath, "-e", "setTimeout(() => {}, 60000)"], { signal, stdout: "ignore", stderr: "ignore" });
+			started.resolve();
+			await child.exited;
+			stopped.resolve();
+			return "exited";
+		}, { ownerId: "Main" });
+		const other = runningJob(manager, "keep-running");
+		const foreign = manager.register("eval", "private", async ({ signal }) => {
+			const done = Promise.withResolvers<void>();
+			signal.addEventListener("abort", () => done.resolve(), { once: true });
+			await done.promise;
+			return "ended";
+		}, { ownerId: "Other" });
+		try {
+			await started.promise;
+			const listing = await tool.execute("list", { op: "list" }, AbortSignal.timeout(1000));
+			expect(listing.details?.jobs?.map(job => job.id).sort()).toEqual([id, other.id].sort());
+			await expect(tool.execute("foreign", { op: "cancel", id: foreign })).rejects.toThrow("No owned background job");
+			const cancelled = await tool.execute("cancel", { op: "cancel", id });
+			expect(cancelled.details?.cancelled).toEqual([{ id, status: "cancelled" }]);
+			await withTimeout(stopped.promise, 2000, "timer was not stopped");
+			expect((await tool.execute("again", { op: "cancel", id })).details?.cancelled).toEqual([{ id, status: "already_completed" }]);
+			expect(manager.getJob(other.id)?.status).toBe("running");
+			expect(manager.getJob(foreign)?.status).toBe("running");
+		} finally {
+			manager.cancel(id, { ownerId: "Main" });
+			manager.cancel(foreign, { ownerId: "Other" });
+			other.resolve("done");
+			await manager.dispose();
+		}
+	});
+
+	test("cancel requires an exact visible background job and exec approval", async () => {
+		const manager = quietManager();
+		const tool = new WaitTool(session(manager));
+		const done = Promise.withResolvers<string>();
+		const fg = manager.register("bash", "foreground", () => done.promise, { foreground: true, ownerId: "Main" });
+		const sub = manager.register("task", "agent job", () => done.promise, { ownerId: "Main" });
+		try {
+			expect(tool.approval({})).toBe("read");
+			expect(tool.approval({ op: "list" })).toBe("read");
+			expect(tool.approval({ op: "cancel", id: fg })).toBe("exec");
+			await expect(tool.execute("missing", { op: "cancel" })).rejects.toThrow("exact background job ID");
+			for (const id of [fg, sub, "*"]) await expect(tool.execute("excluded", { op: "cancel", id })).rejects.toThrow("No owned background job");
+			expect((await tool.execute("list", { op: "list" })).details?.jobs).toEqual([]);
+			expect(manager.getJob(fg)?.status).toBe("running");
+			expect(manager.getJob(sub)?.status).toBe("running");
+		} finally {
+			done.resolve("done");
+			await manager.dispose();
+		}
+	});
+
 	test("a job settling mid-wait is delivered by it once, suppressing its async duplicate", async () => {
 		const manager = quietManager();
 		const job = runningJob(manager);

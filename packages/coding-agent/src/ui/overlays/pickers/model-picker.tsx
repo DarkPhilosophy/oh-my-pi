@@ -386,6 +386,12 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 
 	const onKey = (key: KeyEvent): boolean => {
 		if (key.kind === "release") return false;
+		// A command starts here: close as Escape would, then hand `/` to the prompt.
+		if (key.text === "/" && browser.query === "" && callbacks.onCommand) {
+			browser.handleCancel();
+			callbacks.onCommand();
+			return true;
+		}
 		if (taskKeys.has(key.id)) {
 			toggleTaskMode();
 			return true;

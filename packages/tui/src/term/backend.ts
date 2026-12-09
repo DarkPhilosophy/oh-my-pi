@@ -23,6 +23,7 @@
  * focused kind's widget (an editor turns them into `edit` events); clicks
  * resolve through the last frame's hit regions.
  */
+import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
 import type { FramePlan, HistoryRowMark, InputEvent, MouseEvent, Screen, TerminalCapabilities, TerminalDriver } from "../driver/contract";
 import { cutBelowAnchoredImage, dropCutImages, holdsImage, PENDING_SIXEL_ROW, RESERVED_ROW } from "../driver/images/anchor";
 import { coveredCells, hasGraphics, right } from "../driver/output/ansi";
@@ -48,7 +49,7 @@ import {
 import { compositeRightPanelsInRange, type RightPanelOverlay } from "../right-panel";
 import { isSettled, type Surface } from "../surface";
 import type { Theme } from "../theme/contract";
-import { padTo, sliceCells, truncate, visibleWidth } from "../text/width";
+import { padTo, sliceCells, sliceColumns, truncate, visibleWidth } from "../text/width";
 import {
 	type Block,
 	type Cell,
@@ -253,7 +254,7 @@ interface Emitted {
 	/** Most recent matching paint at the emitted width, including any transient palette changes. */
 	verified: { readonly block: Block; readonly theme: Theme };
 	/** At another width (a resize the driver does not replay, or not yet): the rows holding them there. */
-	mapped?: { readonly width: number; readonly block: Block; readonly count: number };
+	mapped?: HistoryBoundary & { readonly width: number; readonly block: Block };
 }
 
 /**
@@ -410,18 +411,61 @@ function content(row: string): string {
 
 const NOT_CONTENT = /[^\p{L}\p{N}]+/gu;
 
+/** A published boundary at a new width; `remainder` is the painted suffix of a split row, aligned to its original cells. */
+interface HistoryBoundary {
+	readonly count: number;
+	readonly exact: boolean;
+	readonly remainder?: string;
+}
+
+/** Recognize the original text, including punctuation, before falling back to the decoration-insensitive block matcher. */
+function remapLiteralPrefix(rows: readonly string[], emitted: readonly string[], count: number): HistoryBoundary | undefined {
+	const ink = (text: string) => Bun.stripANSI(text).replace(/\s/gu, "");
+	let literal = "";
+	for (let i = 0; i < count; i++) literal += ink(emitted[i]!);
+	let at = 0;
+	for (let i = 0; i < rows.length && at < literal.length; i++) {
+		const raw = rows[i]!;
+		if (holdsImage(raw)) return undefined;
+		const own = ink(raw);
+		if (literal.startsWith(own, at)) {
+			at += own.length;
+			if (at !== literal.length) continue;
+			let end = i + 1;
+			for (let old = count - 1; old >= 0 && !ink(emitted[old]!) && end < rows.length && !ink(rows[end]!); old--) end++;
+			return { count: end, exact: true };
+		}
+		if (!own.startsWith(literal.slice(at))) return undefined;
+		// The old cut falls inside this row. Match characters in string space but
+		// slice in terminal cells: never split a wide or combining grapheme.
+		const plain = Bun.stripANSI(raw);
+		for (const { index, segment } of segmentGraphemes(plain)) {
+			at += segment.replace(/\s/gu, "").length;
+			if (at > literal.length) return undefined;
+			if (at === literal.length) {
+				const column = visibleWidth(plain.slice(0, index + segment.length));
+				return { count: i, exact: false, remainder: " ".repeat(column) + sliceColumns(raw, column, visibleWidth(raw)) };
+			}
+		}
+		return undefined;
+	}
+	return undefined;
+}
+
 /**
  * Rows of `rows` (a block painted at a new width) that hold the `count` rows of `emitted` in history
  * (painted at the width they were written at), compared by their letters and digits, so a word or a
  * URL the old width broke across rows still matches. `exact`: the rows end where history does; else
- * the last row holds content on both sides (a cut inside a paragraph) and stays live, repeating its
- * history part once.
+ * the first live row can straddle the old cut. Keep only the uncommitted suffix of that row when
+ * the literal content still matches, leaving its cells aligned for cursor and hit coordinates.
  */
 function remapEmitted(
 	rows: readonly string[],
 	emitted: readonly string[],
 	count: number,
-): { readonly count: number; readonly exact: boolean } {
+): HistoryBoundary {
+	const literal = remapLiteralPrefix(rows, emitted, count);
+	if (literal) return literal;
 	let history = "";
 	for (let i = 0; i < count; i++) history += content(emitted[i]!);
 	let matched = 0;
@@ -1062,13 +1106,12 @@ export class TermBackend {
 				// and the record stays the one of that width (a burst back to it maps nothing).
 				if (emitted.mapped?.width === width && emitted.mapped.block === block) continue;
 				const mapped = remapEmitted(block.rows, emitted.rows, emitted.count);
-				// Whole blocks went to history when the driver keeps it at its width: they map exactly, or the
-				// block changed and history no longer holds what the viewport continues.
-				if (!mapped.exact && !rowWise) {
+				// If neither a whole-row prefix nor a split-row seam matched, the old text changed.
+				if (!mapped.exact && mapped.remainder === undefined && !rowWise) {
 					this.#requestReplay();
 					return;
 				}
-				emitted.mapped = { width, block, count: mapped.count };
+				emitted.mapped = { width, block, ...mapped };
 				continue;
 			}
 			const theme = this.#options.theme();
@@ -1337,6 +1380,9 @@ export class TermBackend {
 		// until the viewport is full, plus what retires. Blocks scrolled out of view above it cannot
 		// change this frame (see the retirement note below), so their changes schedule none.
 		const blocks: (Block | undefined)[] = [];
+		const previousHead = first < main.length ? this.#emitted.get(main[first]!) : undefined;
+		const seam = previousHead && previousHead.width !== width && previousHead.mapped?.width === width
+			? previousHead.mapped : undefined;
 		const skips: (number | undefined)[] = [];
 		const leads: (number | undefined)[] = [];
 		const blockAt = (i: number): Block => (blocks[i] ??= this.#paint(main[first + i]!, width));
@@ -1435,7 +1481,9 @@ export class TermBackend {
 						after: mark.after,
 					});
 				}
-				for (let i = from; i < to; i++) rows.push(block.rows[i]!);
+				for (let i = from; i < to; i++) {
+					rows.push(live === 0 && seam?.count === i ? (seam.remainder ?? block.rows[i]!) : block.rows[i]!);
+				}
 			};
 			/** Move the rest of block `live` into history: it is committed with the batch. */
 			const retireWhole = (): void => {
@@ -1466,8 +1514,7 @@ export class TermBackend {
 			// The block the room ends in gives up only the rows that would scroll away: all of a settled
 			// block's rows are final, a streaming one offers its stable head. The rest stays live (a
 			// settled block still repaints them: a tool card collapses below the rows already in history).
-			// A driver that keeps history at its old width on a resize (`preserve`, in-place) gets whole
-			// blocks and whole stable heads when content overflows, which map exactly to the new width.
+			// Width-change policy does not alter how much overflows at the current width.
 			let head: PendingBatch["head"];
 			if (!flush && live < count && live <= boundary) {
 				const node = main[first + live]!;
@@ -1482,7 +1529,7 @@ export class TermBackend {
 					// alone; the block's rows then stay live).
 					const lead = leadAt(live);
 					const overflow = Math.max(0, liveRows - capacity - lead);
-					const take = overflow === 0 ? 0 : rowWise ? Math.min(stable - skip, overflow) : stable - skip;
+					const take = Math.min(stable - skip, overflow);
 					const wanted = skip + take;
 					const stop = anchored && take > 0 ? Math.max(skip, cutBelowAnchoredImage(block.rows, wanted, stable)) : wanted;
 					if (settled && stop >= block.rows.length) retireWhole();
@@ -1608,7 +1655,7 @@ export class TermBackend {
 			const room = rows - lead;
 			if (room < content || rows !== shownRows(i)) firstTransient = Math.min(firstTransient, viewport.length);
 			if (room >= content) lead += room - content;
-			else if (from === 0) {
+			else if (from === 0 && !(i === 0 && seam?.remainder !== undefined)) {
 				// Less room than the block takes: painted at that height (a tool's compact look), else its tail.
 				block = this.#paint(node, width, room);
 				from = Math.max(0, block.rows.length - room);
@@ -1621,7 +1668,9 @@ export class TermBackend {
 				firstTransient = Math.min(firstTransient, start + Math.max(0, stable - from));
 			}
 			reserveCut(block.rows, from, start);
-			for (let row = from; row < block.rows.length; row++) viewport.push(block.rows[row]!);
+			for (let row = from; row < block.rows.length; row++) {
+				viewport.push(i === 0 && seam?.count === row && block === seam.block ? (seam.remainder ?? block.rows[row]!) : block.rows[row]!);
+			}
 			// Block rows above `from` sit right above it only when they are in history and the block opens the
 			// viewport; how many are still on screen is known once the viewport is placed (below).
 			if (start === 0 && from === skipAt(i)) joinedEnd = viewport.length;

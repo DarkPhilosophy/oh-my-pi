@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { isSettled, jsx } from "@oh-my-pi/pi-tui";
+import { isSettled, jsx, signal } from "@oh-my-pi/pi-tui";
 import { ReadGroup, ReadGroupBlock } from "../src/ui/transcript/read-group";
 import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
 import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
@@ -41,6 +41,39 @@ describe("read group transcript settling", () => {
 
 		reads.seal();
 		expect(isSettled(reads.block.node)).toBe(true);
+	});
+
+	it("keeps Read (2) next to the active status when a preceding tall tool shrinks", async () => {
+		const term = createModeTerminal({ columns: 80, rows: 22 });
+		const { shell } = term.frame;
+		const output = signal(Array.from({ length: 22 }, (_, i) => `tool-output-${i}`));
+		const group = new ReadGroup({ showContentPreview: true });
+		for (const id of ["alpha", "beta"]) group.updateArgs({ path: `${id}.ts` }, id);
+		try {
+			await term.start();
+			shell.dock.slot("status").set(() => jsx("text", { text: "STATUS_MARK" }));
+			shell.transcript.append(() => jsx("rows", { lines: output }));
+			shell.transcript.append(() => ReadGroupBlock({ group }));
+			await term.waitFor(rows => rows.some(row => row.includes("Read (2)")));
+			const before = term.screen();
+			expect(before).toContain("STATUS_MARK");
+			for (const id of ["alpha", "beta"]) group.updateResult({ content: [{ type: "text", text: `RESULT_${id}` }] }, false, id);
+			await term.waitFor(rows => rows.some(row => row.includes("RESULT_beta")));
+			const withResults = term.screen();
+			expect(withResults.indexOf("STATUS_MARK")).toBe(before.indexOf("STATUS_MARK"));
+			output.set(["tool-finished"]);
+			await term.waitFor(rows => rows.includes("tool-finished"));
+			const after = term.screen();
+			const status = after.findIndex(row => row.includes("STATUS_MARK"));
+			const reads = after.findIndex(row => row.includes("Read (2)"));
+			expect(reads).toBeGreaterThan(after.findIndex(row => row.includes("RESULT_beta")));
+			expect(status - reads).toBeWithin(1, 2);
+			expect(status).toBeLessThan(before.findIndex(row => row.includes("STATUS_MARK")));
+			expect(term.scrollback().some(row => /STATUS_MARK|Read \(2\)/.test(row))).toBe(false);
+		} finally {
+			await shell.stop();
+			term.dispose();
+		}
 	});
 
 	it("shows finished previews above the pending summary but publishes only a completed prefix in declaration order", async () => {

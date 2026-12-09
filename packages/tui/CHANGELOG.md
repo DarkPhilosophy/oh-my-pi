@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Inline scrollback now retires only overflowing stable text rows in preserve and in-place resize modes, instead of retiring the entire tool card or streaming prefix.
+
 - Long fenced code lines can enter terminal history as they wrap, without waiting for the closing fence or the next newline.
 - Finished items in a streaming Markdown list enter terminal scrollback when they leave the viewport, without waiting for the whole list to finish.
 ### Added

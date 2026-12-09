@@ -45,6 +45,11 @@ export interface ModelPickerCallbacks {
 		| Promise<ReadonlyArray<ScopedModelItem> | undefined>;
 	/** The picker was dismissed. */
 	onCancel: () => void;
+	/**
+	 * `/` typed on an empty query: the picker has closed (as on {@link onCancel}) and the host
+	 * types `/` into the prompt, so the command menu opens without leaving the picker first.
+	 */
+	onCommand?: () => void;
 }
 
 export interface ModelPickerOptions {

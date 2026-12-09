@@ -15,7 +15,7 @@
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { columnOf, type EditorRow, layoutText, rowOf } from "@oh-my-pi/pi-tui/term/painters/editor";
-import { paintPicture } from "@oh-my-pi/pi-tui/term/painters/image";
+import type { Picture } from "@oh-my-pi/pi-tui/term/painters/image";
 import { mermaidRows } from "@oh-my-pi/pi-tui/text/markdown/mermaid";
 import { fitColumns, longestWord } from "@oh-my-pi/pi-tui/text/markdown/table";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
@@ -31,6 +31,7 @@ import { type Active, CANCEL_ENTRY, type HtmlFormModel, isDropdown, OTHER_ROW } 
 import type { LineState } from "../../overlays/settings/line-edit";
 import { defineAskCardLook, pillChipsLine } from "../panels/ask-dialog";
 import { bindingGlyph, boxRows } from "../panels/common";
+import { paintTranscriptPicture } from "../tools/file-common";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import { actionKey, formatKeyHint, formatKeyHints } from "../../keys/hints";
 
@@ -263,6 +264,9 @@ export function blockLines(
 	pictureRows: number,
 ): string[] {
 	const theme = cx.theme;
+	const picture = (shown: Picture, label: string): string[] => [
+		...paintTranscriptPicture(shown, { ...cx, width }, label, { key: shown.blob ?? "", owner: block }).rows,
+	];
 	switch (block.kind) {
 		case "text":
 			return block.heading
@@ -326,18 +330,12 @@ export function blockLines(
 		case "svg": {
 			// An svg draws from its raster: loading until it is ready, its source type if it does not draw.
 			if (media?.kind === "ready" && block.kind === "svg" && media.raster)
-				return [
-					...paintPicture(media.raster, { ...cx, width }, theme.fg("muted", rasterLabel("svg", media.raster)))
-						.rows,
-				];
+				return picture(media.raster, theme.fg("muted", rasterLabel("svg", media.raster)));
 			if (media?.kind === "ready" && block.kind === "image" && media.w && media.h)
-				return [
-					...paintPicture(
-						{ blob: media.blob, w: media.w, h: media.h, max: { h: `${pictureRows}lines` } },
-						{ ...cx, width },
-						theme.fg("muted", `[Image: ${block.alt || media.mime}]`),
-					).rows,
-				];
+				return picture(
+					{ blob: media.blob, w: media.w, h: media.h, max: { h: `${pictureRows}lines` } },
+					theme.fg("muted", `[Image: ${block.alt || media.mime}]`),
+				);
 			if (media?.kind === "ready" && (block.kind === "image" || media.raster === null))
 				return [
 					theme.fg(

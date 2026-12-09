@@ -10,7 +10,7 @@
 
 ## Input and availability
 
-`wait` has no arguments. It is an essential, read-approved, interruptible tool available when async jobs, peer messaging, or supervised services are enabled; it does not select a particular peer or job.
+With no arguments (or `op: "wait"`), wait for the next event as before. `{"op":"list"}` lists only the caller's running background Bash/Eval jobs without waiting, acknowledging results, or contacting the service daemon. `{"op":"cancel","id":"<exact job ID>"}` cancels one of those jobs immediately; cancellation uses exec approval, like writing `proc://<id>/kill`. List and ordinary wait use read approval. There is no wildcard cancellation. Services and subagents are not targets of these two operations.
 
 ## Behavior
 

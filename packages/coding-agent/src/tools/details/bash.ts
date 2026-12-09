@@ -11,7 +11,7 @@ import { type ToolCommandRenderDispatch } from "./tool-commands";
 export function formatBackgroundNotice(jobId: string, timeoutSec: number | undefined, reason?: string): string {
 	const deadline = timeoutSec === undefined ? "no deadline" : `deadline ${timeoutSec}s total`;
 	const why = reason ? ` (${reason})` : "";
-	return `[backgrounded as ${jobId}${why}, ${deadline}; result arrives as follow-up; never poll]`;
+	return `[backgrounded as ${jobId}${why}, ${deadline}; result arrives as follow-up; never poll; to cancel: write proc://${jobId}/kill with empty content]`;
 }
 
 /**

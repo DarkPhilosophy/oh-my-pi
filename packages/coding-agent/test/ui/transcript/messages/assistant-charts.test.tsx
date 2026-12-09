@@ -19,6 +19,7 @@ import {
 	splitTableCharts,
 } from "../../../../src/session/transcript/table-chart";
 import { Transcript } from "../../../../src/ui/shell/transcript";
+import { setImageBlobWriter } from "../../../../src/ui/transcript/image-links";
 import * as figure from "../../../../src/ui/transcript/figures/svg";
 import { AssistantMessageBlock } from "../../../../src/ui/transcript/messages/assistant-message";
 import { createAssistantMessage } from "../../../helpers/agent-session-setup";
@@ -120,12 +121,18 @@ type ImageProtocol = NonNullable<TerminalCapabilities["images"]>;
 
 function terminalReply(
 	protocol: ImageProtocol,
-	{ live = false, text = REPLY, figureRows }: { live?: boolean; text?: string; figureRows?: number } = {},
+	{
+		live = false,
+		text = REPLY,
+		figureRows,
+		herdr = false,
+	}: { live?: boolean; text?: string; figureRows?: number; herdr?: boolean } = {},
 ) {
-	const capabilities = () => ({ ...KITTY, images: protocol });
-	const images = new TerminalImages({ capabilities });
+	const capabilities = () => ({ ...KITTY, images: protocol, hyperlinks: herdr });
+	// A Herdr pane draws Kitty images as Unicode placeholders and links its rows.
+	const images = new TerminalImages({ capabilities, placeholders: () => herdr });
 	const theme = loadThemeSync("dark");
-	const env = staticEnvironment(theme, { images: driverImages(images, capabilities) });
+	const env = staticEnvironment(theme, { hyperlinks: herdr, images: driverImages(images, capabilities) });
 	const transcript = new Transcript();
 	const finalized = signal(!live);
 	const figureCell = signal<typeof figure.DEFAULT_FIGURE_CELL | undefined>(figure.DEFAULT_FIGURE_CELL);
@@ -149,6 +156,28 @@ const protocols: [ImageProtocol, RegExp][] = [
 	["iterm", /\x1b\]1337;File=/],
 	["sixel", /\x1bP[\d;]*q/],
 ];
+
+test("a chart in a Herdr pane keeps its openable frame under the raster instead of bare image cells", async () => {
+	setTableCharts("always");
+	const restore = setImageBlobWriter((_bytes, { hash }) => ({ displayPath: `/tmp/omp-chart-${hash}.png` }));
+	const { block, images, paint, transcript } = terminalReply("kitty", { herdr: true });
+	try {
+		transcript.settle(block);
+		await figure.figureWorkSettled();
+		paint();
+		await images.whenEncoded();
+		const output = paint().rows.join("\n");
+		const visible = stripEscapes(output);
+		const chart = visible.slice(visible.indexOf("epsilon"), visible.indexOf("Delta is the slowest."));
+		// Undrawn placeholder cells were the black gap; the frame stays readable when pixels never arrive.
+		expect(output).not.toContain("\u{10eeee}");
+		expect(output).toMatch(/\x1b_Ga=p/);
+		expect(chart).toMatch(/╭─+╮[\s\S]*(Click To Open|▧)[\s\S]*╰─+╯/);
+	} finally {
+		transcript.clear();
+		restore();
+	}
+});
 
 test.each(protocols)("paints a table's chart before following prose on %s", async (protocol, draw) => {
 	setTableCharts("always");

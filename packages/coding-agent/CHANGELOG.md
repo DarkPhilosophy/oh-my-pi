@@ -8,6 +8,9 @@
 
 ### Added
 
+- `wait` can list and cancel the caller’s background Bash/Eval jobs by ID without blocking. Background launch receipts also name the `proc://` cancellation command.
+- Typing `/` on an empty search in the session model picker (`alt+p`) closes it and opens the command menu in the prompt, without pressing Escape first.
+
 - Assign `@compaction` and its fallback chain in the model picker to choose a soft summarizer independently of the chat model.
 
 ### Changed
@@ -17,6 +20,8 @@
 
 ### Fixed
 
+- Images in sent prompts, table charts, figures, page embeds and ask forms keep the openable frame under the picture, as file previews do, instead of leaving a black gap where the terminal shows no pixels (e.g. Tabby behind Herdr).
+- Replies to attachment prompts stay below the prompt even if the request starts before its final user message arrives.
 - `/advisor configure` uses consistent setting rows when opening an advisor and shows the selection marker only in the focused pane.
 - Fixed `/shake` blocking terminal scrollback behind completed reads until the agent stopped.
 - Fixed long lines in streaming code blocks disappearing from terminal scrollback and blank rows separating the prompt from collapsed tool output.

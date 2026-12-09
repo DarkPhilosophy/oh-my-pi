@@ -34,6 +34,8 @@ function resultText(result: AgentToolResult<CoordinationDetails>): string {
 
 const probe: WaitProbe = async (op, ...args) => {
 	switch (op) {
+		case "list":
+		case "cancel":
 		case "wait": {
 			const manager = args[0];
 			if (!(manager instanceof RemoteAsyncJobManager)) throw new Error("expected a remote job manager");
@@ -43,7 +45,10 @@ const probe: WaitProbe = async (op, ...args) => {
 				asyncJobManager: manager,
 				getAgentId: () => "Worker",
 			} as unknown as ToolSession;
-			return resultText(await new WaitTool(session).execute("wait", {}, undefined, () => firstUpdate.resolve()));
+			const tool = new WaitTool(session);
+			if (op === "list") return (await tool.execute("list", { op })).details?.jobs?.map(job => job.id);
+			if (op === "cancel") return (await tool.execute("cancel", { op, id: String(args[1]) })).details?.cancelled;
+			return resultText(await tool.execute("wait", {}, undefined, () => firstUpdate.resolve()));
 		}
 		case "replyWait": {
 			// A reply wait of `Worker` on the agents it asked, reading the registry and bus on main.

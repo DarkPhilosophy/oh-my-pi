@@ -1704,8 +1704,9 @@ export class EventController {
 				// live-region block boundaries. addMessageToChat materializes clickable image
 				// links via the synchronous putBlobSync fallback, so no await is needed here.
 				this.ctx.addMessageToChat(event.message);
-				this.#repositionPendingReply();
 			}
+			// A request can mount its reply before either the canonical card or its matching preview.
+			this.#repositionPendingReply();
 
 			// Never clear the editor here. A local submission (optimistic or
 			// queued-while-streaming) already cleared it at submit time, so clearing
