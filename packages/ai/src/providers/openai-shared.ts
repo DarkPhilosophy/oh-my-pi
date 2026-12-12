@@ -2661,7 +2661,39 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 		options.model.compat.wrapToolResultJson;
 	const withRepairedCalls = repairOrphanResponsesToolCalls(withRepairedOutputs, wrapToolResultJson);
 	const hoisted = hoistInterleavedResponsesToolBatchMessages(withRepairedCalls);
-	return stripUnpairedOpenAIResponsesComputerReasoningIdsForReplay(hoisted);
+	if (!options.model.requiresToolResultImageHoisting) {
+		return stripUnpairedOpenAIResponsesComputerReasoningIdsForReplay(hoisted);
+	}
+	const normalized: ResponseInput = [];
+	let attachments: ResponseInputContent[] = [];
+	for (const item of hoisted) {
+		if (item.type === "function_call_output" || item.type === "custom_tool_call_output") {
+			if (typeof item.output === "string") normalized.push(item);
+			else {
+				const text: string[] = [];
+				for (const part of item.output) {
+					if (part.type === "input_text") text.push(part.text);
+					else if (part.type === "input_image") attachments.push({ ...part, detail: part.detail ?? "auto" });
+					else
+						attachments.push({
+							...part,
+							file_data: part.file_data ?? undefined,
+							file_url: part.file_url ?? undefined,
+							filename: part.filename ?? undefined,
+						});
+				}
+				normalized.push({ ...item, output: text.join("\n") || "(see attached tool output)" });
+			}
+			continue;
+		}
+		if (attachments.length) {
+			normalized.push({ role: "user", content: attachments });
+			attachments = [];
+		}
+		normalized.push(item);
+	}
+	if (attachments.length) normalized.push({ role: "user", content: attachments });
+	return stripUnpairedOpenAIResponsesComputerReasoningIdsForReplay(normalized);
 }
 
 type ResponsesReplayAssistantMessage = Omit<ResponseOutputMessage, "id"> & { id?: string };

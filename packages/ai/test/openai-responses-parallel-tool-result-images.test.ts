@@ -76,3 +76,20 @@ it.each([
 		]);
 	},
 );
+
+it("hoists images after all parallel outputs on string-only Responses tool routes", () => {
+	const model = { ...genericModel, requiresToolResultImageHoisting: true };
+	const items = buildResponsesInput({
+		model,
+		context: makeContext(model),
+		strictResponsesPairing: true,
+		supportsImageDetailOriginal: false,
+	});
+	expect<unknown[]>(items.slice(3)).toEqual([
+		{ type: "function_call_output", call_id: "call_read_36", output: "first" },
+		{ type: "function_call_output", call_id: "call_read_37", output: "second" },
+		{ type: "function_call_output", call_id: "call_bash_38", output: "done" },
+		{ role: "user", content: [outputWithImage("", "", "AAAA").output[1], outputWithImage("", "", "BBBB").output[1]] },
+		{ role: "user", content: [{ type: "input_text", text: "continue" }] },
+	]);
+});

@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- SubQ Savant 1.4 Free on OpenCode Go and Zen uses its native Chat Completions route instead of sending tool history through the Responses adapter.
+- SubQ Savant 1.4 Free uses Responses with text tool results and separate image attachments, avoiding OpenCode’s tool history validation errors.
 - OpenRouter Gemini models now receive JSON-wrapped tool results, preserving surrounding tool-output text the gateway previously dropped
 - Claude models on OpenRouter no longer emit synthetic `"reasoning unavailable"` items or duplicate foreign reasoning across tool-call turns
 - Fixed Antigravity CLI usage showing $0: its models now carry their API list prices, so plan usage shows the pay-as-you-go equivalent cost

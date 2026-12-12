@@ -1,6 +1,10 @@
 // Provider-wire compat for "opencode-go"; regenerated from the frozen census using deployment contract selectors.
 
 provider "opencode-go" {
+	// Savant rejects arrays inside function_call_output, but accepts images in user content.
+	models "subq-savant-1.4-free" {
+		requires-tool-result-image-hoisting #true
+	}
 	default-model "kimi-k2.7-code"
 	env "OPENCODE_API_KEY"
 	dynamic-models-authoritative #true

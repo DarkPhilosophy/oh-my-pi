@@ -707,8 +707,8 @@ describe("OpenCode provider discovery", () => {
 		["opencode-zen", "gpt-6-astra", "openai-responses", ZEN_V1, true],
 		["opencode-zen", "minimax-m3-free", "openai-completions", ZEN_V1, false],
 		["opencode-go", "minimax-m3", "openai-completions", GO_V1, false],
-		["opencode-go", "subq-savant-1.4-free", "openai-completions", GO_V1, true],
-		["opencode-zen", "subq-savant-1.4-free", "openai-completions", ZEN_V1, true],
+		["opencode-go", "subq-savant-1.4-free", "openai-responses", GO_V1, true],
+		["opencode-zen", "subq-savant-1.4-free", "openai-responses", ZEN_V1, true],
 		// An unpinned id with a bundled reference keeps its route.
 		["opencode-go", "kimi-k3", "openai-completions", undefined, false],
 	] as const)("%s live discovery routes %s to %s", async (provider, id, api, baseUrl, dropListed) => {
