@@ -64,10 +64,11 @@ export async function submitInteractiveInput(
 		} else if (input.resume) {
 			// Continue without inserting or queueing another user message.
 			await session.resume();
-		} else if (isKnownSkillCommand(skillHost, input.text)) {
+		} else if (isKnownSkillCommand(skillHost, input.text, input.richText)) {
 			// Resubmitted skill text must dispatch through the skill path, or the
 			// model receives a literal `/skill:` token.
 			await invokeSkillCommandFromText(skillHost, input.text, streamingBehavior, {
+				...(input.richText && { richText: input.richText }),
 				images: input.images,
 				imageLinks: input.imageLinks,
 				optimistic: true,
@@ -79,7 +80,9 @@ export async function submitInteractiveInput(
 			try {
 				forwarded = await session.prompt(input.text, {
 					submittedAt: input.submittedAt,
+					...(input.richText && { richText: input.richText }),
 					images: input.images,
+					audios: input.audios,
 					streamingBehavior,
 					followUps: input.followUps,
 				});

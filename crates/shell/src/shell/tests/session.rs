@@ -1341,17 +1341,34 @@ async fn busy_fork_keeps_its_own_units_after_adoption() {
 		observe_jobs: true,
 		..Default::default()
 	};
-	let [source]: [crate::units::UnitInfo; 1] = shell.run(launch(), None, CancelToken::default())
-		.await.unwrap().jobs.try_into().unwrap();
+	let [source]: [crate::units::UnitInfo; 1] = shell
+		.run(launch(), None, CancelToken::default())
+		.await
+		.unwrap()
+		.jobs
+		.try_into()
+		.unwrap();
 	let held = run_held(&shell, ":", &gate).await;
 	let fork = shell.fork();
-	let [branch]: [crate::units::UnitInfo; 1] = fork.run(launch(), None, CancelToken::default())
-		.await.unwrap().jobs.try_into().unwrap();
+	let [branch]: [crate::units::UnitInfo; 1] = fork
+		.run(launch(), None, CancelToken::default())
+		.await
+		.unwrap()
+		.jobs
+		.try_into()
+		.unwrap();
 	assert_eq!(source.token, branch.token, "separate shells allocate independently");
 	assert_ne!(source.pid, branch.pid);
 	assert!(shell.adopt(&fork));
 	assert!(fork.cancel_job(branch.token));
-	let waited = fork.run(ShellRunOptions { command: "wait \"$pid\"".into(), ..Default::default() }, None, CancelToken::default()).await.unwrap();
+	let waited = fork
+		.run(
+			ShellRunOptions { command: "wait \"$pid\"".into(), ..Default::default() },
+			None,
+			CancelToken::default(),
+		)
+		.await
+		.unwrap();
 	assert!(waited.exit_code.is_some_and(|s| s > 128));
 	assert!(fork.job_exit(branch.token).is_some());
 	assert!(shell.job_exit(source.token).is_none());
@@ -3179,7 +3196,13 @@ async fn pipe_tap_names_a_loop_body_s_files_by_one_trace_node() {
 	);
 	let node = streams[0].node.expect("the first file names its command");
 	assert_eq!(streams[1].node, Some(node), "both iterations ran one command");
-	assert_eq!(traced_text(&trace.snapshot(), node), "echo $i > \"$dir/f$i\"");
+	let snapshot = trace.snapshot();
+	assert_eq!(traced_text(&snapshot, node), "echo $i > \"$dir/f$i\"");
+	assert_eq!(
+		snapshot.units[node.unit as usize].nodes[node.node.0 as usize].k,
+		crate::bash::event::NodeKind::Simple,
+		"the command a step selects, not the pipeline or list of the same span"
+	);
 	assert!(
 		streams
 			.iter()

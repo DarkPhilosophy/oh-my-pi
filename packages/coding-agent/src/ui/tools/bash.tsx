@@ -12,8 +12,13 @@ import type { JSXNode, UiEvent } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { ShellVizPresentation } from "@oh-my-pi/pi-wire";
 import type { OutputMeta } from "../../tools/output-meta-format";
-import { type BashAccess, formatExitCodeNotice, formatWallTimeNotice } from "../../tools/details/bash";
 import { stripOutputNotice, stripRawOutputNotice, stripTrailingNotice } from "../../tools/output-meta-format";
+import {
+	type BashAccess,
+	formatChangesOmitted,
+	formatExitCodeNotice,
+	formatWallTimeNotice,
+} from "../../tools/details/bash";
 import { resultText } from "./default";
 import type { ToolHead, ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contract";
 import { registerToolPresenter } from "./registry";
@@ -49,6 +54,8 @@ export interface BashDetails {
 	readonly access?: BashAccess;
 	/** Files the run changed, as `edit` (existed before) and `write` (created) dispatches. */
 	readonly changes?: readonly ToolCommandDispatch[];
+	/** Changed files past the `changes` caps, without a card. */
+	readonly changesOmitted?: number;
 	readonly service?: {
 		readonly name: string;
 		readonly state: string;
@@ -251,9 +258,9 @@ function stripNotices(raw: string, details: BashDetails | undefined): { text: st
 	let text =
 		job?.state === "running"
 			? stripTrailingNotice(raw, line => {
-				const prefix = `[backgrounded as ${job.jobId}`;
-				return line.startsWith(prefix) && (line[prefix.length] === "," || line[prefix.length] === " ");
-			})
+					const prefix = `[backgrounded as ${job.jobId}`;
+					return line.startsWith(prefix) && (line[prefix.length] === "," || line[prefix.length] === " ");
+				})
 			: raw;
 	text = stripOutputNotice(text, details?.meta);
 	if (details?.exitCode !== undefined) text = stripTrailingNotice(text, formatExitCodeNotice(details.exitCode));
@@ -316,6 +323,8 @@ function footerStats(
 ): BashStat[] {
 	const stats: BashStat[] = [];
 	if (details?.access) stats.push({ text: details.access });
+	const omitted = changesOmitted(details);
+	if (omitted) stats.push({ text: omitted });
 	if (details?.async?.state === "running") stats.push({ icon: "icon.job", text: details.async.jobId });
 	const service = details?.service;
 	if (service) {
@@ -371,7 +380,15 @@ function footFacts(details: BashDetails | undefined, artifactId: string | undefi
 	}
 	if (artifactId) facts.push(`Artifact ${artifactId}`);
 	if (details?.meta?.minimized) facts.push(`Minimized ${formatMinimized(details.meta.minimized)}`);
+	const omitted = changesOmitted(details);
+	if (omitted) facts.push(omitted);
 	return facts;
+}
+
+/** `+N more files changed` when the run changed files it lists no card for. */
+function changesOmitted(details: BashDetails | undefined): string | undefined {
+	const count = details?.changesOmitted;
+	return typeof count === "number" && count > 0 ? formatChangesOmitted(count) : undefined;
 }
 
 function shellHead(
@@ -436,10 +453,10 @@ function ShellInput(props: {
 			focus={step?.focus}
 			{...(onEvent
 				? {
-					onAction: (_act: string, event: UiEvent) => onEvent(event),
-					onSelect: (_item: string, event: UiEvent) => onEvent(event),
-					onChange: onEvent,
-				}
+						onAction: (_act: string, event: UiEvent) => onEvent(event),
+						onSelect: (_item: string, event: UiEvent) => onEvent(event),
+						onChange: onEvent,
+					}
 				: {})}
 		/>
 	);
@@ -567,7 +584,6 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 					/>
 				</RunBox>
 			);
-			const timedOut = details?.timedOut === true;
 			const warning = outputNotices(
 				meta ? { ...meta, truncation: showingFull ? undefined : meta.truncation } : undefined,
 			).join(". ");

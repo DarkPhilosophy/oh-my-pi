@@ -60,7 +60,11 @@ import { type DisplayFlags, TranscriptPresenter } from "../../src/modes/interact
 import { TranscriptReplica } from "../../src/modes/interactive/transcript-replica";
 import { UiHelpers } from "../../src/modes/utils/ui-helpers";
 import { OAuthManualInputManager } from "@oh-my-pi/pi-coding-agent/modes/oauth-manual-input";
-import { cfgTerminalShowImages, cfgTuiRenderSvg, type ToolActivityMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import {
+	cfgTerminalShowImages,
+	cfgTuiRenderSvg,
+	type ToolActivityMode,
+} from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type {
 	InteractiveModeContext,
 	PresentOptions,
@@ -70,6 +74,7 @@ import type {
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { cfgReadToolResultPreview } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { ServedModelTracker } from "@oh-my-pi/pi-coding-agent/session/transcript/served-model-marker";
 import { getAssistantMessageLinkTargets } from "../../src/session/transcript/link-targets";
@@ -179,18 +184,19 @@ export function createSessionStub(
 		getEnabledToolNames: () => [],
 		getContextUsage: () => undefined,
 		getGoalModeState: () => undefined,
-		refreshMCPTools: vi.fn(async () => { }),
+		refreshMCPTools: vi.fn(async () => {}),
 		setMCPPromptCommands: vi.fn(),
-		setActiveToolsByName: vi.fn(async () => { }),
-		runIdleCompaction: vi.fn(async () => { }),
-		waitForIdle: async () => { },
+		setActiveToolsByName: vi.fn(async () => {}),
+		runIdleCompaction: vi.fn(async () => {}),
+		waitForIdle: async () => {},
 		isRunActive: false,
 		wakeSources: undefined,
-		waitForRunEnd: async () => { },
+		waitForRunEnd: async () => {},
+		settleInFlightMessagePersistence: async () => {},
 		getAsyncJobSnapshot: () => null,
+		requests: new RequestMonitor(),
 		subscribe: vi.fn(() => () => {}),
 		// No request in flight: the pending-reply line mounts nothing.
-		requests: { live: undefined, subscribe: vi.fn(() => () => {}) },
 		subscribeRunState: vi.fn(() => () => {}),
 		onBeforeSessionSwitchHooks: vi.fn(() => () => {}),
 	} satisfies SessionOverrides;
@@ -220,8 +226,8 @@ export function createMcpManagerStub(overrides?: McpManagerOverrides): MCPManage
 		prepareConfig: vi.fn(async config => config),
 		discoverAndConnect: vi.fn(async () => emptyLoad()),
 		connectServers: vi.fn(async () => emptyLoad()),
-		disconnectAll: vi.fn(async () => { }),
-		disconnectServer: vi.fn(async () => { }),
+		disconnectAll: vi.fn(async () => {}),
+		disconnectServer: vi.fn(async () => {}),
 		reconnectServer: vi.fn(async () => null),
 		waitForConnection: vi.fn(async () => STUB_CONNECTION),
 		getTools: vi.fn(() => []),
@@ -333,6 +339,7 @@ export function createInteractiveModeContext(
 		editorAreaDialogOpen: vi.fn(() => editorAreaDialog !== undefined && !editorAreaDialog.closed),
 		closeLinkBrowser: vi.fn(),
 		syncComposerShape: vi.fn(),
+		syncComposerState: vi.fn(),
 		syncExtensionLinks: vi.fn(),
 		rerenderInLinkBrowser: vi.fn(),
 		redrawTranscriptBlocks: vi.fn(),
@@ -453,10 +460,10 @@ export function createInteractiveModeContext(
 		composerOwner: undefined,
 		approvalOwnsComposer: false,
 		isAddressable: vi.fn(() => false),
-		sendToAgent: vi.fn(async () => { }),
+		sendToAgent: vi.fn(async () => {}),
 		drawsFleetReceipts: vi.fn(() => false),
 		todoPhases: [],
-		init: vi.fn(async () => { }),
+		init: vi.fn(async () => {}),
 		present: vi.fn(present),
 		presentCommandOutput: vi.fn((factory: () => JSXNode, options?: BlockOptions) => {
 			present(factory, options);
@@ -480,12 +487,13 @@ export function createInteractiveModeContext(
 		requestShutdown: vi.fn(),
 		restoreCompactionQueueToEditor: vi.fn(),
 		runYieldCompaction: vi.fn(),
-		handlePlanApproval: vi.fn(async () => { }),
+		handlePlanApproval: vi.fn(async () => {}),
 		yieldCompaction: undefined,
 		compactionQueuedMessages: [],
 		shutdownRequested: false,
 		rebuildChatFromMessages: vi.fn(),
-		renderInitialMessages: vi.fn(async () => { }),
+		renderInitialMessages: vi.fn(async () => {}),
+		parkView: vi.fn(),
 		updatePendingMessagesDisplay: vi.fn(),
 		updateEditorBorderColor: vi.fn(),
 		syncIdleMaintenanceView: vi.fn(),
@@ -498,13 +506,13 @@ export function createInteractiveModeContext(
 		holdBlockedStatus: (status: BlockedStatus) => runStatusModule.holdBlockedStatus(status),
 		syncRetryHintRow: vi.fn(),
 		clearTransientSessionUi: vi.fn(),
-		prepareSessionSwitch: vi.fn(async () => { }),
+		prepareSessionSwitch: vi.fn(async () => {}),
 		clearOptimisticUserMessage: vi.fn(),
 		replaceOptimisticUserMessage: vi.fn(),
 		reconcileOptimisticSkillMessage: vi.fn(),
-		flushCompactionQueue: vi.fn(async () => { }),
-		flushPendingModelSwitch: vi.fn(async () => { }),
-		reloadTodos: vi.fn(async () => { }),
+		flushCompactionQueue: vi.fn(async () => {}),
+		flushPendingModelSwitch: vi.fn(async () => {}),
+		reloadTodos: vi.fn(async () => {}),
 		setTodos: vi.fn(),
 	};
 	layer(ctx, overrides, RESOLVED_AHEAD);
@@ -530,14 +538,15 @@ export function createInteractiveModeContext(
 		activityVisible: () => display.toolActivity() !== "hidden",
 		advisorCollapsedLines: () => 0,
 		renderer: customType => built.viewSession.extensionRunner?.getMessageRenderer(customType),
-		onRenderError: () => { },
+		onRenderError: () => {},
 		imageLinks: () => undefined,
+		audioFile: () => undefined,
 		skillPath: () => undefined,
 		actions: () => false,
 		hour12: () => undefined,
 		promptZones: () => false,
 		magicKeywords: () => [],
-		onUserAction: () => { },
+		onUserAction: () => {},
 	};
 	built.createTranscriptReplica ??= (entries, clipped) => {
 		const helpers = new UiHelpers(built);

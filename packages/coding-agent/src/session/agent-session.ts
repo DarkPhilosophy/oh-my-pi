@@ -26,6 +26,7 @@ import {
 	type Agent,
 	AgentBusyError,
 	type AgentEvent,
+	type AgentContinueOptions,
 	type AgentMessage,
 	type AgentState,
 	type AgentTool,
@@ -58,6 +59,7 @@ import {
 import type {
 	AnthropicFallbackCreditHandle,
 	AssistantMessage,
+	AudioContent,
 	CodexCompactionContext,
 	Context,
 	ImageContent,
@@ -76,6 +78,7 @@ import type {
 	ServiceTierFamily,
 	SimpleStreamOptions,
 	TextContent,
+	UserContentBlock,
 	ToolCall,
 	ToolChoice,
 	ToolResultMessage,
@@ -150,6 +153,7 @@ import {
 	type AsyncJob,
 	AsyncJobManager,
 	type AsyncJobManagerApi,
+	holdsOwnerRun,
 	type JobNotify,
 	type NotifyBatch,
 } from "../async";
@@ -184,6 +188,7 @@ import { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import { RequestMonitor } from "./request-trace";
 import { releaseCompletionHandles } from "../eval/completion-bridge";
 import { releaseJudgmentBatches } from "../eval/judgment-batch-bridge";
+import { type MentionablePrelude, mentionedPrelude, switchPrelude } from "../eval/mentionable-preludes";
 import type { EvalPreludeDefinition } from "../eval/preludes";
 import { livePythonKernelsOwnedBy, type PythonResult } from "../eval/py/executor";
 import { PythonMemoryGuard } from "../eval/py/memory-guard";
@@ -281,7 +286,12 @@ import { stripPendingSecretPlaceholderSuffix } from "../secrets/placeholder";
 import { SessionSecrets } from "../secrets/session-secrets";
 import { hasLiveOwnedService } from "../launch/services";
 import { USER_AWAIT_ID } from "../registry/agent-awaits";
-import { type AgentRef, AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
+import {
+	type AgentRef,
+	AgentRegistry,
+	type AgentRegistryApi,
+	agentTranscriptStorage,
+} from "../registry/agent-registry";
 import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
 import { flushSharpshooterExtraction } from "../sharpshooter/extract";
@@ -331,7 +341,7 @@ import { USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
 import type { TodoApplyOutcome, TodoPhase } from "../tools/details/todo";
 import { ToolError } from "../tools/tool-errors";
 import { currentThreadId, isMainThread } from "../thread/identity";
-import { registerLocalSession } from "../thread/session-directory";
+import { isRegisteredLocalSession, registerLocalSession } from "../thread/session-directory";
 import { prewarmSubagentWorker } from "../thread/subagent-worker";
 import { SubagentSpawnSignal } from "../thread/subagent-spawn-signal";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
@@ -410,7 +420,10 @@ import type {
 import { SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "./agent-session-types";
 import { writeArtifact } from "./artifacts";
 import { type PowerAssertionHandle, startPowerAssertion } from "./power-assertion-backend";
-import { renderAttachmentSourceNotice } from "./attachment-source-notice";
+import { renderAttachmentSourceNotice, renderAudioAttachmentSourceNotice } from "./attachment-source-notice";
+import { imageAttachmentSource, tagImageAttachmentSource } from "../utils/image-source";
+import { persistSessionMediaFile, resolveSessionMediaPath } from "../utils/media-file";
+import { inlineDataUrlLength } from "../utils/audio";
 import { formatArtifactErrorNotice, type OutputMeta, stripOutputNotice } from "../tools/output-meta-format";
 import { truncateMiddle } from "../tools/streaming-output";
 import {
@@ -478,6 +491,11 @@ import {
 	type ToolExecutionStartData,
 } from "./exit-diagnostics";
 import { IdleMaintenance, type IdleMaintenanceOptions } from "./idle-maintenance";
+import { type ProjectPathMove, remapMovePath } from "./move-control";
+import { ProjectMoveWriter } from "./project-move-writer";
+import { heldShellProcesses } from "../exec/bash-executor";
+import { listLeftoverProcesses } from "../exec/session-processes";
+import { hasVmContextOwnedBy } from "../eval/js/context-manager";
 import { IrcBridge, type IrcBridgeHost } from "./irc-bridge";
 import {
 	buildLaunchCompletionBatchMessage,
@@ -503,6 +521,8 @@ import {
 	type HookMessage,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	type InterruptedThinkingDetails,
+	BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE,
+	TAN_RESULT_MESSAGE_TYPE,
 	RESTORED_SUBAGENTS_MESSAGE_TYPE,
 	isEmptyErrorTurn,
 	isInterruptReason,
@@ -530,7 +550,12 @@ import {
 	type PrewalkCoordinatorHost,
 	type PrewalkRestartResult,
 } from "./prewalk";
-import { PROVIDER_REFUSAL_CUSTOM_TYPE, providerRefusalData } from "./provider-refusal";
+import {
+	formatRefusalReport,
+	PROVIDER_REFUSAL_CUSTOM_TYPE,
+	providerRefusalData,
+	refusalReportFileName,
+} from "./provider-refusal";
 import {
 	isAdvisorCard,
 	isAgentQueuedMessage,
@@ -566,6 +591,7 @@ import {
 } from "./session-advisors";
 import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
 import { buildSessionContext, getRestorableSessionModels, isTranscriptEntry } from "./session-context";
+import { SHAKE_DELTA_TYPE } from "./shake-delta";
 import {
 	type CacheBridgeEstimate,
 	type CacheBridgeOutcome,
@@ -576,6 +602,7 @@ import {
 	observedPromptCacheTier,
 	type PromptCacheChange,
 	type PromptCacheEntry,
+	promptCacheTtlMs,
 	promptTokensOf,
 	resolvePromptCacheTier,
 } from "./cache-warmer";
@@ -583,6 +610,7 @@ import { type ObservedPromptCacheEntry, promptCacheStatus } from "./prompt-cache
 import { PromptFollowUps } from "./prompt-follow-ups";
 import type { PromptCacheStatus } from "../modes/view-model/status-line/host";
 import { isUserRequestEntry, transcriptEntryMessage, userTurnDraft } from "./transcript/transcript-entry";
+import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import { anonymizeSessionTranscripts } from "./session-anonymizer";
 import {
 	formatSessionDumpText,
@@ -604,14 +632,15 @@ import {
 } from "./session-entries";
 import {
 	type CompactionMethod,
-	isSpotlightCompactionAvailable,
+	type PendingColdCompaction,
 	SessionHandoff,
 	type SessionHandoffHost,
 	type ShakeMode,
 	type ShakeResult,
 	type SpotlightRanker,
 } from "./compaction";
-import type { IdleCompactionTrigger } from "./transcript/idle-compaction-marker";
+import { spotlightSessionAccess } from "../spotlight/access";
+import type { IdleCompactionTrigger } from "./compaction/labels";
 import {
 	COMPACTION_CHECK_NONE,
 	createCodexCompactionContext as createMaintenanceCodexCompactionContext,
@@ -628,6 +657,7 @@ import {
 	SessionManager,
 } from "./session-manager";
 import { RequestCredentialTracker } from "./request-credential-tracker";
+import { customSessionStorage } from "./session-storage";
 import { SessionMemory, type SessionMemoryHost } from "./session-memory";
 import { lookupSessionTitle } from "./session-index";
 import { buildSessionMetadata } from "./session-metadata";
@@ -825,7 +855,7 @@ class AgentStartPolicyChangedError extends Error {
 }
 
 /** A missing model or credential rejects a prompt before it reaches the agent. */
-class PromptPreflightError extends Error { }
+class PromptPreflightError extends Error {}
 
 /**
  * A user prompt was dropped before reaching the agent or session file.
@@ -987,7 +1017,7 @@ function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
 			continue;
 		}
 		const observation = scan.observation;
-		if (entry.type === "compaction") {
+		if (entry.type === "compaction" || (entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE)) {
 			if (observation) observation.compacted = true;
 			continue;
 		}
@@ -1020,9 +1050,8 @@ type AgentContinueSkipReason =
 	| "should-continue-false"
 	| "post-restore-unavailable";
 
-type ScheduledAgentContinueOptions = {
+type ScheduledAgentContinueOptions = AgentContinueOptions & {
 	source: string;
-	queuedOnly?: boolean;
 	delayMs?: number;
 	generation?: number;
 	shouldContinue?: () => boolean;
@@ -1197,48 +1226,55 @@ function isEvalActivity(message: AgentMessage): boolean {
 }
 
 interface QueuedUserInputOptions {
-			timestamp?: number;
-			attribution?: MessageAttribution;
-			onQueued?: QueuedUserMessageListener;
-			prependMessages?: readonly CustomMessage[];
-			/** Text the caller originally submitted, before slash/custom-command
-			 *  rewriting, prompt-template expansion, or `^model` mention substitution.
-			 *  Recorded via `#queuedMessageRawText` so `removeQueuedMessage` can match
-			 *  it later. Defaults to `text` (the common case: no transformation ran,
-			 *  so raw and queued content are identical). */
-			rawText?: string;
-			/** Original structured prompt for raw queue admission, or a previously prepared input. */
-			richText?: readonly RichTextPart[];
-			preparedInput?: { richText?: readonly RichTextPart[]; display: string; model: string; imageRefs?: number[] };
-			/** Set only when image normalization already ran for this prompt; its presence suppresses it here. */
-			preprocessed?: { images?: ImageContent[] };
-			/** Called synchronously once the message is pushed onto its queue. See {@link PromptOptions.onPromptAdmitted}. */
-			onPromptAdmitted?: () => void;
-			/** Called synchronously with the messages pushed onto the queue. See {@link PromptOptions.onPromptQueued}. */
-			onPromptQueued?: (queued: readonly AgentMessage[]) => void;
-			/**
-			 * `joinActiveTurn` admission: the caller treats "not admitted" as "keep
-			 * your content". A run that settled while image normalization
-			 * was in flight must not strand a late message on an idle
-			 * queue (the idle drain is skipped via `skipIdleDrain`), so classify
-			 * as not-admitted instead. Synchronous from this check to the enqueue —
-			 * no interleaving drain can race it.
-			 */
-			requireActiveRun?: boolean;
-			/**
-			 * `joinActiveTurn` admission: never schedule the idle queue drain —
-			 * the live run owns delivery (its loop polls the steering queue at
-			 * batch/model-call boundaries), and a message admitted while no run
-			 * streams must not auto-continue as an autonomous turn.
-			 */
-			skipIdleDrain?: boolean;
-			/**
-			 * `#promptGeneration` captured when prompt() took this submission. abort() (or a
-			 * history rewrite) bumps it; if that lands while images are being prepared, the
-			 * message is not queued, matching prompt()'s idle drop.
-			 */
-			promptGeneration?: number;
-		}
+	timestamp?: number;
+	attribution?: MessageAttribution;
+	onQueued?: QueuedUserMessageListener;
+	prependMessages?: readonly CustomMessage[];
+	/** Text the caller originally submitted, before slash/custom-command
+	 *  rewriting, prompt-template expansion, or `^model` mention substitution.
+	 *  Recorded via `#queuedMessageRawText` so `removeQueuedMessage` can match
+	 *  it later. Defaults to `text` (the common case: no transformation ran,
+	 *  so raw and queued content are identical). */
+	rawText?: string;
+	/** Original structured prompt for raw queue admission, or a previously prepared input. */
+	richText?: readonly RichTextPart[];
+	audios?: AudioContent[];
+	preparedInput?: {
+		richText?: readonly RichTextPart[];
+		display: string;
+		model: string;
+		imageRefs?: number[];
+		audioRefs?: number[];
+	};
+	/** Set only when image normalization already ran for this prompt; its presence suppresses it here. */
+	preprocessed?: { images?: ImageContent[] };
+	/** Called synchronously once the message is pushed onto its queue. See {@link PromptOptions.onPromptAdmitted}. */
+	onPromptAdmitted?: () => void;
+	/** Called synchronously with the messages pushed onto the queue. See {@link PromptOptions.onPromptQueued}. */
+	onPromptQueued?: (queued: readonly AgentMessage[]) => void;
+	/**
+	 * `joinActiveTurn` admission: the caller treats "not admitted" as "keep
+	 * your content". A run that settled while image normalization
+	 * was in flight must not strand a late message on an idle
+	 * queue (the idle drain is skipped via `skipIdleDrain`), so classify
+	 * as not-admitted instead. Synchronous from this check to the enqueue —
+	 * no interleaving drain can race it.
+	 */
+	requireActiveRun?: boolean;
+	/**
+	 * `joinActiveTurn` admission: never schedule the idle queue drain —
+	 * the live run owns delivery (its loop polls the steering queue at
+	 * batch/model-call boundaries), and a message admitted while no run
+	 * streams must not auto-continue as an autonomous turn.
+	 */
+	skipIdleDrain?: boolean;
+	/**
+	 * `#promptGeneration` captured when prompt() took this submission. abort() (or a
+	 * history rewrite) bumps it; if that lands while images are being prepared, the
+	 * message is not queued, matching prompt()'s idle drop.
+	 */
+	promptGeneration?: number;
+}
 
 /**
  * Whether a dispose for `reason` ends the process under a running turn (an exit, the
@@ -1288,7 +1324,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Entries of tools mounted as bash commands; empty when none are mounted. */
 	getToolCommandEntries: () => Array<{ name: string; summary: string }>;
 	readonly yieldQueue: YieldQueue;
-	/** The subagent's final reminder treats an accepted incremental yield as terminal. Home-thread only. */
+	/** Set while the final yield reminder is outstanding: an accepted incremental yield is terminal. Home-thread only. */
 	forcedFinalYield = false;
 	editStore?: EditStore;
 
@@ -1666,6 +1702,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#commandAbortControllers = new Set<AbortController>();
 	#queuedMessageDrainBlocked = false;
 	#queueDrainPauseDepth = 0;
+	#projectMoveInput?: PromiseWithResolvers<void>;
+	#projectMoveWake?: () => void;
+	#projectMoveScope?: { check(): void; adopt(paths: readonly ProjectPathMove[]): void };
+	readonly #independentMoveWriter = new ProjectMoveWriter();
+	#moveJobsHeld = false;
 	#usagePreflightReadyForNextModelCall = false;
 	#usagePreflightReadyModel: Model | undefined;
 	#detachUsageBeforeQueueDequeue: (() => void) | undefined;
@@ -1858,14 +1899,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** {@link #promptCacheShape} for the inputs it was last built from. */
 	#promptCacheShapeMemo:
 		| {
-			model: Model | undefined;
-			tools: unknown;
-			systemPrompt: unknown;
-			intentTracing: boolean;
-			intentDescription: string | undefined;
-			pruneToolDescriptions: boolean;
-			shape: PromptCacheShape;
-		}
+				model: Model | undefined;
+				tools: unknown;
+				systemPrompt: unknown;
+				intentTracing: boolean;
+				intentDescription: string | undefined;
+				pruneToolDescriptions: boolean;
+				shape: PromptCacheShape;
+		  }
 		| undefined;
 	/** {@link #branchPromptCacheObservation}'s fold of the current branch view. */
 	#branchPromptCacheScan: BranchPromptCacheScan | undefined;
@@ -1910,6 +1951,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Suspend turn-scoped sleep prevention only once the agent has actually parked. */
 	#onAgentPauseChange(paused: boolean): void {
+		this.#projectMoveWake?.();
 		if (paused) {
 			this.#releasePowerAssertion();
 			this.#endComputerTurn();
@@ -1951,6 +1993,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#wakeInFlightDrainWaiters(): void {
+		this.#projectMoveWake?.();
 		for (const wake of this.#inFlightDrainWaiters) wake();
 		this.#inFlightDrainWaiters.clear();
 	}
@@ -2377,8 +2420,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// already-resumable follow-up can ride the wake turn normally without reordering.
 		const parkedFollowUps =
 			this.agent.peekSteeringQueue().length === 0 &&
-				this.agent.peekFollowUpQueue().length > 0 &&
-				!this.#canAutoContinueForFollowUp()
+			this.agent.peekFollowUpQueue().length > 0 &&
+			!this.#canAutoContinueForFollowUp()
 				? [...this.agent.peekFollowUpQueue()]
 				: [];
 		const parkedQueueDrainBlocked = parkedFollowUps.length > 0 && this.#queuedMessageDrainBlocked;
@@ -2972,7 +3015,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			magicKeywordEnabled: keyword => this.#magicKeywordEnabled(keyword),
 			emit: event => this.#emit(event),
 			emitSessionEvent: event => this.#emitSessionEvent(event),
-			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
 		};
 		this.#models = new ModelControls(modelControlsHost, {
 			scopedModels: config.scopedModels,
@@ -3168,6 +3210,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			this.#loopGuards.recordTurn(messages, context);
 			await this.#prewalk.advanceAtTurnEnd(messages, context);
+			// A tool loop reaches neither a new prompt nor a scheduled continuation, where a fallback's
+			// primary is otherwise restored once its cooldown ends. So check where a tool batch leads into
+			// a new turn: mid-run maintenance below then fits the history to the restored window before
+			// that turn's request. Not when the next request continues this turn (after a `pause_turn`
+			// reply, a cut-off reply), nor during an open retry saga, as for an automatic-retry
+			// continuation. An abort cancels the check's wait and leaves the model as it is.
+			if (context?.willContinue && !context.continuesTurn && !this.#recovery.isRetrying) {
+				await this.#recovery.maybeRestoreRetryFallbackPrimary(signal);
+			}
 			if (context?.willContinue) this.#steerAnthropicWrapUp();
 			await this.#advisors.onPrimaryTurnEnd(messages, context?.willContinue, signal);
 			await this.#maintenance.maintainContextMidRun(messages, signal, context);
@@ -3346,6 +3397,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			toolRegistry: config.toolRegistry,
 			createVibeTools: config.createVibeTools,
 			createThinkTool: config.createThinkTool,
+			createVideoReadTool: config.createVideoReadTool,
 			builtInToolNames: config.builtInToolNames,
 			hasNativeTool: config.hasNativeTool,
 			mcpManagerToolNames: config.mcpManagerToolNames,
@@ -3360,6 +3412,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			setActiveToolNames: config.setActiveToolNames,
 			baseSystemPrompt: this.agent.state.systemPrompt,
 			systemPromptSources: config.systemPromptSources,
+			systemPromptToolCatalog: config.systemPromptToolCatalog,
 			skills: config.skills,
 			explicitSkills: config.explicitSkills,
 			skillWarnings: config.skillWarnings,
@@ -3474,14 +3527,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// session and for subagents inheriting the process manager alike.
 		if (this.#asyncJobManager && this.#agentId) {
 			const manager = this.#asyncJobManager;
-			// A delivery that resolves without starting a turn (stale, suppressed, folded) may leave
-			// the paused run with nothing to wait on.
 			this.#unregisterAsyncDeliverySink = manager.registerDeliverySink(
 				this.#agentId,
-				(jobId, text, job) =>
-					this.#inLogContext(() => this.#deliverAsyncJobResult(manager, jobId, text, job)).finally(() =>
-						this.#scheduleRunCheck(),
-					),
+				(jobId, text, job) => this.#inLogContext(() => this.#deliverAsyncJobResult(manager, jobId, text, job)),
 				batch => this.#receiveJobNotify(batch),
 			);
 			const dispatch = {
@@ -3499,11 +3547,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 		}
 		// Wake sources that change without a session event: a job settling (cancelled ones
-		// deliver nothing), a child agent's run ending, a child starting or ending a block on this
-		// agent. Each may end a paused run that no longer has anything to wait on, change
-		// {@link hasPendingWake}, or leave an agent blocked on this one (the stall guard).
+		// deliver nothing), a delivery ending without starting a turn (stale, suppressed, folded)
+		// or being acknowledged, a child agent's run ending, a child starting or ending a block on
+		// this agent. Each may end a paused run that no longer has anything to wait on, change
+		// {@link hasPendingWake}, or leave an agent blocked on this one (the stall guard). The
+		// manager counts a delivery as pending until its attempt has ended, so only its own
+		// notice, never the sink's return, shows the run what is left.
 		if (this.#asyncJobManager) {
-			this.#disposers.push(this.#asyncJobManager.onJobSettled(() => this.#notifyWakeState()));
+			const manager = this.#asyncJobManager;
+			this.#disposers.push(
+				manager.onJobSettled(() => this.#notifyWakeState()),
+				manager.onDeliverySettled(() => this.#notifyWakeState()),
+			);
 		}
 		const registry = this.#agentRegistry;
 		if (registry && this.#agentId) {
@@ -3685,8 +3740,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						toolResult.toolName === "new_context"
 							? [toolResult.details]
 							: toolCommandDispatches(toolResult.toolName, toolResult)
-								.filter(dispatch => dispatch.mode === "execute" && dispatch.tool === "new_context")
-								.map(dispatch => dispatch.inner);
+									.filter(dispatch => dispatch.mode === "execute" && dispatch.tool === "new_context")
+									.map(dispatch => dispatch.inner);
 					if (details.some(detail => isRecord(detail) && detail.requested === true)) return true;
 				}
 				return false;
@@ -3723,8 +3778,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const first = summarized[0];
 				const history =
 					first?.role === "compactionSummary" &&
-						liveSummary?.role === "compactionSummary" &&
-						liveSummary.timestamp === first.timestamp
+					liveSummary?.role === "compactionSummary" &&
+					liveSummary.timestamp === first.timestamp
 						? [liveSummary, ...summarized.slice(1)]
 						: summarized;
 				// Transform the whole history as the live turn does, then cut it:
@@ -3754,7 +3809,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				for (let counted = 0; cut < live.messages.length && counted < prefixLength; cut++) {
 					if (!isDateCwdReminderControl(live.messages[cut]!)) counted++;
 				}
-				return { ...live, messages: live.messages.slice(0, cut) };
+				const messages =
+					config.persistentThinking?.replayPrefix(live.messages, cut, model) ?? live.messages.slice(0, cut);
+				return { ...live, messages };
 			},
 			obfuscateTextForProvider: text => this.#obfuscateTextForProvider(text),
 			obfuscatePreparationForProvider: preparation => this.#obfuscatePreparationForProvider(preparation),
@@ -3771,7 +3828,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			resetAdvisorRuntimes: (reason, options) => this.#advisors.resetAllRuntimes(reason, options),
 			rebaseAdvisorPrefix: reason => this.#advisors.rebaseDeliveredPrefixes(reason),
 			rebaseAfterCompaction: () => this.#stats.rebaseAfterCompaction(),
-			recordAnchoredHistoryRewrite: tokensRemoved => this.#stats.recordAnchoredHistoryRewrite(tokensRemoved),
+			shakeAnchorSnapshot: (assistant, tokensRemoved) => this.#stats.shakeAnchorSnapshot(assistant, tokensRemoved),
 			getContextBreakdown: options => this.getContextBreakdown(options),
 			getContextUsage: options => this.getContextUsage(options),
 			getPromptCacheStatus: nowMs => this.getPromptCacheStatus(nowMs),
@@ -3919,7 +3976,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	enableIdleMaintenance(options: IdleMaintenanceOptions = {}): void {
 		if (this.#isDisposed || this.#idleMaintenance) return;
-		const maintenance = new IdleMaintenance(this, options);
+		const maintenance = new IdleMaintenance(this, {
+			...options,
+			isBlocked: () => this.#projectMoveInput !== undefined || options.isBlocked?.() === true,
+		});
 		this.#idleMaintenance = maintenance;
 		this.addDisposer(() => maintenance.dispose());
 	}
@@ -4492,10 +4552,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * stops, whether or not a loop is live now:
 	 * - owned background jobs still running with an unsuppressed delivery, or whose
 	 *   result is queued or in flight to this session (acknowledged and `wait`-watched
-	 *   jobs never wake it);
+	 *   jobs never wake it, nor does an observed job or a `/tan`: see `holdsOwnerRun`);
 	 * - child agents whose own run is open, unless blocked until this agent acts
-	 *   (waiting on them would deadlock); their message wakes this run, so they do
-	 *   not count in plan mode or while a driver holds this session's IRC wakes;
+	 *   (waiting on them would deadlock) or running a `/tan` (the user's work, not this
+	 *   agent's); their message wakes this run, so they do not count in plan mode or
+	 *   while a driver holds this session's IRC wakes;
 	 * - results or peer messages already queued for a wake turn (wakes parked for a
 	 *   later run of their own do not count).
 	 *
@@ -4509,14 +4570,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#wakeSources();
 	}
 
+	/** Named advisors the run is parked on at a turn boundary (see `advisor_catchup_start`); else undefined. */
+	get advisorCatchup(): readonly string[] | undefined {
+		return this.#advisors.catchupAdvisors;
+	}
+
 	#wakeSources(): WakeSources | undefined {
 		if (this.#agentInitiatedTurnsSuppressed()) return undefined;
 		const jobs = new Set<string>();
+		// Clones running a `/tan`: neither the job nor its agent resumes this run.
+		let tangents: Set<string> | undefined;
 		const manager = this.#asyncJobManager;
 		if (manager) {
 			const ownerFilter = this.#agentId ? { ownerId: this.#agentId } : undefined;
 			for (const job of manager.getRunningJobs(ownerFilter)) {
-				if (job.holdsRun !== false && !manager.isDeliverySuppressed(job.id)) jobs.add(job.id);
+				if (job.request !== undefined && job.agentId !== undefined) (tangents ??= new Set()).add(job.agentId);
+				if (holdsOwnerRun(job) && !manager.isDeliverySuppressed(job.id)) jobs.add(job.id);
 			}
 			for (const jobId of manager.getDeliveryState(ownerFilter, true).pendingJobIds) jobs.add(jobId);
 		}
@@ -4528,7 +4597,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (registry && agentId && !this.#planModeState?.enabled && this.#ircWakeHolds === 0) {
 			for (const ref of registry.list()) {
 				if (ref.parentId !== agentId || ref.kind !== "sub" || !registry.isRunning(ref)) continue;
-				if (registry.awaits.blocksOn(ref.id, agentId, 0)) continue;
+				if (tangents?.has(ref.id) || registry.awaits.blocksOn(ref.id, agentId, 0)) continue;
 				agents.push(ref.id);
 			}
 		}
@@ -4552,7 +4621,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * on its own), folds every delivery into context instead.
 	 */
 	#agentInitiatedTurnsSuppressed(): boolean {
-		if (this.#clientBridge?.deferAgentInitiatedTurns) return true;
+		if (this.#projectMoveInput || this.#clientBridge?.deferAgentInitiatedTurns) return true;
 		return this.#advisors.autoResumeSuppressed && !this.#turnSettledSinceUserInterrupt;
 	}
 
@@ -4730,12 +4799,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #admitSubmission<T>(work: () => Promise<T>): Promise<T> {
+		while (this.#projectMoveInput) await this.#projectMoveInput.promise;
 		this.#admittedSubmissionCount++;
 		try {
 			if (this.hasPendingDeferredExtensions) await this.loadDeferredExtensions();
 			return await this.#inLogContext(work);
 		} finally {
 			if (--this.#admittedSubmissionCount === 0) this.#scheduleRunCheck();
+			this.#projectMoveWake?.();
 			if (this.#admittedSubmissionCount === 0 && this.#admittedSubmissionsSettled) {
 				const settled = this.#admittedSubmissionsSettled;
 				this.#admittedSubmissionsSettled = undefined;
@@ -4776,6 +4847,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#deliverTanResult(jobId, job, tanRequest);
 			return;
 		}
+		// A tangent's later turns answer messages the user sent it, in its card: never this agent.
+		if (job?.agentId !== undefined && this.#isTangent(job.agentId)) return;
 		// Snapshot the generation before the async format step: a `/new` during it
 		// bumps the epoch, so this delivery belongs to the replaced session and
 		// must not enqueue — the suppression marker alone is unreliable because
@@ -4809,13 +4882,36 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Whether agent `id` is a `/tan` clone of this session: a `/tan` job ran it, or the shown
+	 * branch records its dispatch or its result.
+	 */
+	#isTangent(id: string): boolean {
+		if (this.#asyncJobManager?.getAllJobs().some(job => job.request !== undefined && job.agentId === id)) return true;
+		return this.sessionManager
+			.getBranch()
+			.some(
+				entry =>
+					entry.type === "custom_message" &&
+					(entry.customType === TAN_RESULT_MESSAGE_TYPE ||
+						entry.customType === BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE) &&
+					isRecord(entry.details) &&
+					entry.details.agentId === id,
+			);
+	}
+
+	/**
 	 * A finished `/tan` never starts or extends a turn: the tangent was the user's
 	 * work, not this agent's. The user sees its breadcrumb now; the model gets a
 	 * hidden record linking the clone's output, appended now when idle, else with
 	 * the next prompt (see {@link buildTanResultMessages}).
 	 */
 	async #deliverTanResult(jobId: string, job: AsyncJob, request: string): Promise<void> {
-		const { breadcrumb, record } = buildTanResultMessages(jobId, job, request);
+		// The clone's spend as its observer last reported it: the card's head shows it.
+		const progress = this.#subagentObservers?.getSession(job.agentId ?? jobId)?.progress;
+		const { breadcrumb, record } = buildTanResultMessages(jobId, job, request, {
+			...(progress?.cost ? { cost: progress.cost } : {}),
+			...(progress?.tokens ? { tokens: progress.tokens } : {}),
+		});
 		await this.sendCustomMessage(breadcrumb);
 		await this.sendCustomMessage(record, { deliverAs: "nextTurn" });
 	}
@@ -5038,10 +5134,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			report.provider !== provider
 				? []
 				: report.limits.filter(
-					limit =>
-						(!limit.scope.modelId || limit.scope.modelId === model.id) &&
-						(!identity || limitMatchesActiveAccount(report, limit, identity)),
-				),
+						limit =>
+							(!limit.scope.modelId || limit.scope.modelId === model.id) &&
+							(!identity || limitMatchesActiveAccount(report, limit, identity)),
+					),
 		);
 		const resetsAtSec = this.getUsageLimitState()?.resetsAtSec;
 		return resolveRateLimitResetAt({
@@ -5250,7 +5346,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#handleAgentEvent = (event: AgentEvent): Promise<void> => {
 		const processing = this.#dispatchAgentEvent(event);
 		this.#inFlightEventHandlers.add(processing);
-		void processing.finally(() => this.#inFlightEventHandlers.delete(processing)).catch(() => { });
+		void processing.finally(() => this.#inFlightEventHandlers.delete(processing)).catch(() => {});
 		return processing;
 	};
 
@@ -5306,7 +5402,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			event.type === "agent_end" ? revokeComputerControlForOwner(this.#eval.getKernelOwnerId()) : undefined;
 		if (this.#renderTestEvents?.delete(event)) {
 			const processing = Promise.all([this.#processAgentEvent(event, true), computerControlRevocation]).then(
-				() => { },
+				() => {},
 			);
 			this.#renderTestPendingEvents?.push(processing);
 			return processing;
@@ -5369,7 +5465,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			});
 		if (key !== undefined) this.#pendingMessageEndPersistence.set(key, pending);
-		this.#messageEndPersistenceTail = pending.catch(() => { });
+		this.#messageEndPersistenceTail = pending.catch(() => {});
 		return pending;
 	}
 
@@ -5586,7 +5682,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
-	#persistMessageEnd(message: AgentMessage, promptGeneration: number): void {
+	async #persistMessageEnd(message: AgentMessage, promptGeneration: number): Promise<void> {
 		// Session transitions may replace the transcript before a queued commit
 		// runs. Never append the previous conversation to the replacement session.
 		if (this.#promptGeneration !== promptGeneration) {
@@ -5624,13 +5720,40 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return;
 		}
 		// A refused turn stays out of the transcript (#persistSessionMessageIfMissing
-		// skips it); keep a non-context record of it instead. Recorded here, once per
-		// message_end, because mid-run compaction re-offers unpersisted turn messages.
+		// skips it); keep a non-context record of it instead, with the provider frames
+		// that produced it. Recorded here, once per message_end, because mid-run
+		// compaction re-offers unpersisted turn messages.
 		if (message.role === "assistant" && this.#recovery.isClassifierRefusal(message)) {
 			this.sessionManager.appendCustomEntry(PROVIDER_REFUSAL_CUSTOM_TYPE, providerRefusalData(message));
+			await this.#saveRefusalReport(message);
 			return;
 		}
 		this.#persistSessionMessageIfMissing(message);
+	}
+
+	/** Keep the shareable timeline separate from opt-in, request-tagged raw payloads; a write failure must not change recovery. */
+	async #saveRefusalReport(message: AssistantMessage): Promise<void> {
+		const dir = this.sessionManager.getArtifactsDir();
+		if (!dir) return;
+		let file = path.join(dir, refusalReportFileName(message));
+		let privateLog: string | undefined;
+		const { requestId, refusalTimeline } = message;
+		if (requestId && refusalTimeline) {
+			const frames = this.rawSseDebugBuffer.toRequestText(message.provider, requestId);
+			if (frames)
+				privateLog = `: source=${refusalTimeline.source} observed_events=${refusalTimeline.events.length}\n${frames}`;
+		}
+		try {
+			await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+			const bytes = await writeArtifact(file, formatRefusalReport(message));
+			logger.debug("Saved refusal report", { file, bytes });
+			if (privateLog) {
+				file = path.join(dir, `${path.parse(file).name}.private.sse.log`);
+				await writeArtifact(file, privateLog);
+			}
+		} catch (error) {
+			logger.warn("Failed to save refusal diagnostics", { file, error: toError(error).message });
+		}
 	}
 
 	/**
@@ -5764,11 +5887,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			exact.length > 0
 				? exact
 				: reminders
-					.filter(({ details }) => {
-						const failedOp = stringProperty(details, "attemptedOp");
-						return failedOp === undefined || failedOp === op;
-					})
-					.slice(0, 1);
+						.filter(({ details }) => {
+							const failedOp = stringProperty(details, "attemptedOp");
+							return failedOp === undefined || failedOp === op;
+						})
+						.slice(0, 1);
 		if (superseded.length === 0) return;
 		const dropped = new Set(superseded.map(({ message }) => message));
 		this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(message => !dropped.has(message));
@@ -6601,7 +6724,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#postPromptTasks.add(task);
 		this.#ensurePostPromptTasksPromise();
 		void task
-			.catch(() => { })
+			.catch(() => {})
 			.finally(() => {
 				this.#postPromptTasks.delete(task);
 				if (this.#postPromptTasks.size === 0) {
@@ -6671,7 +6794,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// for retries; the primary can still be restored on the next user
 			// prompt or after the saga terminates.
 			const isAutomaticRetry = request.options.source === "automatic-retry";
-			const reverted = isAutomaticRetry ? false : await this.#recovery.maybeRestoreRetryFallbackPrimary();
+			let reverted = false;
+			if (!isAutomaticRetry) {
+				try {
+					reverted = await this.#recovery.maybeRestoreRetryFallbackPrimary(signal);
+				} catch (error) {
+					// The abort that cancelled the primary's key lookup ends this continuation quietly.
+					if (!signal.aborted) throw error;
+				}
+			}
 			if (signal.aborted || this.#isDisposed || this.#abortInProgress) {
 				return { status: "skipped", reason: "post-restore-unavailable" };
 			}
@@ -6694,10 +6825,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (signal.aborted || this.#isDisposed || this.#abortInProgress) {
 				return { status: "skipped", reason: "session-unavailable" };
 			}
-			for (; ;) {
+			for (;;) {
 				try {
 					if (!this.agent.state.isStreaming) onStart?.();
-					await this.agent.continue(signal, { queuedOnly: request.options.queuedOnly });
+					await this.agent.continue(signal, request.options);
 					return { status: "completed" };
 				} catch (error) {
 					if (!(error instanceof AgentBusyError)) throw error;
@@ -6766,7 +6897,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						return;
 					}
 
-					for (; ;) {
+					for (;;) {
 						const active = this.#activeAgentContinue;
 						if (!active) break;
 						if (!active.turnEnded) {
@@ -6805,8 +6936,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					let observation: TurnObservation | undefined;
 					const onStart = this.#ircWakeTurnObserver
 						? () => {
-							observation = this.#startTurnObservation(options.turnRecords ?? []);
-						}
+								observation = this.#startTurnObservation(options.turnRecords ?? []);
+							}
 						: undefined;
 					const promise = this.#runAgentContinue(signal, request, coalescedSources, onStart);
 					const attempt: ActiveAgentContinue = {
@@ -7192,11 +7323,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * {@link wakeSources} can resume it, otherwise end it.
 	 *
 	 * Runs after every change that can leave the session quiet: a loop end, the
-	 * in-flight bracket or post-prompt work draining, an abort, a job settling or
-	 * its delivery resolving, a child agent's status or any block changing, an IRC
-	 * wake hold or compaction wait ending, the agent reconnecting. A source that
-	 * goes away without waking the run (a cancelled job, a child that finished
-	 * without writing) therefore ends it here.
+	 * in-flight bracket or post-prompt work draining, an abort, a job settling, its
+	 * delivery ending or being acknowledged, a child agent's status or any block
+	 * changing, an IRC wake hold or compaction wait ending, the agent reconnecting.
+	 * A source that goes away without waking the run (a cancelled job, a delivery
+	 * that started no turn, a child that finished without writing) therefore ends
+	 * it here.
 	 */
 	#checkRun(): void {
 		if (!this.#runActive || this.#isDisposed) return;
@@ -7467,7 +7599,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (let index = 0; index < armMessages.length; index++) {
 			if (current[index] !== armMessages[index]) return { kind: "history" };
 		}
-		// Shake, prune and image drops rewrite content under the same identity.
+		// In-place pruning can change content under the same identity.
 		if (historyRevision(current, armMessages.length) !== armRevision) return { kind: "history" };
 		return undefined;
 	}
@@ -7495,7 +7627,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return memo.shape;
 		}
 		const shape: PromptCacheShape = {
-			model: model ? `${model.provider}/${model.id}` : "",
+			model: model ? formatModelStringWithRouting(model) : "",
 			modelName: model?.name ?? "no model",
 			thinkingLevel,
 			// The specs as the wire carries them: a refreshed MCP tool keeps its name.
@@ -7517,8 +7649,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * What the next request finds in the prompt cache at `nowMs`. Undefined
-	 * without a warmer (side sessions), a reply that used the cache, or a
-	 * declared lifetime for the entry's tier on a provider that expires entries.
+	 * without a warmer (side sessions) or a reply that used the cache.
 	 * `nextTokens` is the next request's context size when the caller already
 	 * counted it (the status line); otherwise it is counted here.
 	 */
@@ -7574,7 +7705,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const tier =
 			observedPromptCacheTier(reply.usage) ?? requestedTier ?? resolvePromptCacheTier(model, undefined, isOAuth);
 		if (tier === undefined) return undefined;
-		const seconds = model.promptCache?.[tier];
 		const current = this.model;
 		let change: ObservedPromptCacheEntry["change"];
 		if (current?.provider !== model.provider || current.id !== model.id) {
@@ -7591,7 +7721,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			model,
 			tier,
 			touchedAt: Math.max(reply.timestamp, observed.warmedAt),
-			ttlMs: seconds === undefined ? undefined : seconds * 1000,
+			ttlMs: promptCacheTtlMs(model, tier),
 			change,
 			refreshMissed: observed.refreshMissed,
 			promptTokens: promptTokensOf(reply.usage),
@@ -7713,6 +7843,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * itself. A transition hands its queue on once those nested in it have settled too, awaited or not.
 	 */
 	#enterSessionTransition<T>(rerun: () => Promise<T>): Promise<T> | undefined {
+		if (this.#projectMoveInput) return this.#projectMoveInput.promise.then(rerun);
 		const store = sessionTransitionTurnScope.getStore();
 		const body = store?.body;
 		if (body && body.session === this && !body.entered) {
@@ -7994,6 +8125,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * gap slips past the disposal guards.
 	 */
 	beginDispose(): void {
+		this.#independentMoveWriter.assertWritable();
 		this.#isDisposed = true;
 		this.#renderTestRun?.agent.abort();
 		this.#wakeInFlightDrainWaiters();
@@ -8035,6 +8167,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#disposeCall?: Promise<void>;
 	dispose(options: AgentSessionDisposeOptions = {}): Promise<void> {
+		if (this.#projectMoveInput) return this.#projectMoveInput.promise.then(() => this.dispose(options));
 		if (!this.#disposeCall) this.#disposeCall = this.#doDispose(options);
 		return this.#disposeCall;
 	}
@@ -8869,7 +9002,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		try {
 			await producer.prompt(
-				`/render${options.scenario ? ` --${options.scenario}` : ""}${options.segment !== undefined ? ` --segment=${options.segment}` : ""
+				`/render${options.scenario ? ` --${options.scenario}` : ""}${
+					options.segment !== undefined ? ` --segment=${options.segment}` : ""
 				} ${options.repeat} ${options.delayMs}`,
 			);
 		} finally {
@@ -9124,6 +9258,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#tools.captureInitialToolSignature();
 	}
 
+	/** Rebuilds the base prompt when a settings change reshaped a tool its catalog renders. */
+	refreshToolCatalog(): Promise<void> {
+		return this.#tools.refreshToolCatalog();
+	}
+
 	/** Updates source provenance when a live registry entry is replaced or restored. */
 	setToolBuiltIn(name: string, builtIn: boolean): void {
 		this.#tools.setToolBuiltIn(name, builtIn);
@@ -9216,9 +9355,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			skills: this.skills,
 			refreshSkills: reloadable
 				? async () => {
-					await this.refreshSkills();
-					return this.skills;
-				}
+						await this.refreshSkills();
+						return this.skills;
+					}
 				: undefined,
 			replaceSkills: reloadable ? undefined : skills => this.#tools.replaceSkills(skills),
 			shareRediscovery: rediscover => this.#tools.shareSkillRediscovery(rediscover),
@@ -9236,7 +9375,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	refreshSkillsAndCommands(): Promise<void> {
 		const refresh = this.#skillsAndCommandsRefresh
-			.catch(() => { })
+			.catch(() => {})
 			.then(async () => {
 				resetCapabilities();
 				this.#slashCommands = await loadSlashCommands({
@@ -9400,7 +9539,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	refreshProjectScope(): Promise<void> {
 		const refresh = this.#projectScopeRefresher;
 		if (!refresh) return Promise.resolve();
-		const next = this.#projectScopeRefresh.catch(() => { }).then(refresh);
+		const next = this.#projectScopeRefresh.catch(() => {}).then(refresh);
 		this.#projectScopeRefresh = next;
 		return next;
 	}
@@ -9466,12 +9605,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	get compactionSpeculation(): "idle" | "running" | "armed" {
 		return this.#maintenance.speculationState;
 	}
-	/** Strip image content from the current branch and persist the rewrite. */
+	/** Omit the current branch's images from model requests without removing them from the transcript. */
 	dropImages(): Promise<{ removed: number; tokensFreed: number }> {
 		return this.#maintenance.dropImages();
 	}
 
-	/** Reduce stored context with the selected shake strategy. */
+	/** Reduce the model context on the current branch while keeping the original messages visible. */
 	shake(mode: ShakeMode, opts: SessionShakeOptions = {}): Promise<ShakeResult> {
 		return this.#inLogContext(() => this.#maintenance.shake(mode, opts));
 	}
@@ -9486,6 +9625,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Compact the active session history. */
 	compact(customInstructions?: string, options?: CompactOptions): Promise<CompactionResult> {
+		if (this.#projectMoveInput)
+			return this.#projectMoveInput.promise.then(() => this.compact(customInstructions, options));
 		return this.#inLogContext(() => this.#maintenance.compact(customInstructions, options));
 	}
 
@@ -9494,12 +9635,34 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		void this.#maintenance.abortCompaction(reason);
 	}
 
+	/** Deferred cold-resume or model-switch compaction queued for the next user turn, if any. */
+	getPendingColdCompaction(): PendingColdCompaction | undefined {
+		return this.#maintenance.getPendingColdCompaction();
+	}
+
+	/** Cancel any deferred cold-resume or model-switch compaction queued for the next user turn; returns whether one was cleared. */
+	cancelPendingColdCompaction(): boolean {
+		return this.#maintenance.cancelPendingColdCompaction();
+	}
+
 	/**
-	 * Whether Spotlight compaction is available for this session (policy allows
+	 * Whether Spotlight compaction may run for this session (policy allows
 	 * Spotlight, Stencil auth is configured, and the account is not denied).
 	 */
 	isSpotlightCompactionAvailable(): boolean {
-		return isSpotlightCompactionAvailable(this.settings, this.#modelRegistry.authStorage, this.model?.provider);
+		return (
+			spotlightSessionAccess(this.settings, this.#modelRegistry.authStorage, this.model?.provider) !== "unavailable"
+		);
+	}
+
+	/**
+	 * Whether `/compact` offers its `spotlight` mode: only once Spotlight is known to serve this session's Stencil
+	 * account. An account not known yet gets one background probe whose answer settles it for the next ask.
+	 */
+	offersSpotlightCompaction(): boolean {
+		const access = spotlightSessionAccess(this.settings, this.#modelRegistry.authStorage, this.model?.provider);
+		if (access === "unknown") this.#maintenance.probeSpotlightAccess();
+		return access === "granted";
 	}
 
 	/** Trigger idle compaction through the automatic maintenance flow. */
@@ -9513,7 +9676,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// pass like the todo reminder and session_stop hook — defer it until nothing can
 		// resume the session, so the resumed turn keeps its context (the threshold path
 		// compacts if still needed).
-		if (this.#runActive || this.#wakeSources()) return;
+		if (this.#projectMoveInput || this.#runActive || this.#wakeSources()) return;
 		// The compaction request reads the warm prefix itself and then rewrites
 		// history; a warm replay racing a slow summary would be paid for nothing.
 		// A streaming session owns a live run whose warming must survive.
@@ -9565,6 +9728,94 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#providerBoundary.getImageAttachments();
 	}
 
+	/**
+	 * Resolve a session-authorized `video_id` to an existing local video file path for `video_read`.
+	 * Strictly matches videos attached or read in this session; never opens arbitrary model-supplied paths.
+	 */
+	resolveVideoAttachment(videoId: string): string | undefined {
+		if (!videoId) return undefined;
+		const resolveCandidate = (sourcePath: string | undefined): string | undefined => {
+			if (!sourcePath) return undefined;
+			const located = resolveSessionMediaPath(sourcePath, this.sessionManager);
+			if (!located) return undefined;
+			return fs.existsSync(located) ? located : undefined;
+		};
+		const messages = this.agent.state.messages;
+		for (let i = messages.length - 1; i >= 0; i--) {
+			const message = messages[i];
+			if (!message) continue;
+			if (message.role === "custom" && message.customType === "video-attachment" && isRecord(message.details)) {
+				const idx = typeof message.details.index === "number" ? message.details.index : undefined;
+				const ref = typeof message.details.ref === "number" ? message.details.ref : undefined;
+				const candidateId =
+					typeof message.details.videoId === "string" && message.details.videoId.length > 0
+						? message.details.videoId
+						: idx !== undefined
+							? `vid_${ref ?? idx}`
+							: undefined;
+				if (candidateId === videoId) {
+					const kept = typeof message.details.keptPath === "string" ? message.details.keptPath : undefined;
+					const orig = typeof message.details.path === "string" ? message.details.path : undefined;
+					const resolved = resolveCandidate(kept) ?? resolveCandidate(orig);
+					if (resolved) return resolved;
+				}
+				continue;
+			}
+			if (message.role === "fileMention") {
+				for (let j = message.files.length - 1; j >= 0; j--) {
+					const file = message.files[j];
+					if (file?.video?.videoId === videoId) {
+						const resolved = resolveCandidate(file.video.sourcePath);
+						if (resolved) return resolved;
+					}
+				}
+				continue;
+			}
+			if (
+				(message.role === "user" || message.role === "developer" || message.role === "toolResult") &&
+				Array.isArray(message.content)
+			) {
+				for (let j = message.content.length - 1; j >= 0; j--) {
+					const block = message.content[j];
+					if (block?.type === "video" && block.videoId === videoId) {
+						const resolved = resolveCandidate(block.sourcePath);
+						if (resolved) return resolved;
+					}
+				}
+			}
+		}
+		return undefined;
+	}
+
+	/** Total inline media data-URL bytes already carried in session history toward the 512 MiB request cap. */
+	getVideoInlineMediaBytes(): number {
+		let total = 0;
+		for (const message of this.agent.state.messages) {
+			if (message.role === "toolResult" && message.providerMetadata?.type === "video_read") {
+				const output = message.providerMetadata.output;
+				if (output && typeof output === "object") {
+					if (Array.isArray(output.frames)) {
+						for (const frame of output.frames) total += frame.image_url.length;
+					}
+					if (output.audio) total += output.audio.audio_url.length;
+				}
+			}
+			if (
+				(message.role === "user" || message.role === "developer" || message.role === "toolResult") &&
+				Array.isArray(message.content)
+			) {
+				for (const block of message.content) {
+					if (block.type === "audio") {
+						total += inlineDataUrlLength(block.mimeType, Math.floor((block.data.length * 3) / 4));
+					} else if (block.type === "image") {
+						total += inlineDataUrlLength(block.mimeType, Math.floor((block.data.length * 3) / 4));
+					}
+				}
+			}
+		}
+		return total;
+	}
+
 	buildDisplaySessionContext(model = this.model): SessionContext {
 		return this.#withEvalStateContext(this.#providerBoundary.buildDisplaySessionContext(model));
 	}
@@ -9600,13 +9851,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const leafId = this.sessionManager.getLeafId();
 		const persisted = leafId
 			? this.sessionManager
-				.getChildren(leafId)
-				.find(
-					entry =>
-						entry.type === "custom_message" &&
-						entry.customType === tail.customType &&
-						entry.content === tail.content,
-				)
+					.getChildren(leafId)
+					.find(
+						entry =>
+							entry.type === "custom_message" &&
+							entry.customType === tail.customType &&
+							entry.content === tail.content,
+					)
 			: undefined;
 		if (persisted) this.sessionManager.branch(persisted.id);
 		else this.#appendEvalStateContextEntry(tail);
@@ -9732,6 +9983,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Current session file path, or undefined if sessions are disabled */
 	get sessionFile(): string | undefined {
 		return this.sessionManager.getSessionFile();
+	}
+
+	get activeRepoRoot(): string | undefined {
+		return this.#evalToolSession?.getActiveRepoRoot?.();
 	}
 
 	/** Current session ID */
@@ -10268,25 +10523,62 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#atomRefs.syncFromBranch(this.sessionManager.getBranch());
 	}
 
+	async #ensureKeptVideoFiles(images: readonly ImageContent[] | undefined): Promise<ImageContent[] | undefined> {
+		if (!images?.length) return images ? [...images] : undefined;
+		let changed = false;
+		const out = await Promise.all(
+			images.map(async image => {
+				const source = imageAttachmentSource(image);
+				if (!source || source.kind !== "video" || source.keptPath) return image;
+				const kept = await persistSessionMediaFile(source.path, "video", this.sessionManager);
+				if (!kept) return image;
+				changed = true;
+				return tagImageAttachmentSource(image, source.path, "video", {
+					keptPath: kept.url,
+					videoId: source.videoId,
+				});
+			}),
+		);
+		return changed ? out : [...images];
+	}
+
 	#createAttachmentSourceNotices(
 		images: readonly ImageContent[] | undefined,
 		timestamp: number,
 		imageRefs?: readonly number[],
+		audios?: readonly AudioContent[],
+		audioRefs?: readonly number[],
 	): CustomMessage[] {
-		if (!images?.length) return [];
 		const notices: CustomMessage[] = [];
-		for (let index = 0; index < images.length; index++) {
-			const notice = renderAttachmentSourceNotice(images[index]!, index + 1, { ref: imageRefs?.[index] });
-			if (!notice) continue;
-			notices.push({
-				role: "custom",
-				customType: notice.customType,
-				content: notice.content,
-				details: notice.details,
-				display: false,
-				attribution: "user",
-				timestamp,
-			});
+		if (images?.length) {
+			for (let index = 0; index < images.length; index++) {
+				const notice = renderAttachmentSourceNotice(images[index]!, index + 1, { ref: imageRefs?.[index] });
+				if (!notice) continue;
+				notices.push({
+					role: "custom",
+					customType: notice.customType,
+					content: notice.content,
+					details: notice.details,
+					display: false,
+					attribution: "user",
+					timestamp,
+				});
+			}
+		}
+		if (audios?.length) {
+			for (let index = 0; index < audios.length; index++) {
+				const notice = renderAudioAttachmentSourceNotice(audios[index]!, index + 1, { ref: audioRefs?.[index] });
+				if (!notice) continue;
+				notices.push({
+					role: "custom",
+					customType: notice.customType,
+					content: notice.content,
+					details: notice.details,
+					display: false,
+					attribution: "user",
+					timestamp,
+				});
+			}
 		}
 		return notices;
 	}
@@ -10372,6 +10664,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @throws {Error} when there is no conversation to resume.
 	 */
 	async resume(options?: { onAdmitted?: () => void }): Promise<void> {
+		while (this.#projectMoveInput) await this.#projectMoveInput.promise;
 		const onAdmitted = options?.onAdmitted;
 		if (!this.isStreaming) return this.#resumeIdle(onAdmitted);
 		// waitForIdle() reads a pending unwind as busy. Hold one from the interrupt
@@ -10532,10 +10825,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return parts;
 	}
 
-	#authorizeModels(rich: RichText, sessionId: string): readonly RichTextPart[] {
+	/**
+	 * Register the user's model mentions as task agents and switch on the eval preludes they mention
+	 * (`help://eval/computer`); a mention this session cannot honor goes back to plain text.
+	 */
+	#authorizeMentions(rich: RichText, sessionId: string): readonly RichTextPart[] {
 		return flattenRichText(rich).map(part => {
 			if (typeof part === "string") return part;
-			if (part.type === "paste") return { ...part, content: this.#authorizeModels(part.content, sessionId) };
+			if (part.type === "paste") return { ...part, content: this.#authorizeMentions(part.content, sessionId) };
+			if (part.type === "mention") {
+				const prelude = mentionedPrelude(part.url);
+				return !prelude || (sessionId === this.sessionId && this.#switchOnMentionedPrelude(prelude))
+					? part
+					: part.url;
+			}
 			if (part.type !== "model") return part;
 			const mention = sessionId === this.sessionId ? this.#modelMentions.register(part.selector) : undefined;
 			return mention
@@ -10544,11 +10847,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 	}
 
+	/** Switch `prelude` on for this session, telling the user when that changed it or could not. */
+	#switchOnMentionedPrelude(prelude: MentionablePrelude): boolean {
+		if (this.getEvalPreludes().some(definition => definition.name === prelude.name)) return true;
+		if (!switchPrelude(this, prelude, true)) {
+			this.emitNotice("warning", `${prelude.label} is unavailable in this session.`);
+			return false;
+		}
+		this.emitNotice("info", `${prelude.label} enabled for this session.`);
+		return true;
+	}
+
 	async #prepareUserInput(
 		text: string,
 		document: RichText | undefined,
 		user: boolean,
-		options?: { deferModels?: boolean; images?: readonly ImageContent[] },
+		options?: { deferMentions?: boolean; images?: readonly ImageContent[]; audios?: readonly AudioContent[] },
 	) {
 		const sessionId = this.sessionId;
 		let parts = user ? this.#parseUserAtoms(document ?? text) : flattenRichText(document ?? text);
@@ -10562,17 +10876,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const obfuscator = this.#obfuscator;
 		if (obfuscator?.obfuscates()) parts = obfuscateRichText(parts, obfuscator);
-		if (user && !options?.deferModels) parts = this.#authorizeModels(parts, sessionId);
+		if (user && !options?.deferMentions) parts = this.#authorizeMentions(parts, sessionId);
 		const hasRichText = document !== undefined || parts.some(part => typeof part !== "string");
 		let richText: readonly RichTextPart[] | undefined = hasRichText ? parts : undefined;
 		let imageRefs: number[] | undefined;
-		if (user && !options?.deferModels && sessionId === this.sessionId) {
-			const bound = this.#atomRefs.bindSubmission(richText, options?.images);
+		let audioRefs: number[] | undefined;
+		if (user && !options?.deferMentions && sessionId === this.sessionId) {
+			const bound = this.#atomRefs.bindSubmission(richText, options?.images, options?.audios);
 			richText = bound.richText;
 			imageRefs = bound.imageRefs;
+			audioRefs = bound.audioRefs;
 		}
 		const display = richTextToPlainCopy(richText ?? parts);
-		return { richText, display, imageRefs, model: richText ? richTextToLlmText(richText, { obfuscator }) : display };
+		return {
+			richText,
+			display,
+			imageRefs,
+			audioRefs,
+			model: richText ? richTextToLlmText(richText, { obfuscator }) : display,
+		};
 	}
 
 	async #dispatchPrompt(
@@ -10589,9 +10911,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A prompt that lands on a queue reaches the agent there: its follow-ups queue right behind it.
 		const onPromptQueuedAdmitted = followUps
 			? () => {
-				followUps.release();
-				options?.onPromptAdmitted?.();
-			}
+					followUps.release();
+					options?.onPromptAdmitted?.();
+				}
 			: options?.onPromptAdmitted;
 		// A subagent owns a local command surface: a user-authored slash command runs
 		// against its own session (output lands in its transcript) instead of being
@@ -10648,7 +10970,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			templated,
 			options?.synthetic || templated !== typedText ? undefined : options?.richText,
 			!options?.synthetic && options?.attribution !== "agent",
-			{ images: options?.images },
+			{ images: options?.images, audios: options?.audios },
 		);
 		if (this.#promptGeneration !== preflightGeneration) {
 			this.#reportDroppedPrompt(typedText, options, followUps);
@@ -10702,6 +11024,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onQueued: options.onQueued,
 				prependMessages: prependNotices,
 				rawText: typedText,
+				audios: options?.audios,
 				onPromptQueued: options?.onPromptQueued,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				preparedInput: input,
@@ -10718,28 +11041,34 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const activeModel = this.agent.state.model;
 		const externalThinkingToolChoice =
 			!options?.synthetic &&
-				!hasPendingUserDirective &&
-				cfgExternalThinking.get(this.settings) &&
-				this.getEnabledToolNames().includes("think") &&
-				supportsExternalThinking(activeModel)
+			!hasPendingUserDirective &&
+			cfgExternalThinking.get(this.settings) &&
+			this.getEnabledToolNames().includes("think") &&
+			supportsExternalThinking(activeModel)
 				? buildNamedToolChoice("think", activeModel)
 				: undefined;
 		const eagerTodoPrelude =
 			!options?.synthetic && !hasPendingUserDirective ? this.#todo.createEagerTodoPrelude(expandedText) : undefined;
 		const eagerTaskPrelude =
 			!options?.synthetic && !hasPendingUserDirective ? this.#todo.createEagerTaskPrelude(expandedText) : undefined;
+		const imagesWithKeptVideos = await this.#ensureKeptVideoFiles(options?.images);
 		const attachmentSourceNotices = this.#createAttachmentSourceNotices(
-			options?.images,
+			imagesWithKeptVideos,
 			submittedAt,
 			input.imageRefs,
+			options?.audios,
+			input.audioRefs,
 		);
-		const normalizedImages = await this.#normalizeImagesForModel(options?.images);
+		const normalizedImages = await this.#normalizeImagesForModel(imagesWithKeptVideos);
 
-		const userContent: (TextContent | ImageContent)[] = [
+		const userContent: UserContentBlock[] = [
 			{ type: "text", text: options?.synthetic ? expandedText : input.display },
 		];
 		if (normalizedImages?.length) {
 			userContent.push(...normalizedImages);
+		}
+		if (options?.audios?.length) {
+			userContent.push(...options.audios);
 		}
 
 		// An agent-started run may have begun during the awaits above.
@@ -10771,12 +11100,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				outcome.sessionClaimed = this.agent.state.isStreaming;
 				throw new AgentBusyError();
 			}
-			const queued = await this.#queueUserMessage(expandedText, options?.images, streamingBehavior, {
+			const queued = await this.#queueUserMessage(expandedText, imagesWithKeptVideos, streamingBehavior, {
 				timestamp: submittedAt,
 				attribution: promptAttribution,
 				onQueued: options.onQueued,
 				prependMessages: prependNotices,
 				rawText: typedText,
+				audios: options?.audios,
 				preprocessed: { images: normalizedImages },
 				preparedInput: input,
 				onPromptAdmitted: onPromptQueuedAdmitted,
@@ -10970,9 +11300,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A prompt that lands on a queue reaches the agent there: its follow-ups queue right behind it.
 		const onPromptQueuedAdmitted = followUps
 			? () => {
-				followUps.release();
-				options?.onPromptAdmitted?.();
-			}
+					followUps.release();
+					options?.onPromptAdmitted?.();
+				}
 			: options?.onPromptAdmitted;
 		const skillDetails =
 			message.customType === SKILL_PROMPT_MESSAGE_TYPE && message.attribution === "user"
@@ -11186,11 +11516,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const autoPrewalk = capped
 			? undefined
 			: await this.#prewalk.classifyAuto(
-				prompt,
-				signal,
-				message,
-				() => !signal.aborted && this.#promptGeneration === generation,
-			);
+					prompt,
+					signal,
+					message,
+					() => !signal.aborted && this.#promptGeneration === generation,
+				);
 		laps.lap("prewalkRouteMs");
 		const preparation = await this.#prepareAgentStart(message, prompt, images, generation, signal, "queued");
 		laps.lap("agentStartMs");
@@ -11240,6 +11570,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			(!this.#isDisposed || alreadyDisposing) &&
 			!signal?.aborted;
 		const cancelled = { toolCommandDelivery: { catalog: false, routes: false }, commit: () => undefined };
+		// Memory recall searches what the user typed; a skill prompt's text is mostly the injected skill body.
+		const recallText = (message.role === "custom" && titleTextFromSkillPrompt(message)) || prompt;
 		const laps = new Laps();
 		if (this.hasPendingDeferredExtensions) await this.loadDeferredExtensions();
 		laps.lap("extensionsMs");
@@ -11261,7 +11593,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			laps.lap("memoryMs");
 			if (!isCurrent()) return cancelled;
 			const sourceBase = this.#tools.baseSystemPrompt;
-			const basePreparation = await this.#tools.buildSystemPromptForAgentStart(prompt, isCurrent, signal);
+			const basePreparation = await this.#tools.buildSystemPromptForAgentStart(recallText, isCurrent, signal);
 			laps.lap("systemPromptMs");
 			if (!isCurrent()) return cancelled;
 			const result = await this.#extensionRunner?.emitBeforeAgentStart(prompt, images, basePreparation.systemPrompt);
@@ -11369,7 +11701,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptSetupAbortController = setupAbort;
 		try {
 			options?.onPromptAdmitted?.();
-			await this.#recovery.maybeRestoreRetryFallbackPrimary();
+			await this.#recovery.maybeRestoreRetryFallbackPrimary(setupAbort.signal);
 			// Auto-prewalk: return from the previous task's handoff before the usage preflight checks the model,
 			// then judge this task alongside the rest of setup; the decision is applied right before dispatch.
 			// When `escalate` can move the task to its planner, that settles first, so setup runs on the planner.
@@ -11384,11 +11716,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				userTask && message.role === "user" ? this.#autoParallel.start(expandedText, setupAbort.signal) : undefined;
 			const autoPrewalk = userTask
 				? await this.#prewalk.classifyAuto(
-					expandedText,
-					setupAbort.signal,
-					message,
-					() => this.#promptGeneration === generation,
-				)
+						expandedText,
+						setupAbort.signal,
+						message,
+						() => this.#promptGeneration === generation,
+					)
 				: undefined;
 			if (!(await logger.time("prompt:usagePreflight", () => this.#runUsageAwarePreflightForNextModelCall())))
 				return false;
@@ -11409,8 +11741,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (!model) {
 				throw new PromptPreflightError(
 					"No model selected.\n\n" +
-					`Use /login, set an API key environment variable, or create ${getAgentDbPath()}\n\n` +
-					"Then use /model to select a model.",
+						`Use /login, set an API key environment variable, or create ${getAgentDbPath()}\n\n` +
+						"Then use /model to select a model.",
 				);
 			}
 
@@ -11420,7 +11752,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (setupAbort.signal.aborted) return false;
 				throw new PromptPreflightError(
 					`No API key found for ${model.provider}.\n\n` +
-					`Use /login, set an API key environment variable, or create ${getAgentDbPath()}`,
+						`Use /login, set an API key environment variable, or create ${getAgentDbPath()}`,
 				);
 			}
 
@@ -11494,6 +11826,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					snapshotStore: this.#evalToolSession
 						? getEditStore(this.#evalToolSession)
 						: (this.editStore ??= new EditStore()),
+					keepMediaFile: (absolutePath, kind) => persistSessionMediaFile(absolutePath, kind, this.sessionManager),
 					signal: setupAbort.signal,
 				});
 				// Attached-file images follow images.noAutoResize for the WebP pass too; other payloads keep the cap.
@@ -11543,7 +11876,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await logger.time("prompt:prePromptCompaction", () =>
 				this.#maintenance.runPrePromptCompactionIfNeeded(maintenanceMessages, {
 					followupQuery: isUserTurn ? expandedText : undefined,
-					isUserTurn,
+					isUserTurn: isUserTurn && (message.role !== "user" || message.attribution !== "agent"),
 				}),
 			);
 			if (this.#promptGeneration !== generation) {
@@ -11582,10 +11915,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// the wire tool list even when a roster change landed during maintenance.
 			const toolCommandMountNotice = previewToolCommandMountNotice
 				? this.#tools.takePendingToolCommandMountNotice({
-					baseCatalogDelivered,
-					baseRoutesDelivered,
-					expectedContentKey: previewToolCommandMountNotice.contentKey,
-				})
+						baseCatalogDelivered,
+						baseRoutesDelivered,
+						expectedContentKey: previewToolCommandMountNotice.contentKey,
+					})
 				: undefined;
 			const toolRosterNotice = isUserQueuedMessage(message)
 				? this.#tools.takePendingToolRosterNotice({ baseDelivered: baseCatalogDelivered })
@@ -11623,8 +11956,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const promptTokens =
 				breakdown?.usedTokens ??
 				nonMessageTokens +
-				this.agent.tokenizer.countMessages(this.messages) +
-				this.agent.tokenizer.countMessages(messages);
+					this.agent.tokenizer.countMessages(this.messages) +
+					this.agent.tokenizer.countMessages(messages);
 			this.#stats.setPendingSnapshot({
 				promptTokens,
 				nonMessageTokens,
@@ -11699,8 +12032,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					excludeFromContext: true,
 				});
 			},
-			refreshCommands: () => { },
-			reloadPlugins: async () => { },
+			refreshCommands: () => {},
+			reloadPlugins: async () => {},
 		});
 		return true;
 	}
@@ -11912,6 +12245,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onQueued: options?.onQueued,
 
 			richText: expanded === text ? options?.richText : undefined,
+			audios: options?.audios,
 			rawText: text,
 			onPromptQueued: options?.onPromptQueued,
 		});
@@ -11979,6 +12313,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onQueued: options?.onQueued,
 
 				richText: expandedText === text ? options?.richText : undefined,
+				audios: options?.audios,
 				rawText: text,
 				onPromptQueued: options?.onPromptQueued,
 			});
@@ -12073,7 +12408,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// at the first batch boundary of the run it was meant for, and the
 		// ACP bridge answers `injected`.
 		if (!this.agent.state.isStreaming) {
-			for (; ;) {
+			for (;;) {
 				await this.#waitForPromptDispatchLive();
 				// The owning prompt settled without going live (setup
 				// failure, abort, disposal) or an abort took the window:
@@ -12179,10 +12514,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const mergedRichText =
 			tail.richText || richText
 				? flattenRichText([
-					...(tail.richText ?? [replacedText]),
-					"\n",
-					...(richText ? shiftImageAtoms(richText, imageOffset, images?.length ?? 0) : [shiftedPerSendText]),
-				])
+						...(tail.richText ?? [replacedText]),
+						"\n",
+						...(richText ? shiftImageAtoms(richText, imageOffset, images?.length ?? 0) : [shiftedPerSendText]),
+					])
 				: undefined;
 		const replacement = withQueuedUserContent(
 			tail,
@@ -12198,10 +12533,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				typeof companion.content === "string"
 					? shiftQueuedImageMarkers(companion.content, imageOffset)
 					: companion.content.map(block =>
-						block.type === "text"
-							? { ...block, text: shiftQueuedImageMarkers(block.text, imageOffset) }
-							: block,
-					),
+							block.type === "text"
+								? { ...block, text: shiftQueuedImageMarkers(block.text, imageOffset) }
+								: block,
+						),
 		}));
 		// Companions must stay contiguous and directly before the merged prompt:
 		// withdrawing it removes only the run of companions adjacent to it, so an
@@ -12250,6 +12585,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		mode: "steer" | "followUp" | "aside",
 		options?: QueuedUserInputOptions,
 	): Promise<boolean> {
+		while (this.#projectMoveInput) await this.#projectMoveInput.promise;
+		using _writer = this.#independentMoveWriter.enter();
 		const attribution = options?.attribution ?? "user";
 		const timestamp = options?.timestamp;
 		const raw = options?.rawText ?? text;
@@ -12263,7 +12600,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const sessionGeneration = this.#sessionGeneration;
 		const input =
 			options?.preparedInput ??
-			(await this.#prepareUserInput(text, options?.richText, attribution === "user", { images }));
+			(await this.#prepareUserInput(text, options?.richText, attribution === "user", {
+				images,
+				audios: options?.audios,
+			}));
 		const richText = input.richText;
 		const notice =
 			!options?.preparedInput && attribution === "user"
@@ -12279,15 +12619,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// sendCustomMessage aside path (queueAside), which never touches this flag.
 		if (mode !== "aside") this.#advisors.autoResumeSuppressed = false;
 		// The pre-dispatch re-check in prompt() arrives with normalization already done.
+		const imagesWithKeptVideos = preprocessed ? images : await this.#ensureKeptVideoFiles(images);
 		const attachmentSourceNotices = this.#createAttachmentSourceNotices(
-			images,
+			imagesWithKeptVideos,
 			timestamp ?? Date.now(),
 			input.imageRefs,
+			options?.audios,
+			input.audioRefs,
 		);
-		const normalizedImages = preprocessed ? preprocessed.images : await this.#normalizeImagesForModel(images);
-		const content: (TextContent | ImageContent)[] = [{ type: "text", text: input.display }];
+		const normalizedImages = preprocessed
+			? preprocessed.images
+			: await this.#normalizeImagesForModel(imagesWithKeptVideos);
+		const content: UserContentBlock[] = [{ type: "text", text: input.display }];
 		if (normalizedImages?.length) {
 			content.push(...normalizedImages);
+		}
+		if (options?.audios?.length) {
+			content.push(...options.audios);
 		}
 		if (
 			(mode !== "aside" && this.#sessionGeneration !== sessionGeneration) ||
@@ -12342,7 +12690,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// An owned group must not absorb another submission that its caller cannot withdraw.
 			options?.onPromptQueued === undefined &&
 			this.#tryCoalesceQueuedUserMessage(
-				text, normalizedImages, mode, companionMessages, onQueued, rawText, richText,
+				text,
+				normalizedImages,
+				mode,
+				companionMessages,
+				onQueued,
+				rawText,
+				richText,
 			)
 		) {
 			// The merged text is already on the queue: acknowledge admission like the uncoalesced path does.
@@ -12383,7 +12737,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#pushQueuedUserMessage(
 		mode: "steer" | "followUp",
 		companions: readonly AgentMessage[],
-		content: (TextContent | ImageContent)[],
+		content: UserContentBlock[],
 		attribution: MessageAttribution,
 		timestamp: number,
 		rawText: string,
@@ -12425,7 +12779,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#advisors.autoResumeSuppressed = false;
 			const timestamp = Date.now();
 			for (const item of released) {
-				const authorized = item.richText && this.#authorizeModels(item.richText, this.sessionId);
+				const authorized = item.richText && this.#authorizeMentions(item.richText, this.sessionId);
 				const bound = this.#atomRefs.bindSubmission(authorized, item.images);
 				const rich = bound.richText;
 				const text = rich ? richTextToLlmText(rich, { obfuscator: this.#obfuscator }) : item.modelText;
@@ -12452,7 +12806,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const images = typeof draft === "string" ? undefined : draft.images;
 			const templated = expandPromptTemplate(text, [...this.#promptTemplates]);
 			const source = typeof draft === "string" || templated !== text ? undefined : draft.richText;
-			const input = await this.#prepareUserInput(templated, source, true, { deferModels: true });
+			const input = await this.#prepareUserInput(templated, source, true, { deferMentions: true });
 			const normalized = await this.#normalizeImagesForModel(images);
 			if (sessionId !== this.sessionId) throw new PromptDroppedError();
 			return {
@@ -12668,7 +13022,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				shouldContinue: () => {
 					this.#queuedMessageDrainScheduled = false;
 					return (
-						this.#queueDrainPauseDepth === 0 && this.#canAutoContinueForFollowUp() && this.agent.hasQueuedMessages()
+						this.#queueDrainPauseDepth === 0 &&
+						this.#canAutoContinueForFollowUp() &&
+						this.agent.hasQueuedMessages()
 					);
 				},
 				onSkip: () => {
@@ -13107,12 +13463,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		message: CustomMessagePayload<T>,
 		options:
 			| {
-				triggerTurn?: boolean;
-				deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
-				queueChipText?: string;
-				acceptTerminalEmptyStop?: boolean;
-				signal?: AbortSignal;
-			}
+					triggerTurn?: boolean;
+					deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
+					queueChipText?: string;
+					acceptTerminalEmptyStop?: boolean;
+					signal?: AbortSignal;
+			  }
 			| undefined,
 		outcome: PromptDispatchOutcome,
 	): Promise<boolean> {
@@ -13147,11 +13503,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const details =
 			options?.queueChipText && !suppressQueueChip
 				? ({
-					...((normalizedPayload.details && typeof normalizedPayload.details === "object"
-						? normalizedPayload.details
-						: {}) as Record<string, unknown>),
-					__queueChipText: options.queueChipText,
-				} as T)
+						...((normalizedPayload.details && typeof normalizedPayload.details === "object"
+							? normalizedPayload.details
+							: {}) as Record<string, unknown>),
+						__queueChipText: options.queueChipText,
+					} as T)
 				: normalizedPayload.details;
 		const appMessage: CustomMessage<T> = {
 			role: "custom",
@@ -13859,9 +14215,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			content: afterSave
 				? contextNotesSavedReminderPrompt
 				: prompt.render(contextReminderPrompt, {
-					contextPercent: Math.round(usage!.percent),
-					elapsedMinutes: Math.floor((now - this.#contextReminderWorkStartedAt) / 60_000),
-				}),
+						contextPercent: Math.round(usage!.percent),
+						elapsedMinutes: Math.floor((now - this.#contextReminderWorkStartedAt) / 60_000),
+					}),
 			display: false,
 			timestamp: now,
 		};
@@ -13978,7 +14334,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// contract is published, let it wake (or stay parked when pooled).
 			this.#resumeStrandedIrcAsides();
 		});
-		this.#workPoolYieldTransition = run.catch(() => { });
+		this.#workPoolYieldTransition = run.catch(() => {});
 		return run;
 	}
 
@@ -14578,6 +14934,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		/** Internal `/compact` startup keeps the manual-compaction marker alive while aborting the active turn. */
 		preserveCompaction?: boolean;
 	}): Promise<void> {
+		while (this.#projectMoveInput) await this.#projectMoveInput.promise;
 		const renderTest = this.#renderTestRun;
 		renderTest?.agent.abort(options?.reason);
 		const userInterrupt = isInterruptReason(options?.reason);
@@ -14738,6 +15095,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.abort();
 		this.#cancelOwnAsyncJobs();
 		this.#maintenance.cancelSpeculation();
+		this.#maintenance.resetColdCompactionState();
 		this.#closeAllProviderSessions("new session");
 		await this.#bash.flushPending();
 		this.#flushExcludedRows();
@@ -14998,6 +15356,37 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Branch a copy of assistant message `entryId` cut after its content part `keepPart` off the message's
+	 * parent, followed by the recorded results of the tool calls it keeps; returns the new leaf.
+	 */
+	#appendCutCopy(entryId: string, message: AssistantMessage, keepPart: number): string {
+		// The recorded results of the message's calls, in session order.
+		const path = this.sessionManager.getBranch(this.#resolveCutLeaf(entryId));
+		const results = new Map<string, ToolResultMessage>();
+		for (const entry of path.slice(path.findIndex(item => item.id === entryId) + 1)) {
+			if (entry.type === "message" && entry.message.role === "toolResult")
+				results.set(entry.message.toolCallId, entry.message);
+		}
+		// A kept call never goes without its result: one that has none is left out.
+		const content = message.content
+			.slice(0, keepPart + 1)
+			.filter(part => part.type !== "toolCall" || results.has(part.id));
+		const { errorMessage: _, ...rest } = message;
+		let leafId = this.sessionManager.appendMessageToBranch(
+			{ ...rest, content, stopReason: content.at(-1)?.type === "toolCall" ? "toolUse" : "stop" },
+			this.sessionManager.getEntry(entryId)!.parentId,
+			{ preserveActiveLeaf: false },
+		);
+		for (const part of content) {
+			if (part.type !== "toolCall") continue;
+			leafId = this.sessionManager.appendMessageToBranch(results.get(part.id)!, leafId, {
+				preserveActiveLeaf: false,
+			});
+		}
+		return leafId;
+	}
+
+	/**
 	 * The last entry a cut at `entryId` keeps ({@link fork}, {@link navigateTree} onto a
 	 * non-user entry): `entryId`, extended through the recorded tool results that answer the
 	 * assistant tool-call batch it sits in, so a cut never ends on tool calls whose results
@@ -15041,6 +15430,125 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			cursor = children[0].id;
 		}
 		return leafId;
+	}
+
+	/** Close non-loop input and hold queued turns without interrupting the admitted turn. */
+	holdProjectMoveInput(): void {
+		this.#projectMoveScope?.check();
+		for (const ref of this.#agentRegistry?.list() ?? []) {
+			if (
+				ref.session === this ||
+				!(
+					ref.parentSessionKey === this.instanceKey ||
+					(this.#agentId && ref.parentId === this.#agentId) ||
+					ref.history?.rootSessionId === this.sessionId
+				)
+			)
+				continue;
+			if (
+				ref.runsElsewhere ||
+				(!ref.session && ref.sessionFile) ||
+				(ref.session && !isRegisteredLocalSession(ref.session) && !ref.sessionFile)
+			) {
+				throw new Error(
+					`Cannot move: nested agent ${ref.id} has a parked revival or a writer that cannot follow the move`,
+				);
+			}
+		}
+		this.#independentMoveWriter.freeze();
+		this.#projectMoveInput = Promise.withResolvers<void>();
+		this.#queueDrainPauseDepth++;
+		this.#idleMaintenance?.refresh();
+	}
+
+	/** In-flight streams and foreground tools finish (or park the *whole* batch); never abort to move. */
+	async awaitProjectMoveSafePoint(signal: AbortSignal): Promise<void> {
+		for (;;) {
+			signal.throwIfAborted();
+			if (
+				this.isDisposed ||
+				this.isSessionTransitioning ||
+				this.isBashRunning ||
+				this.isEvalRunning ||
+				this.isCompacting ||
+				this.isBackgroundCompacting ||
+				this.isRetrying ||
+				this.#commandAbortControllers.size ||
+				this.#branchSummaryAbortController ||
+				this.#titleRefreshInFlight ||
+				this.#autolearnCaptureAbortController ||
+				this.#deferredExtensionLoad ||
+				this.#abortInProgress ||
+				this.#asyncJobManager?.getRunningJobs(this.#agentId ? { ownerId: this.#agentId } : undefined).length ||
+				(this.#evalToolSession && hasLiveOwnedService(this.#evalToolSession))
+			) {
+				throw new Error(
+					`Cannot freeze session ${this.sessionId}: background work or a session transition is active`,
+				);
+			}
+			if (
+				(!this.isStreaming && !this.hasAdmittedSubmission) ||
+				(this.agent.isPaused && this.#admittedSubmissionCount <= 1)
+			)
+				break;
+			const wake = Promise.withResolvers<void>();
+			const notify = (): void => wake.resolve();
+			this.#projectMoveWake = notify;
+			signal.addEventListener("abort", notify, { once: true });
+			try {
+				await wake.promise;
+			} finally {
+				signal.removeEventListener("abort", notify);
+				this.#projectMoveWake = undefined;
+			}
+		}
+
+		const owner = this.#eval.getKernelOwnerId();
+		if (
+			this.hasPostPromptWork ||
+			livePythonKernelsOwnedBy(owner).length ||
+			hasVmContextOwnedBy(owner) ||
+			listLeftoverProcesses(this.sessionId, heldShellProcesses(this.sessionId), [], () => []).length
+		) {
+			throw new Error(`Cannot freeze session ${this.sessionId}: an independent writer is still running`);
+		}
+		if (this.#asyncJobManager && !this.#moveJobsHeld) {
+			this.#asyncJobManager.freezeProjectJobs(this.#agentId);
+			this.#moveJobsHeld = true;
+		}
+	}
+
+	/** Task hosts bind their retained prompt/revival recipe to the same adoption as the live session. */
+	setProjectMoveScope(scope: { check(): void; adopt(paths: readonly ProjectPathMove[]): void }): void {
+		this.#projectMoveScope = scope;
+	}
+
+	adoptProjectReferences(paths: readonly ProjectPathMove[]): void {
+		const map = (value: string): string => remapMovePath(value, paths);
+		this.#settingsWorkspaceDirectories = this.#settingsWorkspaceDirectories.map(map);
+		this.#planReferencePath = map(this.#planReferencePath);
+		if (this.#movedFromEmptySessionFile) this.#movedFromEmptySessionFile = map(this.#movedFromEmptySessionFile);
+		if (this.#sessionInit?.sessionFile) this.#sessionInit.sessionFile = map(this.#sessionInit.sessionFile);
+		this.#projectMoveScope?.adopt(paths);
+	}
+
+	releaseProjectMoveInput(): void {
+		const input = this.#projectMoveInput;
+		if (!input) return;
+		this.#projectMoveInput = undefined;
+		this.#independentMoveWriter.thaw();
+		this.#queueDrainPauseDepth--;
+		if (this.#moveJobsHeld) {
+			this.#asyncJobManager!.thawProjectJobs(this.#agentId);
+			this.#moveJobsHeld = false;
+		}
+		input.resolve();
+		this.#idleMaintenance?.refresh();
+		if (this.#queueDrainPauseDepth === 0) {
+			this.#scheduleIdleQueueDrain();
+			this.#resumeStrandedIrcAsides();
+		}
+		this.#scheduleRunCheck();
 	}
 
 	/** Move the active session and artifacts after enforcing mode transition invariants. */
@@ -15489,6 +15997,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#isTerminalYieldToolResult(event: { toolName: string; isError?: boolean; result?: { details?: unknown } }): boolean {
 		if (event.toolName !== "yield" || event.isError) return false;
+		// The final reminder is outstanding: a section must end the run, or a pinned `toolChoice` repeats it.
+		if (this.forcedFinalYield) return true;
 		const details = event.result?.details;
 		if (!details || typeof details !== "object") return true;
 		const record = details as Record<string, unknown>;
@@ -15750,7 +16260,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	async #setModelWithProviderSessionReset(model: Model): Promise<void> {
+	async #setModelWithProviderSessionReset(model: Model, options?: { restoringSession: boolean }): Promise<void> {
 		const currentModel = this.model;
 		const isChanging = !routedModelsAreEqual(currentModel, model);
 		if (currentModel) {
@@ -15759,6 +16269,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// idle Codex WebSocket stays connected that long.
 			this.#closeProviderSessionsForModelSwitch(currentModel, model, this.agent.waitForIdle());
 			if (isChanging) {
+				if (!options?.restoringSession) this.#maintenance.noteModelSwitch(currentModel);
 				this.#clearInheritedProviderPromptCacheKey();
 			}
 		}
@@ -15804,6 +16315,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#tools.reconcileThinkTool();
 		} catch (error) {
 			logger.warn("think tool reconcile after model change failed", { error: String(error) });
+		}
+
+		try {
+			await this.#tools.reconcileVideoReadTool();
+		} catch (error) {
+			logger.warn("video_read tool reconcile after model change failed", { error: String(error) });
 		}
 	}
 
@@ -16056,6 +16573,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @param options.onRecorded Receives the `bashExecution` message the run is recorded as, once it is persisted or queued; a throw is logged
 	 */
 	executeBash(command: string, onChunk?: (chunk: string) => void, options?: BashExecuteOptions): Promise<BashResult> {
+		if (this.#projectMoveInput)
+			return this.#projectMoveInput.promise.then(() => this.executeBash(command, onChunk, options));
 		return this.#bash.executeBash(command, onChunk, options);
 	}
 
@@ -16096,10 +16615,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		onChunk?: (chunk: string) => void,
 		options?: PythonExecuteOptions,
 	): Promise<PythonResult> {
+		if (this.#projectMoveInput)
+			return this.#projectMoveInput.promise.then(() => this.executePython(code, onChunk, options));
 		return this.#eval.executePython(code, onChunk, options);
 	}
 
 	assertEvalExecutionAllowed(): void {
+		this.#independentMoveWriter.assertWritable();
 		this.#eval.assertExecutionAllowed();
 	}
 
@@ -16236,9 +16758,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Observe changes of {@link ircWakesPending} and {@link hasPendingWake} that no session
 	 * event carries: an IRC wake hold taken or released, an idle compaction's waiting wakes
-	 * settling, an owned job settling, a child agent's status or any block changing. A
-	 * worker-homed session's publisher republishes on them, so main's lifecycle parks it once
-	 * it may and agents waiting on it read a current {@link hasPendingWake}.
+	 * settling, an owned job settling, its delivery ending or being acknowledged, a child
+	 * agent's status or any block changing. A worker-homed session's publisher republishes
+	 * on them, so main's lifecycle parks it once it may and agents waiting on it read a
+	 * current {@link hasPendingWake}.
 	 */
 	subscribeWakeState(listener: () => void): () => void {
 		this.#wakeStateListeners.add(listener);
@@ -16330,6 +16853,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * rather than missing context.
 	 */
 	async runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
+		using _writer = this.#independentMoveWriter.enter();
 		const model = this.model;
 		if (!model) {
 			throw new Error("No active model on session");
@@ -16865,6 +17389,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// so jobs they start belong to the resumed session. Deliveries are held until now.
 			if (switchingToDifferentSession) this.#cancelOwnAsyncJobs();
 			this.#maintenance.cancelSpeculation();
+			this.#maintenance.resetColdCompactionState();
 
 			this.#reseedCostGate();
 			await this.#secrets.load(
@@ -16901,7 +17426,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					(currentModel !== undefined &&
 						(!routedModelsAreEqual(currentModel, targetModel) || currentModel.api !== targetModel.api));
 				if (shouldResetProviderState) {
-					await this.#setModelWithProviderSessionReset(targetModel);
+					await this.#setModelWithProviderSessionReset(targetModel, {
+						restoringSession: switchingToDifferentSession,
+					});
 				} else {
 					this.agent.setModel(targetModel);
 				}
@@ -17280,7 +17807,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					});
 					if (options.copyArtifacts) this.#carrySubagentTree(previousSessionId);
 				}
-				await this.#secrets.load(this.sessionManager.getBranch());
+				await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
 				this.#recordActivation();
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();
@@ -17409,7 +17936,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#promptGeneration++;
 				// No artifacts are copied, so no subagent spend is carried into the branch.
 				this.sessionManager.createBranchedSession(leafId, { trigger: "btw", subagentTree: { cost: 0 } });
-				await this.#secrets.load(this.sessionManager.getBranch());
+				await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();
 				sessionTransitioned = true;
@@ -17508,6 +18035,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 */
 			reanswerAskResult?: AgentToolResult<AskToolDetails>;
 			/**
+			 * With an assistant message as `targetId`: keep it only up to and including its content part
+			 * `keepPart`. The leaf moves onto a new branch holding that cut copy of the message and the
+			 * recorded results of the tool calls it keeps; the original stays as a branch.
+			 */
+			keepPart?: number;
+			/**
 			 * Refuse with {@link SessionBusyError} when work started while the hooks
 			 * or the branch summary were awaited, before any tree change is made.
 			 */
@@ -17530,8 +18063,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			targetEntry.message.role === "toolResult" &&
 			targetEntry.message.toolName === "ask";
 		const targetIsUserRequest = isTranscriptEntry(targetEntry) && isUserRequestEntry(targetEntry);
-		// Where a non-user pick lands: through the recorded results of its tool-call batch.
-		const landingId = targetIsUserRequest ? targetId : this.#resolveCutLeaf(targetId);
+		const cutMessage =
+			options.keepPart !== undefined && targetEntry.type === "message" && targetEntry.message.role === "assistant"
+				? targetEntry.message
+				: undefined;
+		// Where a non-user pick lands: through the recorded results of its tool-call batch; a cut copy of an
+		// assistant message branches off its parent.
+		const landingId = targetIsUserRequest
+			? targetId
+			: cutMessage
+				? (targetEntry.parentId ?? targetId)
+				: this.#resolveCutLeaf(targetId);
 
 		// No-op if already at target — except for a user request, which always
 		// rewinds PAST itself (leaf → parent, text → editor), so a leaf user
@@ -17699,6 +18241,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// admitted on the abandoned branch before committing any tree changes.
 		this.#promptGeneration++;
 		this.#maintenance.cancelSpeculation();
+		this.#maintenance.resetColdCompactionState();
 
 		// Determine the new leaf position based on target type
 		let newLeafId: string | null;
@@ -17729,9 +18272,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				typeof targetEntry.content === "string"
 					? targetEntry.content
 					: targetEntry.content
-						.filter((c): c is { type: "text"; text: string } => c.type === "text")
-						.map(c => c.text)
-						.join("");
+							.filter((c): c is { type: "text"; text: string } => c.type === "text")
+							.map(c => c.text)
+							.join("");
 		} else if (
 			targetEntry.type === "message" &&
 			targetEntry.message.role === "toolResult" &&
@@ -17758,6 +18301,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				preserveActiveLeaf: false,
 			});
 			isAskReanswerCompletion = true;
+		} else if (cutMessage) {
+			newLeafId = this.#appendCutCopy(targetId, cutMessage, options.keepPart!);
 		} else {
 			// Anything else (assistant/tool messages, notices, an agent/autoload skill-prompt
 			// injection): keep the selected node on the active branch. Injected skill prompts
@@ -17968,7 +18513,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  positional markers resolvable on resubmit. */
 	#extractUserMessageImages(content: UserMessage["content"] | CustomMessage["content"]): ImageContent[] {
 		if (!Array.isArray(content)) return [];
-		return content.filter((c): c is ImageContent => c.type === "image");
+		const blocks: readonly UserContentBlock[] = content;
+		return blocks.filter((c): c is ImageContent => c.type === "image");
 	}
 
 	/**
@@ -18043,6 +18589,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!root || !this.sessionManager.isSessionOnDisk()) return Promise.resolve();
 		if (this.#subagentHydration?.root === root) return this.#subagentHydration.promise;
 		const promise: Promise<void> = registerPersistedSubagents(AgentRegistry.global(), root, {
+			storage: this.sessionManager.getStorage(),
 			shouldContinue: () => this.sessionFile === root,
 		})
 			.catch(error => {
@@ -18078,11 +18625,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#stats.getContextUsage(options);
 	}
 
-	/** Whether `model` reads history behind a native compaction that its window cannot hold. */
-	switchOverrunsNativeCompaction(model: Model): boolean {
-		return this.#maintenance.overrunsNativeCompaction(model);
-	}
-
 	/**
 	 * Monotonic counter that changes whenever the in-flight pending context
 	 * snapshot is set or cleared. Status-line context memoization keys on this so
@@ -18092,11 +18634,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#stats.revision;
 	}
 
-	async fetchUsageReports(signal?: AbortSignal): Promise<UsageReport[] | null> {
+	async fetchUsageReports(signal?: AbortSignal, background = false): Promise<UsageReport[] | null> {
 		const authStorage = this.#modelRegistry.authStorage;
 		if (!authStorage.usage.reports) return null;
 		const reports = await authStorage.usage.reports({
 			baseUrlResolver: provider => this.#modelRegistry.getProviderBaseUrl?.(provider),
+			background,
 			signal,
 		});
 		// Every fresh usage snapshot doubles as the salvage-sweep heartbeat: the
@@ -18623,12 +19166,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				provider === "anthropic"
 					? this.#planClaudeResets("blocked", reports, statuses, coordinator, activeBlockUnblockAtMs)
 					: this.#planCodexResets(
-						"blocked",
-						overlayLiveResetCredits(reports, statuses, { synthesizeActive: true, nowMs: Date.now() }),
-						identity,
-						coordinator,
-						activeBlockUnblockAtMs,
-					);
+							"blocked",
+							overlayLiveResetCredits(reports, statuses, { synthesizeActive: true, nowMs: Date.now() }),
+							identity,
+							coordinator,
+							activeBlockUnblockAtMs,
+						);
 			const poolLimited = plan.skipped.some(skip => skip.reason === "outside-account-pool");
 			if (plan.actions.length === 0) {
 				const adoptedId = await this.#adoptRecentReset(statuses, coordinator);
@@ -18706,11 +19249,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					const plan =
 						candidates.actions.length > 0
 							? this.#planClaudeResets(
-								"sweep",
-								reports,
-								await this.listResetCredits(AbortSignal.timeout(10_000), "anthropic"),
-								coordinator,
-							)
+									"sweep",
+									reports,
+									await this.listResetCredits(AbortSignal.timeout(10_000), "anthropic"),
+									coordinator,
+								)
 							: candidates;
 					if (plan.actions.length > 0) {
 						await this.#redeemConsentedResets("anthropic", "sweep", plan.actions, coordinator);
@@ -18740,9 +19283,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			palette: useUserThemes ? "theme" : "web",
 			themeNames: useUserThemes
 				? {
-					dark: cfgThemeDark.get(this.settings),
-					light: cfgThemeLight.get(this.settings),
-				}
+						dark: cfgThemeDark.get(this.settings),
+						light: cfgThemeLight.get(this.settings),
+					}
 				: undefined,
 		});
 	}
@@ -18862,17 +19405,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			logger.warn("Failed to build LLM request JSON for dump", { error: String(error) });
 		}
 		const sessionFile = this.sessionManager.getSessionFile();
+		const storage = customSessionStorage(this.sessionManager.getStorage());
 		let subSessions: Record<string, SubSession> = {};
 		let subagentError: string | undefined;
 		try {
-			if (sessionFile) subSessions = await collectSubSessions(sessionFile);
+			if (sessionFile) subSessions = await collectSubSessions(sessionFile, { storage });
 		} catch (error) {
 			subagentError = error instanceof Error ? error.message : String(error);
 			logger.warn("Failed to collect subagent transcripts for dump", { sessionFile, error: subagentError });
 		}
 		const liveByFile = new Map<string, AgentRef>();
 		for (const ref of AgentRegistry.global().list()) {
-			if (ref.session && ref.sessionFile) liveByFile.set(path.resolve(ref.sessionFile), ref);
+			if (ref.session && ref.sessionFile && agentTranscriptStorage(ref) === storage) {
+				liveByFile.set(path.resolve(ref.sessionFile), ref);
+			}
 		}
 		const subagentRoot = sessionFile?.endsWith(".jsonl") ? sessionFile.slice(0, -6) : undefined;
 		let subagentCount = 0;

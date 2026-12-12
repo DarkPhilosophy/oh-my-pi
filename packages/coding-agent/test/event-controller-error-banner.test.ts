@@ -110,6 +110,8 @@ describe("EventController error banner", () => {
 		const message = errorReply(errorMessage, { provider: "zai", errorId: AIError.create(AIError.Flag.UsageLimit) });
 		const { controller, ctx, showPinnedError } = await endedOn(message);
 		const label = "Zai account usage limit reached; resets in 1h";
+		expect(showPinnedError).not.toHaveBeenCalled();
+		await emit(controller, "agent_end", { messages: [message] });
 		expect(showPinnedError).toHaveBeenCalledWith(label);
 		await emit(controller, "auto_retry_start", {
 			attempt: 1,
@@ -151,6 +153,37 @@ describe("EventController error banner", () => {
 		expect(showPinnedError).toHaveBeenCalledWith(finalError);
 	});
 
+	it("pins the retry failure when the spent budget rewrites the turn's error", async () => {
+		const message = transientError("500 upstream overloaded");
+		const { controller, showPinnedError, showError } = await endedOn(message);
+		showPinnedError.mockClear();
+		message.errorMessage = "Retry budget exhausted after 2 retries: 500 upstream overloaded";
+
+		await emit(controller, "auto_retry_end", { success: false, attempt: 2, finalError: "500 upstream overloaded" });
+
+		expect(showError).not.toHaveBeenCalled();
+		expect(showPinnedError).toHaveBeenCalledWith("Retry failed after 2 attempts: 500 upstream overloaded");
+	});
+
+	it("pins no banner in Tern over a reply's own error card, only over a reply that made tool calls", async () => {
+		/** Whether ending a native turn on `message`, then failing its retries when `retried`, pins a banner. */
+		const pins = async (message: AssistantMessage, retried = false) => {
+			const { controller, ctx, showPinnedError, showError } = createFixture(message);
+			vi.spyOn(ctx.shell, "native").mockReturnValue(true);
+			await emit(controller, "message_end", { message });
+			if (retried) {
+				await emit(controller, "auto_retry_end", { success: false, attempt: 3, finalError: message.errorMessage });
+				expect(showError).not.toHaveBeenCalled();
+			}
+			return showPinnedError.mock.calls.length > 0;
+		};
+		const toolCall = { type: "toolCall", id: "call_1", name: "read", arguments: { path: "a.ts" } } as const;
+
+		expect(await pins(errorReply("Refusal (reasoning_extraction)"))).toBe(false);
+		expect(await pins(transientError("Service unavailable"), true)).toBe(false);
+		expect(await pins(errorReply("Refusal (reasoning_extraction)", { content: [toolCall] }))).toBe(true);
+	});
+
 	it("keeps retry-attempt context when a terminal provider error is pinned", async () => {
 		const { controller, showPinnedError, showError } = await endedOn(transientError("Service unavailable"));
 		showPinnedError.mockClear();
@@ -163,7 +196,7 @@ describe("EventController error banner", () => {
 
 	it("pins a single definitive quota error, with no retry count if no retry ran", async () => {
 		const errorMessage = "Codex error event: The usage limit has been reached (code=usage_limit_reached)";
-		const message = makeAssistantMessage({ stopReason: "error", errorMessage });
+		const message = errorReply(errorMessage);
 		const { controller, showPinnedError, showError, setErrorPinned } = createFixture(message);
 		await controller.handleEvent({ type: "message_end", message });
 		expect(showPinnedError).not.toHaveBeenCalled();
@@ -177,12 +210,12 @@ describe("EventController error banner", () => {
 
 	it("still shows one quota error when the turn settles without an auto-retry lifecycle", async () => {
 		const errorMessage = "Codex error event: The usage limit has been reached (code=usage_limit_reached)";
-		const message = makeAssistantMessage({ stopReason: "error", errorMessage });
+		const message = errorReply(errorMessage, { provider: "openai-codex" });
 		const { controller, showPinnedError, showError } = createFixture(message);
 		await controller.handleEvent({ type: "message_end", message });
 		expect(showPinnedError).not.toHaveBeenCalled();
 		await controller.handleEvent({ type: "agent_end", messages: [message] });
-		expect(showPinnedError.mock.calls).toEqual([[errorMessage]]);
+		expect(showPinnedError.mock.calls).toEqual([["Openai-codex account usage limit reached"]]);
 		expect(showError).not.toHaveBeenCalled();
 	});
 
@@ -293,20 +326,17 @@ describe("EventController error banner", () => {
 	});
 
 	it("mounts a thinking-only update when message_start was missed", async () => {
-		const message = makeAssistantMessage({
-			content: [{ type: "thinking", thinking: "server-side reasoning" }],
-		});
+		const message = assistant([{ type: "thinking", thinking: "server-side reasoning" }]);
 		const { controller, ctx } = createFixture();
 
-		await controller.handleEvent({
-			type: "message_update",
+		await emit(controller, "message_update", {
 			message,
 			assistantMessageEvent: {
 				type: "thinking_delta",
 				delta: "server-side reasoning",
 				contentIndex: 0,
 			},
-		} as Extract<AgentSessionEvent, { type: "message_update" }>);
+		});
 
 		const view = ctx.streaming;
 		if (!view) throw new Error("Expected the streaming reply");

@@ -60,7 +60,8 @@ export function createStatusLineHost(source: Settings): StatusLineHost<StatusLin
 			sessionActiveAccount(session.modelRegistry?.authStorage, provider, session.sessionId),
 		usageRefreshIntervalMs: () => usageRefreshIntervalMs(source),
 		canFetchUsageReports: session => typeof session.fetchUsageReports === "function",
-		fetchUsageReports: (session, signal) => session.fetchUsageReports?.(signal) ?? Promise.resolve(null),
+		fetchUsageReports: (session, signal, background) =>
+			session.fetchUsageReports?.(signal, background) ?? Promise.resolve(null),
 		resolveActiveRepo: cwd => (cfgGitChildRepoDiscovery.get(source) ? resolveActiveRepoContextSync(cwd) : null),
 		lookupPullRequest: (cwd, signal) =>
 			github.run(

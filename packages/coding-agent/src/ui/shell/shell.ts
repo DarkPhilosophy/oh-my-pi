@@ -165,6 +165,7 @@ export class Shell {
 				main: () => (this.#native() ? [this.transcript.nativeNodes, nativeTail] : this.transcript.nodes),
 				dock: () => (this.#native() ? nativeDock : terminalDock),
 				layer: this.overlays.nodes,
+				coverInline: this.transcript.parked,
 			};
 		});
 		this.#terminalSurface = { ...this.surface, main: this.transcript.nodes, dock: terminalDock };
@@ -246,7 +247,7 @@ export class Shell {
 		// Wait out a hand-back in progress; a failed one already rejected its own stop() callers and must not
 		// block the next host. Without one, start the driver in this tick: a reply to its probe can arrive next.
 		if (this.#stopping) {
-			await this.#stopping.catch(() => { });
+			await this.#stopping.catch(() => {});
 			if (generation !== this.#generation) return;
 		}
 		const host = await startHost({
@@ -360,7 +361,7 @@ export class Shell {
 		const handingBack = host ? this.#handBack(host) : this.#stopping;
 		// A start cancelled above may still be starting its host and hands that host back itself; its own failure
 		// belongs to its caller.
-		await Promise.all([handingBack, this.#starting?.catch(() => { })]);
+		await Promise.all([handingBack, this.#starting?.catch(() => {})]);
 	}
 
 	/** Stop `host`, recording the hand-back so the next start waits for the terminal. */

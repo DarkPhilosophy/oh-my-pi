@@ -1165,6 +1165,7 @@ describe("vibe session registry", () => {
 			keepAlive: true,
 			isolated: false,
 			agentIdleTtlMs: 0,
+			maxIdleAgents: 1,
 			reviveSession: null,
 		});
 		await AgentLifecycleManager.global().release("reused", oldRef);
@@ -2033,6 +2034,7 @@ describe("vibe session registry", () => {
 			keepAlive: true,
 			isolated: false,
 			agentIdleTtlMs: 0,
+			maxIdleAgents: 1,
 			reviveSession: null,
 		});
 		expect(AgentRegistry.global().get("persisted-kill")).toBe(terminal);

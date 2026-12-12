@@ -6,7 +6,7 @@ import * as advisorFiles from "../src/advisor";
 import { CombinedAutocompleteProvider } from "../src/autocomplete/autocomplete";
 import { ModelRegistry } from "../src/config/model-registry";
 import { resetSettingsForTest, Settings } from "../src/config/settings";
-import { usageRowBlock } from "../src/modes/controllers/event-blocks";
+import { presentUsageRow } from "../src/modes/controllers/event-blocks";
 import { InteractiveMode } from "../src/modes/interactive-mode";
 import { AgentSession } from "../src/session/agent-session";
 import { SessionManager } from "../src/session/session-manager";
@@ -85,9 +85,7 @@ async function mountCompletedFrames(): Promise<void> {
 	const text = Array.from({ length: 51 }, (_, index) => `BASH_OUT_${index}`).join("\n");
 	bash.updateResult({ content: [{ type: "text", text }], details: { exitCode: 0 } }, false);
 	mountSettled(bash);
-	transcript.settle(
-		transcript.append(() => usageRowBlock({ usage: { input: 11, output: 7, cacheRead: 0, cacheWrite: 0 }, durationMs: 1000 })),
-	);
+	presentUsageRow(mode, { usage: { input: 11, output: 7, cacheRead: 0, cacheWrite: 0 }, durationMs: 1000 });
 	await terminal.waitFor(rows => rows.some(row => row.includes("7.0/s")));
 	expect(terminal.scrollback()).toContain(prior[0]!);
 	Object.defineProperty(session, "isStreaming", { configurable: true, get: () => true });
@@ -111,21 +109,24 @@ function expectCompletedFrames(): void {
 }
 
 describe("command entry preserves completed tool frames", () => {
-	it.each(["/advisor configure", "/adisor configure"])("keeps both completed frames after clearing %s", async command => {
-		await mountCompletedFrames();
-		mode.composer.setAutocomplete(new CombinedAutocompleteProvider([{ name: "advisor" }, { name: "other" }]));
-		expectCompletedFrames();
-		const mark = terminal.memory.output.length;
-		terminal.type("/");
-		await terminal.waitFor(rows => rows.some(row => /│\s+❯ advisor\s+│/u.test(row)), 2000);
-		terminal.type(command.slice(1));
-		await terminal.waitFor(rows => rows.some(row => row.includes(command)), 2000);
-		terminal.press("ctrl+u");
-		await terminal.waitFor(rows => rows.every(row => !row.includes(command)), 2000);
-		expectCompletedFrames();
-		expect(terminal.memory.output.slice(mark).join("")).not.toContain("\x1b[3J");
-		expect(session.prompt).not.toHaveBeenCalled();
-	});
+	it.each(["/advisor configure", "/adisor configure"])(
+		"keeps both completed frames after clearing %s",
+		async command => {
+			await mountCompletedFrames();
+			mode.composer.setAutocomplete(new CombinedAutocompleteProvider([{ name: "advisor" }, { name: "other" }]));
+			expectCompletedFrames();
+			const mark = terminal.memory.output.length;
+			terminal.type("/");
+			await terminal.waitFor(rows => rows.some(row => /│\s+❯ advisor\s+│/u.test(row)), 2000);
+			terminal.type(command.slice(1));
+			await terminal.waitFor(rows => rows.some(row => row.includes(command)), 2000);
+			terminal.press("ctrl+u");
+			await terminal.waitFor(rows => rows.every(row => !row.includes(command)), 2000);
+			expectCompletedFrames();
+			expect(terminal.memory.output.slice(mark).join("")).not.toContain("\x1b[3J");
+			expect(session.prompt).not.toHaveBeenCalled();
+		},
+	);
 
 	it("closes the live advisor overlay without cropping completed frames", async () => {
 		await mountCompletedFrames();
@@ -155,7 +156,10 @@ describe("command entry preserves completed tool frames", () => {
 		call.updateStreamPreview({ generation: 1, streaming: false, files: [{ path, diff }] });
 		await terminal.waitFor(rows => rows.some(row => row.includes("preview_39")));
 		const mark = terminal.memory.output.length;
-		call.updateResult({ content: [{ type: "text", text: "EDIT_ERROR_FIRST\nEDIT_ERROR_SECOND" }], isError: true }, false);
+		call.updateResult(
+			{ content: [{ type: "text", text: "EDIT_ERROR_FIRST\nEDIT_ERROR_SECOND" }], isError: true },
+			false,
+		);
 		transcript.settle(block);
 		await terminal.waitFor(rows => rows.some(row => row.includes("EDIT_ERROR_SECOND")));
 		const rows = terminal.screen();

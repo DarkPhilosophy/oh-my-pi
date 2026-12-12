@@ -258,6 +258,8 @@ class RemoteJobWidgets
 export class RemoteAsyncJobManager
 	extends remoteClass<AsyncJobManagerProtocol>()({
 		atCapacity: "get",
+		freezeProjectJobs: "callSync",
+		thawProjectJobs: "callSync",
 		availableSlots: "get",
 		latestGeneration: "get",
 		retireShellJob: "callSync",
@@ -315,6 +317,10 @@ export class RemoteAsyncJobManager
 
 	onJobSettled(listener: () => void): () => void {
 		return localUnsubscribe(this.#remote.callSync("onJobSettled", listener));
+	}
+
+	onDeliverySettled(listener: () => void): () => void {
+		return localUnsubscribe(this.#remote.callSync("onDeliverySettled", listener));
 	}
 
 	onJobsChanged(listener: () => void, ids?: readonly string[]): () => void {

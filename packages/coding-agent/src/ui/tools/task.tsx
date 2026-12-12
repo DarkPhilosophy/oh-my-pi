@@ -16,7 +16,6 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { ThemeSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
 import { formatDuration, formatNumber, pluralize, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspAgentProps, TspPropNode, TspSpan, TspTone } from "@oh-my-pi/pi-wire";
-import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import { repairDoubleEncodedJsonString } from "../../task/repair-args";
 import {
 	type AgentProgress,
@@ -31,7 +30,7 @@ import { stripGeneratedOutputNotice } from "../../tools/output-meta-format";
 import { AgentThreadNodes } from "../fleet/thread";
 import type { FleetView } from "../fleet/types";
 import { expandKeyLabel } from "../keys/hints";
-import { ErrorText, NoteText } from "./agent-common";
+import { contextStats, ErrorText, NoteText, thinkingToken } from "./agent-common";
 import type { ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contract";
 import { registerToolPresenter } from "./registry";
 import {
@@ -98,34 +97,6 @@ function Assignment(props: { readonly node: TspPropNode | undefined }): JSXNode 
 
 function errorLine(message: string, token = "error"): JSXNode {
 	return <text role="omp.tool.error" spans={[{ s: token, t: message }]} wrap="word" />;
-}
-
-function thinkingToken(level: ConfiguredThinkingLevel | undefined): string | undefined {
-	switch (level) {
-		case "minimal":
-			return "thinkingMinimal";
-		case "low":
-			return "thinkingLow";
-		case "medium":
-			return "thinkingMedium";
-		case "high":
-			return "thinkingHigh";
-		case "xhigh":
-		case "max":
-			return "thinkingXhigh";
-		default:
-			return undefined;
-	}
-}
-
-/** Context fill and its `19K / 200K` label. */
-function contextStats(
-	tokens: number | undefined,
-	window: number | undefined,
-): Pick<NonNullable<TspAgentProps["stats"]>, "context" | "contextLabel"> {
-	if (!tokens || tokens <= 0) return {};
-	if (!window || window <= 0) return { contextLabel: formatNumber(tokens) };
-	return { context: Math.min(1, tokens / window), contextLabel: `${formatNumber(tokens)} / ${formatNumber(window)}` };
 }
 
 interface DescribeState {

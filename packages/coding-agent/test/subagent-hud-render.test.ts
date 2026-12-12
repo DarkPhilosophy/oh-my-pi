@@ -17,7 +17,11 @@ import {
 	settings,
 } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
-import { cfgDisplayPinnedAgents, cfgDisplaySubagentLivePreview, cfgTuiMouse } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import {
+	cfgDisplayPinnedAgents,
+	cfgDisplaySubagentLivePreview,
+	cfgTuiMouse,
+} from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -721,9 +725,14 @@ describe("subagent HUD lines", () => {
 		expect(out).not.toContain("Inline");
 	});
 
-	it("renders nested ids as a breadcrumb and truncates long descriptions to the viewport", () => {
+	it("renders a nested id under its parent and truncates long descriptions to the viewport", () => {
 		const out = render([described("Anna.Bob", `start ${"x".repeat(300)} end`)], 60);
-		expectSameRow(out, "Anna>Bob", "start");
+		const rows = out.split("\n");
+		const parent = rows.findIndex(row => row.includes("Anna"));
+		expect(parent).toBeGreaterThan(-1);
+		expect(rows[parent + 1]).toContain("Bob:");
+		expect(out).not.toContain("Anna>Bob");
+		expectSameRow(out, "Bob", "start");
 		expect(out).not.toContain("end");
 		expectFits(out.split("\n"), 60);
 	});

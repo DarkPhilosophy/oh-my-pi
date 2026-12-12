@@ -7,11 +7,12 @@
  * (registry, tab supervisor, tab workers) applies unchanged.
  * Firefox-family browsers connect directly to an existing WebDriver BiDi endpoint.
  */
+import type { RelayBrowserPreference } from "../settings";
 import { discoverRelayEndpoints } from "./discovery";
 import { parseFlag } from "@oh-my-pi/pi-utils";
 import { DEFAULT_FIREFOX_BIDI_URL, validateFirefoxWebSocketUrl } from "./firefox";
 
-export type RelayBrowser = "chromium" | "firefox";
+export type RelayBrowser = RelayBrowserPreference | "firefox";
 
 /** Browser kind selecting the Chromium extension relay. */
 export interface RelayKind {

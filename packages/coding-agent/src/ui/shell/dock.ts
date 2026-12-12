@@ -4,8 +4,8 @@
  * Both renderers show the same slots in different orders. In a plain
  * terminal everything stacks above the composer, most transient last, so it
  * reads next to the prompt. Tern leads with the HUD pills, keeps queued
- * messages next to the composer, and flows the deferred shell runs and a
- * waiting ask at the transcript's end instead (see {@link NATIVE_TAIL}).
+ * messages next to the composer, and flows the deferred shell runs, running
+ * tangents and a waiting ask at the transcript's end instead (see {@link NATIVE_TAIL}).
  */
 import { type JSXNode, jsx } from "@oh-my-pi/pi-tui";
 import { Slot } from "./views";
@@ -27,12 +27,16 @@ export type DockSlot =
 	| "deferredCommand"
 	/** Judge batches and downloads, right above the working row. */
 	| "progress"
+	/** Native only: running `/tan` tangents' cards, at the transcript's end. */
+	| "tangents"
 	/** The ask waiting for answers, over the working row and the composer. */
 	| "ask"
 	/** Terminal only: warning below the startup card while the daemon is unavailable. */
 	| "daemonStatus"
 	/** Working loader / transient status row. */
 	| "status"
+	/** The main session's background jobs, one live line each, under the working row. */
+	| "jobs"
 	| "attachments"
 	| "editorGap"
 	| "widgetsAbove"
@@ -65,6 +69,7 @@ export const TERMINAL_DOCK: readonly DockSlot[] = [
 	"ask",
 	"daemonStatus",
 	"status",
+	"jobs",
 	"attachments",
 	"editorGap",
 	"widgetsAbove",
@@ -85,6 +90,7 @@ export const NATIVE_DOCK: readonly DockSlot[] = [
 	"progress",
 	"widgetsAbove",
 	"status",
+	"jobs",
 	"tray",
 	"pendingMessages",
 	"composer",
@@ -92,7 +98,7 @@ export const NATIVE_DOCK: readonly DockSlot[] = [
 ];
 
 /** Slots Tern shows at the transcript's end rather than in the dock. */
-export const NATIVE_TAIL: readonly DockSlot[] = ["pendingShell", "ask"];
+export const NATIVE_TAIL: readonly DockSlot[] = ["pendingShell", "tangents", "ask"];
 
 /**
  * Transient panels cover the live transcript without retiring the rows they hide.

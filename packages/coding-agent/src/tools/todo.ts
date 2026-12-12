@@ -432,8 +432,8 @@ const INIT_SHAPE_HINT =
 
 const TODO_FIELDS = new Set(["op", "list", "task", "phase", "items"]);
 
-/** Default phase name for flat `init` and `append` to an empty list. */
-const DEFAULT_INIT_PHASE = "Tasks";
+/** Default phase name for flat `init` and `append` to an empty list; imported foreign plans land in it too. */
+export const DEFAULT_INIT_PHASE = "Tasks";
 
 function initPhases(entry: TodoOpEntryValue, errors: string[]): TodoPhase[] {
 	// Models routinely flatten the single-phase init into `{op:"init", items:[...]}`
@@ -759,7 +759,8 @@ export function markdownToPhases(md: string): { phases: TodoPhase[]; errors: str
 	return { phases, errors };
 }
 
-function formatSummary(phases: TodoPhase[], errors: string[], readOnly = false): string {
+/** The model-facing summary of a todo list (remaining items, then progress); imported foreign plans reuse it. */
+export function formatTodoSummary(phases: TodoPhase[], errors: string[], readOnly = false): string {
 	const tasks = phases.flatMap(phase => phase.tasks);
 	if (tasks.length === 0) {
 		if (errors.length > 0) return `Errors: ${errors.join("; ")}`;
@@ -910,7 +911,7 @@ export class TodoTool implements AgentTool<typeof todoSchema, TodoToolDetails>, 
 		if (failed) details.todoErrors = errors;
 
 		return {
-			content: [{ type: "text", text: formatSummary(effective, errors, readOnly) }],
+			content: [{ type: "text", text: formatTodoSummary(effective, errors, readOnly) }],
 			details,
 			isError: errors.length > 0 ? true : undefined,
 		};

@@ -7,20 +7,29 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type Agent, AgentBusyError, type AgentMessage, agentPauseGate, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessage, ImageContent, Model, ToolResultMessage, Usage, UsageReport } from "@oh-my-pi/pi-ai";
+import type {
+	AssistantMessage,
+	AudioContent,
+	ImageContent,
+	Model,
+	ToolResultMessage,
+	Usage,
+	UsageReport,
+} from "@oh-my-pi/pi-ai";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { execReplace } from "@oh-my-pi/pi-natives";
 import type { AutocompleteProvider, SlashCommand } from "../autocomplete/autocomplete";
 import type { KeyId } from "../config/keybindings/key-id";
 import type { ModelSpeed } from "../config/service-tier";
 
-import type { AsyncJobManagerApi } from "../async/job-manager";
+import type { AsyncJob, AsyncJobManagerApi } from "../async/job-manager";
 import { stopAgentRun } from "../async/job-control";
 import { IrcBus } from "../irc/bus";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { sendOperatorMessage } from "../registry/agent-chat";
 import { collectTrayInput, runsInlineAgent, TrayFeed, TrayMainActivity } from "./tray";
 import { type FleetRow, FleetThreads } from "./fleet-threads";
+import { type TanDispatch, TangentFeed } from "./tangents";
 import { FLEET_SENT_MESSAGE_TYPE, type FleetSentDetails } from "../ui/fleet/types";
 import type { JobWidgetRegistry } from "../job-widgets/types";
 import { type TrackSegment } from "./view-model/chrome/segment-track";
@@ -53,6 +62,7 @@ import {
 	resolveExactModelIdentity,
 } from "../config/model-resolver";
 import type { InputEvent } from "@oh-my-pi/pi-tui/driver/contract";
+import { layoutCell } from "@oh-my-pi/pi-tui/driver/images/fit";
 import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
 import type { PanelLayoutResult } from "@oh-my-pi/pi-tui/right-panel";
 import { isSettingsInitialized, type Settings } from "../config/settings";
@@ -106,6 +116,7 @@ import {
 } from "../eval/judgment-batch-events";
 import { onDownloadActivity } from "../downloads/activity";
 import { autosaveApprovedPlan, planSaveFileName } from "../plan-mode/plan-autosave";
+import { prePlanJournalData, readPrePlanJournalData } from "../plan-mode/journal";
 import { resolvePlanModelTransition } from "../plan-mode/model-transition";
 import planFilenamePrompt from "../prompts/system/plan-filename.md" with { type: "text" };
 import planModeApprovedPrompt from "../prompts/system/plan-mode-approved.md" with { type: "text" };
@@ -131,13 +142,16 @@ import {
 import { type AiuTotals, sessionAiu } from "../session/aiu-billing";
 import { formatScheduledStatus, scheduledStatusRefreshMs } from "../session/scheduled-prompts";
 import type { TranscriptEntryLike } from "../session/transcript/transcript-entry";
-import type { BashExecutionMessage, PythonExecutionMessage } from "../session/transcript/messages";
+import {
+	type BashExecutionMessage,
+	type PythonExecutionMessage,
+	TAN_RESULT_MESSAGE_TYPE,
+} from "../session/transcript/messages";
 import type { CompactMode, ShakeMode } from "../session/compaction";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
 import { HistoryStorage } from "../session/history-storage";
 import { syncTextPrediction, textPredictionBackend } from "../predict/client";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
-import type { ToolCall } from "../ui/transcript/tool-block";
 import { resolveMarkdownLinkHrefs } from "../internal-urls/hyperlink-targets";
 import type { ResolveContext } from "../internal-urls/index";
 import { formatQueuedRichText, stripDraftPrefix } from "./view-model/prompt/queue-input";
@@ -156,8 +170,6 @@ import { buildStaticInlineHint } from "../slash-commands/builtin-completions";
 import { formatCoarseDuration } from "./view-model/chrome/format";
 import { type DictationTarget, MicCursor, type SttCallbacks, STTController, type SttState } from "../stt";
 import type { SpaceHoldHandler } from "../config/keybindings/space-hold";
-
-import { parseConfiguredThinkingLevel } from "../thinking/levels";
 
 import { isMCPToolName } from "../tools/builtin-names";
 import type { LspStartupServerInfo } from "../tools";
@@ -188,6 +200,7 @@ import type { StartupChangelogSelection } from "../utils/changelog";
 import { copyToClipboard, readTextFromClipboard } from "../utils/clipboard";
 import { setCopyChipHandlerReady } from "../utils/copy-chip";
 import { isCopyUrlHandlerRegistered } from "../utils/copy-store";
+import { resolveSessionMediaPath } from "../utils/media-file";
 import type { EventBus } from "../utils/event-bus";
 import { getEditorCommand, openInEditor } from "../utils/external-editor";
 
@@ -242,6 +255,7 @@ import {
 
 import type { VersionUpdate } from "./view-model/prompt/welcome";
 import type { HookSelectorSlider } from "./view-model/overlays/hook-selector";
+import type { RewindOpen } from "./view-model/overlays/rewind-selector";
 import {
 	type PlanReviewAnnotationState,
 	type PlanReviewOverlayChoice,
@@ -283,10 +297,7 @@ import {
 	getRunningSubagentBadgeAgentIds,
 	getRunningSubagentBadgeRegistry,
 } from "./view-model/overlays/running-subagent-badge";
-import {
-	type SessionObserverChangeKind,
-	SessionObserverRegistry,
-} from "../task/session-observer-registry";
+import { type SessionObserverChangeKind, SessionObserverRegistry } from "../task/session-observer-registry";
 import { createSessionTeardown, type SessionTeardown } from "./session-teardown";
 import { sanitizeStatusText } from "./view-model/chrome/shared";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "./skill-command";
@@ -311,11 +322,11 @@ import type {
 	RenderSessionContextOptions,
 	RightInfoProvider,
 	ResumeSessionOptions,
-	ShowStatusOptions,
 	SubmittedUserInput,
 	YieldCompaction,
 } from "./types";
 import type { ConversationPosition } from "./utils/conversation-position";
+import { feedback, type ShowStatusOptions } from "./view-model/chrome/status-notice";
 import { DEFAULT_FIGURE_CELL, type FigureCell, figureMaxRows } from "../ui/transcript/figures/svg";
 import { setImageBlobWriter } from "../ui/transcript/image-links";
 import { followInlineImageLimits } from "../ui/transcript/messages/image";
@@ -342,6 +353,7 @@ import {
 	cfgDisplayShellVisualization,
 	cfgDisplayShowTokenUsage,
 	cfgDisplayShowTurnTime,
+	cfgDisplayStepSummaries,
 	cfgDisplaySubagentLivePreview,
 	cfgDisplayToolActivity,
 	cfgGitChildRepoDiscovery,
@@ -445,10 +457,23 @@ import {
 	cfgCompactionIdleThresholdTokens,
 	cfgCompactionIdleTimeoutSeconds,
 	cfgCompactionMethodOrder,
+	cfgCompactionModelThresholds,
+	cfgCompactionModelThresholdsEnabled,
+	cfgCompactionReserveTokens,
+	cfgCompactionSpotlightTargetTokens,
+	cfgCompactionThresholdPercent,
+	cfgCompactionThresholdTokens,
 } from "../session/context-settings";
-import { followTerminal, getThemeLoadError, onThemeChange, setSymbolPreset, type TerminalThemeFollower } from "../ui/theme/service";
+import {
+	followTerminal,
+	getThemeLoadError,
+	onThemeChange,
+	setSymbolPreset,
+	type TerminalThemeFollower,
+} from "../ui/theme/service";
 import {
 	type Accessor,
+	actionRef,
 	batch,
 	createRoot,
 	effect,
@@ -475,7 +500,7 @@ import type { TurnAct } from "../session/transcript/transcript-actions";
 import type { Composer } from "../ui/composer";
 import type { DialogVim } from "../ui/composer/vim-editor";
 import { enabledMagicKeywords } from "../ui/composer/magic-keywords";
-import { subagentEntries, Tape, type WorkingSpec } from "../ui/dock";
+import { jobLines, sameJobLines, subagentEntries, Tape, type WorkingSpec } from "../ui/dock";
 import { markdownFenceFor } from "@oh-my-pi/pi-utils/template";
 import { showCodexResetFireworks } from "../ui/overlays/panels/codex-reset-fireworks";
 import { ErrorBanner, type ErrorBannerAction } from "../ui/overlays/panels/error-banner";
@@ -518,7 +543,6 @@ import { composerBorderColor } from "./interactive/border-color";
 import { sharedStartupCache } from "./interactive/startup-cache";
 import { type DefaultStatusPrediction, predictDefaultStatus } from "./interactive/status-prediction";
 import type { StatusContext } from "../ui/status/facts";
-import { statusModel } from "../ui/status/facts";
 
 /** Settings with live UI side effects; one coalesced listener applies them so a bulk reload rebuilds once. */
 const cfgLiveUiSettings = combine({
@@ -546,12 +570,18 @@ const cfgLiveUiSettings = combine({
 	"compaction.idleThresholdTokens": cfgCompactionIdleThresholdTokens,
 	"compaction.idleMethodOrder": cfgCompactionIdleMethodOrder,
 	"compaction.idleTimeoutSeconds": cfgCompactionIdleTimeoutSeconds,
+	"compaction.spotlightTargetTokens": cfgCompactionSpotlightTargetTokens,
 	"recap.enabled": cfgRecapEnabled,
 	"recap.idleSeconds": cfgRecapIdleSeconds,
 	"composer.predictions": cfgComposerPredictions,
 	"composer.predictionAlternatives": cfgComposerPredictionAlternatives,
 	"compaction.enabled": cfgCompactionEnabled,
 	"compaction.methodOrder": cfgCompactionMethodOrder,
+	"compaction.thresholdPercent": cfgCompactionThresholdPercent,
+	"compaction.thresholdTokens": cfgCompactionThresholdTokens,
+	"compaction.reserveTokens": cfgCompactionReserveTokens,
+	"compaction.modelThresholds": cfgCompactionModelThresholds,
+	"compaction.modelThresholdsEnabled": cfgCompactionModelThresholdsEnabled,
 	"display.toolActivity": cfgDisplayToolActivity,
 	"display.shellVisualization": cfgDisplayShellVisualization,
 	"terminal.showImages": cfgTerminalShowImages,
@@ -564,6 +594,7 @@ const cfgLiveUiSettings = combine({
 	"display.collapseCompacted": cfgDisplayCollapseCompacted,
 	"display.showTokenUsage": cfgDisplayShowTokenUsage,
 	"display.showTurnTime": cfgDisplayShowTurnTime,
+	"display.stepSummaries": cfgDisplayStepSummaries,
 	"tui.colorfulMarkdown": cfgTuiColorfulMarkdown,
 	"tui.showLinkUrl": cfgTuiShowLinkUrl,
 	"tui.renderMermaid": cfgTuiRenderMermaid,
@@ -1052,10 +1083,36 @@ export class InteractiveMode implements InteractiveModeContext {
 		pills.jobsRunning.set(background.size);
 		pills.jobWidgets.set(this.session.getRunningJobWidgets().filter(entry => background.has(entry.id)));
 		this.statusLine.refreshJobs();
+		this.#syncJobLines();
+	}
+	/** Feed the job lines: the main session's live background jobs that run no agent (an agent's job is its card's). */
+	#syncJobLines(): void {
+		const manager = this.session.asyncJobManager;
+		const jobs: AsyncJob[] = [];
+		for (const entry of this.session.getAsyncJobSnapshot()?.running ?? []) {
+			const job = entry.agentId === undefined ? manager?.getJob(entry.id) : undefined;
+			if (job && !job.foreground) jobs.push(job);
+		}
+		const lines = jobLines(jobs, job => manager?.widgets?.view(job));
+		if (!sameJobLines(this.hud.jobs.lines.peek(), lines)) this.hud.jobs.lines.set(lines);
+	}
+	#jobLinesSyncTimer?: NodeJS.Timeout;
+	/** A job printed, started or ended: redraw the job lines once the burst is over. */
+	#scheduleJobLinesSync(): void {
+		if (this.#jobLinesSyncTimer) return;
+		this.#jobLinesSyncTimer = setTimeout(() => {
+			this.#jobLinesSyncTimer = undefined;
+			this.#syncJobLines();
+		}, SUBAGENT_OBSERVER_UI_COALESCE_MS);
+		this.#jobLinesSyncTimer.unref?.();
 	}
 	#jobWidgetsListener: { registry: JobWidgetRegistry; unsubscribe: () => void } | undefined;
 	#jobSettleListener: { manager: AsyncJobManagerApi; unsubscribe: () => void } | undefined;
-	/** Follow the root job manager's widget registry and settled jobs (the pills, the status line's job count). */
+	#jobLinesListener: { manager: AsyncJobManagerApi; unsubscribe: () => void } | undefined;
+	/**
+	 * Follow the root job manager's widget registry and settled jobs (the pills, the status line's job
+	 * count) and every change to its jobs (the job lines' newest output).
+	 */
 	#syncJobWidgetsListener(): void {
 		const manager = this.session.asyncJobManager;
 		const registry = manager?.widgets;
@@ -1071,6 +1128,12 @@ export class InteractiveMode implements InteractiveModeContext {
 				? { manager, unsubscribe: manager.onJobSettled(() => this.#queueHudPillsSync()) }
 				: undefined;
 		}
+		if (this.#jobLinesListener?.manager !== manager) {
+			this.#jobLinesListener?.unsubscribe();
+			this.#jobLinesListener = manager
+				? { manager, unsubscribe: manager.onJobsChanged(() => this.#scheduleJobLinesSync()) }
+				: undefined;
+		}
 	}
 	#hudPillsSyncQueued = false;
 	#queueHudPillsSync(): void {
@@ -1081,13 +1144,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#syncHudPills();
 			if (this.#trayShown()) this.#scheduleTraySync();
 		});
-	}
-	/** The tool calls of the shown transcript, in order. */
-	*#shownToolCalls(): Iterable<ToolCall> {
-		for (const block of untrack(this.shell.transcript.blocks)) {
-			const entry = this.#presenter.transcriptEntry(block);
-			if (entry?.kind === "tool" && entry.tool.call) yield entry.tool.call;
-		}
 	}
 
 	/**
@@ -1126,9 +1182,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * sends `act=value` in one string.
 	 */
 	#onFleetAction(act: string, value: string | undefined): void {
-		const split = value === undefined ? act.indexOf("=") : -1;
-		const name = split < 0 ? act : act.slice(0, split);
-		const ref = split < 0 ? (value ?? "") : act.slice(split + 1);
+		const { name, ref } = actionRef(act, value);
 		if (!ref) return;
 		switch (name) {
 			case "fleet.thread":
@@ -1184,11 +1238,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#traySyncTimer.unref?.();
 	}
 	#syncTray(): void {
-		this.#tray.refresh();
-		this.#watchTraySessions();
-		const status = this.hud.status;
-		status.traySeat.set(this.#tray.items.length > 0);
-		status.trayCaption.set(this.#working.kind === undefined ? this.#tray.caption() : undefined);
+		batch(() => {
+			this.#tray.refresh();
+			this.#tangents.refresh();
+			this.#watchTraySessions();
+			const status = this.hud.status;
+			status.traySeat.set(this.#tray.items.length > 0);
+			status.trayCaption.set(this.#working.kind === undefined ? this.#tray.caption() : undefined);
+		});
 	}
 	#releaseTray(): void {
 		this.#trayJobsListener?.unsubscribe();
@@ -1328,13 +1385,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#syncTray();
 		this.#tray.act("fleet.tape", "on");
 		return true;
-	}
-
-	/** `/jobs` on a tray host: move the keys into the glance; false elsewhere or with nothing on it. */
-	focusFleet(): boolean {
-		if (!this.#trayShown()) return false;
-		this.#syncTray();
-		return this.hud.tray.focusTray();
 	}
 
 	/** Kill agent `id` from the tray (`tray.kill`), as cancelling its task job from the jobs sheet does. */
@@ -1484,13 +1534,13 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** The open review awaiting an answer; cleared as soon as a local or remote pick settles it. */
 	#pendingPlanReview:
 		| {
-			request: PlanReviewRequestedEvent;
-			remote?: { choice: PlanReviewChoice; feedback?: string };
-			/** Applies a remote tier pick; false for an unknown/disabled tier. Undefined when the slider is hidden. */
-			selectTier?: (role: string, choice: PlanReviewChoice) => boolean;
-			/** A remote Save: writes the plan to its default file name; the review stays open. */
-			save: () => void;
-		}
+				request: PlanReviewRequestedEvent;
+				remote?: { choice: PlanReviewChoice; feedback?: string };
+				/** Applies a remote tier pick; false for an unknown/disabled tier. Undefined when the slider is hidden. */
+				selectTier?: (role: string, choice: PlanReviewChoice) => boolean;
+				/** A remote Save: writes the plan to its default file name; the review stays open. */
+				save: () => void;
+		  }
 		| undefined;
 	/** Review annotations keyed by the resolved plan file path. */
 	#planReviewAnnotationState = new Map<string, PlanReviewAnnotationState>();
@@ -1690,6 +1740,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.lastAssistantUsage = undefined;
 		this.servedModelTracker = new ServedModelTracker();
 		this.pendingTools.clear();
+		this.syncComposerState();
 	}
 	readonly #uiHelpers: UiHelpers;
 	#sttController: STTController | undefined;
@@ -1708,7 +1759,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Feeds the dock tray; idle unless a native host advertises `tray`. */
 	readonly #tray: TrayFeed;
 	/** The fleet's threads in the transcript: unfolded agents and job cards, mention states, receipts. */
-	readonly #fleet: FleetThreads;
+	readonly #fleet: FleetThreads<TranscriptBlock>;
+	/** Running tangents' cards at the transcript's end, and the tangent the composer talks to. */
+	readonly #tangents: TangentFeed;
 	/** Agents being opened for viewing; see `TrayInput.reviving`. */
 	readonly #trayReviving = new Set<string>();
 	readonly #trayMain = new TrayMainActivity(false);
@@ -1737,7 +1790,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	constructor(
 		session: AgentSession,
 		version: string,
-		setToolUIContext: (uiContext: ExtensionUIContext, hasUI: boolean) => void = () => { },
+		setToolUIContext: (uiContext: ExtensionUIContext, hasUI: boolean) => void = () => {},
 		lspServers: LspStartupServerInfo[] | undefined = undefined,
 		mcpManager?: MCPManager,
 		eventBus?: EventBus,
@@ -1864,6 +1917,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			onRenderError: (customType, error) =>
 				logger.warn("Extension message renderer failed", { customType, error: String(error) }),
 			imageLinks: (_message, images) => imageLinksForMessage(images, this.viewSession.sessionManager),
+			audioFile: source => resolveSessionMediaPath(source, this.viewSession.sessionManager),
 			showImages: this.#display.showImages,
 			skillPath: name => this.skillCommands.get(`skill:${name}`)?.filePath,
 			actions: () => true,
@@ -1873,6 +1927,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			onUserAction: (act, prompt) => this.#onPromptAction(act, prompt),
 			get fleet() {
 				return host.#fleet;
+			},
+			get tangents() {
+				return host.#tangents.view;
 			},
 		};
 		this.#presenter = new TranscriptPresenter({
@@ -1946,6 +2003,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		});
 		this.hud.pills.onOpenAgents = () => this.showAgentHub();
 		this.hud.pills.onOpenJobs = () => this.showJobsSheet();
+		this.hud.jobs.onOpen = id => this.showJobsSheet(id);
+		this.hud.jobs.onCancel = id => this.session.cancelAsyncJob(id);
 		this.hud.subagents.onFocus = id => this.#focusSubagentFromClick(id);
 		this.hud.subagents.onToggle = () => this.togglePinnedHudExpanded();
 		this.hud.queue.onEdit = () => this.handleDequeue();
@@ -2022,20 +2081,45 @@ export class InteractiveMode implements InteractiveModeContext {
 		const observers = this.#observerRegistry;
 		this.#fleet = new FleetThreads({
 			items: this.hud.tray.items,
+			fleetJobs: this.hud.tray.jobs,
 			observers: {
 				getSession: id => observers.getSession(id),
 				onChange: listener => observers.onChange(() => listener()),
 			},
 			jobs: () => this.session.asyncJobManager,
-			transcript: () => this.shell.transcript.blocks(),
-			toolCalls: () => this.#shownToolCalls(),
+			transcript: this.shell.transcript.shownBlocks,
+			toolCall: block => {
+				const entry = this.#presenter.transcriptEntry(block);
+				return entry?.kind === "tool" ? entry.tool.call : undefined;
+			},
 			receipts: () => this.drawsFleetReceipts(),
 			record: row => this.#recordFleetRow(row),
 			openableMentions: (refs, canOpenThread) => this.#tray.openableMentions(refs, canOpenThread),
 			act: (act, ref) => this.#tray.act(act, ref),
+			isTangent: id => this.#tangents.knows(id),
 			now: () => Date.now(),
 		});
 		this.#eventBusUnsubscribers.push(() => this.#fleet.dispose());
+		this.#tangents = new TangentFeed(
+			{
+				jobs: () => this.session.asyncJobManager,
+				observers,
+				revive: id => AgentLifecycleManager.global().ensureLive(id),
+				send: (id, text, images, richText) => this.sendToAgent(id, text, images, richText),
+				open: id => void this.focusAgentSession(id),
+				cancelJob: id => this.session.cancelAsyncJob(id),
+				trayAct: (act, id) => this.#tray.act(act, id),
+				record: details =>
+					this.#recordFleetRow({ customType: TAN_RESULT_MESSAGE_TYPE, content: details.work, details }),
+				copy: text =>
+					void copyToClipboard(replaceTabs(text).trim()).then(
+						() => this.showStatus("Copied the tangent's report to clipboard", feedback.receipt),
+						(error: unknown) => this.showError(error instanceof Error ? error.message : String(error)),
+					),
+			},
+			this.hud.tangents,
+		);
+		this.#eventBusUnsubscribers.push(() => this.#tangents.dispose());
 		// A draft that starts with an agent's mention shows (and goes to) that agent.
 		this.composer.setAddressee(id => (this.isAddressable(id) ? this.#fleet.addressee(id) : undefined));
 		this.#effect(() => this.composer.setPlaceholder(this.#composerHint()));
@@ -2043,15 +2127,20 @@ export class InteractiveMode implements InteractiveModeContext {
 		// A `/btw` note or a draft skipping the waiting ask changes the composer's role and chip.
 		this.#effect(() => {
 			this.#btwController.isFocused();
+			this.#tangents.focused();
 			this.#extensionUiController.composerAsk();
-			untrack(() => this.#syncComposerState());
+			untrack(() => this.syncComposerState());
 		});
 		// Idle, the status row keeps the working row's trailer; the status facts follow renames, pins and events.
+		// Also tracks cache-expiry / idle-timeout edges so a pending cold-resume compaction chip appears on time.
 		this.#effect(() => {
 			this.statusLine.facts();
 			const working = this.hud.status.row()?.kind === "working";
 			const trailer = working ? undefined : untrack(() => this.#workingRowTrailer(false));
-			untrack(() => this.hud.status.idleTrailer.set(trailer));
+			untrack(() => {
+				this.hud.status.idleTrailer.set(trailer);
+				this.syncComposerState();
+			});
 		});
 		this.composer.setPredictions({
 			choices: () => this.#eventController.composerPrediction.choices,
@@ -2072,7 +2161,18 @@ export class InteractiveMode implements InteractiveModeContext {
 		const showProviderIcon = signal(cfgComposerProviderIcon.get(this.settings));
 		this.#eventBusUnsubscribers.push(cfgComposerProviderIcon.listen(this.settings, on => showProviderIcon.set(on)));
 		const showUsage = () => void this.handleUsageCommand();
+		let choices: { session: AgentViewSession; model?: Model; levels: readonly string[] } | undefined;
 		this.#frame.setStatusLine(this.statusLine, {
+			effortLevels: () => {
+				// Status facts update every token. Only a new model or viewed session changes the menu.
+				this.statusLine.facts();
+				const session = this.viewSession;
+				const model = session.model;
+				if (choices?.session !== session || choices.model !== model) {
+					choices = { session, model, levels: session.getAvailableEffortSelectors() };
+				}
+				return choices.levels;
+			},
 			actions: {
 				"status.model": () => this.showModelSelector({ temporaryOnly: true }),
 				"status.context": () => void this.handleContextCommand(),
@@ -2084,6 +2184,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				"status.tree": () => void this.showTreeSelector(),
 				"thinking.cycle": () => this.#inputController.cycleThinkingFromComposer(),
 				"thinking.set": value => this.#inputController.setThinkingFromComposer(value),
+				"session.move": dir => void this.handleMoveCommand(dir),
 				"dictation.toggle": () => void this.#toggleComposerDictation(),
 			},
 			rate: () => (showRate() ? this.statusLine.composerRate() : undefined),
@@ -2115,8 +2216,10 @@ export class InteractiveMode implements InteractiveModeContext {
 				if (cwd !== project || next?.model !== prediction?.model) {
 					const cached = cache.read(cwd).status?.facts;
 					freshContext =
-						next && cached?.model?.id === next.model.id && cached.model.provider === next.model.provider &&
-							cached.context.window === (next.model.contextWindow ?? 0)
+						next &&
+						cached?.model?.id === next.model.id &&
+						cached.model.provider === next.model.provider &&
+						cached.context.window === (next.model.contextWindow ?? 0)
 							? cached.context
 							: undefined;
 				}
@@ -2162,7 +2265,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#frameSource(): StreamFrameSource {
 		return {
 			size: () => untrack(this.shell.size),
-			onFrame: listener => this.shell.host?.onFrame(listener) ?? (() => { }),
+			onFrame: listener => this.shell.host?.onFrame(listener) ?? (() => {}),
 			current: () => this.#lastFrame,
 		};
 	}
@@ -2221,7 +2324,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		host.driver.images.setBudget(cfgTuiMaxInlineImages.get(this.settings));
 		const updateFigureCell = (): void => {
 			const caps = host.driver.capabilities;
-			const next = caps.images ? (caps.cell ?? DEFAULT_FIGURE_CELL) : undefined;
+			const next = caps.images ? layoutCell(caps.cell ?? DEFAULT_FIGURE_CELL, caps.cellAspect) : undefined;
 			const current = this.#display.figureCell.peek();
 			if (current?.w !== next?.w || current?.h !== next?.h) this.#display.figureCell.set(next);
 		};
@@ -2262,6 +2365,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#effect(() => {
 			this.#trayShown();
 			untrack(() => this.#syncTrayHost());
+		});
+		// A Tern that predates the job lines (or has such a window attached) leaves `jobs` out of its features.
+		this.#effect(() => {
+			this.hud.jobs.hosted.set(!this.shell.native() || this.shell.host?.feature("jobs") === true);
 		});
 		// Tern reads and shows this session's checkout itself: nothing to read here while it does.
 		this.#effect(() => {
@@ -2331,7 +2438,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		switch (act) {
 			case "copy-message":
 				void this.#inputController.copyRichText(prompt.richText, prompt.images).then(
-					() => this.showStatus("Copied to clipboard"),
+					() => this.showStatus("Copied to clipboard", feedback.receipt),
 					(error: unknown) => this.showWarning(`Copy failed: ${errorMessage(error)}`),
 				);
 				return;
@@ -2360,7 +2467,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.invalidatePendingFocus();
 			return;
 		}
-		this.focusAgentSession(id).catch((error: unknown) => this.showStatus(errorMessage(error)));
+		this.focusAgentSession(id).catch((error: unknown) => this.showWarning(errorMessage(error)));
 	}
 
 	#handleJudgmentBatchProgress(progress: JudgmentBatchProgress): void {
@@ -2412,11 +2519,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			connectedServers: named("connected"),
 			failedServers: entries.flatMap(([, value]) => (typeof value === "object" ? [value] : [])),
 		});
-		// A toast per change is noise on Tern, so it stays in the transcript; keyed to update in place.
 		if (message) {
-			this.showStatus(message, { toast: false, key: "mcp-status" });
+			this.showStatus(message, { key: "mcp-status" });
 		} else if (this.#uiHelpers.clearKeyedStatus("mcp-status") === "retired") {
-			this.showStatus("MCP connections cancelled.", { toast: false, key: "mcp-status" });
+			this.showStatus("MCP connections cancelled.", { kind: "state", key: "mcp-status" });
 		}
 	}
 	setDaemonSnapshot(snapshot: DaemonConnectionSnapshot): void {
@@ -2612,7 +2718,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			setProgramStatusEnabled(cfgTerminalProgramStatus.get(this.settings));
 			this.#probeProgramStatus();
 			initProgramResume({
-				sessionFile: () => (this.sessionManager.isSessionOnDisk() ? this.sessionManager.getSessionFile() : undefined),
+				sessionFile: () =>
+					this.sessionManager.isSessionOnDisk() ? this.sessionManager.getSessionFile() : undefined,
 				cwd: () => this.sessionManager.getCwd(),
 			});
 			setTerminalSessionSource({
@@ -2711,8 +2818,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			await this.#quiesceVibeForSessionSwitch();
 		});
 		this.session.setSessionSwitchReconciler?.(() => this.#reconcileModeFromSession({ preserveActiveGoal: true }));
-		await logger.time("InteractiveMode.init:reconcileMode", () => this.#reconcileModeFromSession());
-		this.#modesRestored = true;
+		{
+			// Readiness precedes the restored modes' broadcast: a `mode_changed` handler may act on them.
+			using _hold = this.#holdModeChanges();
+			await logger.time("InteractiveMode.init:reconcileMode", () => this.#reconcileModeFromSession());
+			this.#modesRestored = true;
+		}
 
 		// Brand-new sessions (no context, no explicit mode) may start in plan mode. Not part of the switch
 		// reconciler: plan-approval handoffs and loop resets must never be dragged back into plan mode.
@@ -2743,6 +2854,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#jobWidgetsListener = undefined;
 			this.#jobSettleListener?.unsubscribe();
 			this.#jobSettleListener = undefined;
+			this.#jobLinesListener?.unsubscribe();
+			this.#jobLinesListener = undefined;
+			clearTimeout(this.#jobLinesSyncTimer);
+			this.#jobLinesSyncTimer = undefined;
 		});
 
 		this.#eventBusUnsubscribers.push(this.#runScheduledPrompts());
@@ -2800,7 +2915,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// These toggles rebuild the system prompt without an event: repaint the context figure behind the rebuild.
 		const repaintAfterPromptRebuild = (): void =>
 			queueMicrotask(() => {
-				void this.session.runToolRegistryMutation(async () => { }).then(() => this.statusLine.refresh());
+				void this.session.runToolRegistryMutation(async () => {}).then(() => this.statusLine.refresh());
 			});
 		for (const cfg of [cfgComputerEnabled, cfgRatchetEnabled, cfgArchiveEnabled, cfgCommitEnabled]) {
 			this.#eventBusUnsubscribers.push(cfg.listen(this.settings, repaintAfterPromptRebuild));
@@ -2817,6 +2932,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#idleMaintenanceActivity.ready = true;
 		if (!options.suppressWelcomeIntro) this.playWelcomeIntro();
 		this.syncIdleMaintenanceView();
+		this.syncComposerState();
 		this.#scheduleStartupBackground(options.startupBackgroundWork);
 	}
 
@@ -2904,7 +3020,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Builtin, extension, custom, and `/skill:<name>` commands derived from live session state. */
 	#buildPendingSlashCommands(): SlashCommand[] {
 		this.#slashIconPreset = currentTheme().symbols.preset;
-		const builtinCommands: SlashCommand[] = buildTuiBuiltinSlashCommands({ ctx: this }).map(cmd => ({
+		const builtinCommands: SlashCommand[] = buildTuiBuiltinSlashCommands(
+			{ ctx: this },
+			(name, argument) => void this.#inputController.runInlineBuiltin(name, argument),
+		).map(cmd => ({
 			...cmd,
 			...slashIconFields(cmd.icon ?? "action"),
 		}));
@@ -3048,7 +3167,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				try {
 					setProjectDir(actual);
 					await rescope(actual, true);
-				} catch { }
+				} catch {}
 				this.showError(
 					`Failed to switch to ${newCwd} (${errorMessage(error)}), and restoring the previous workspace failed: ${errorMessage(restoreError)}`,
 				);
@@ -3156,13 +3275,16 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	disableGoalMode(message = "Goal mode disabled."): void {
+	disableGoalMode(message?: string): void {
 		const was = this.goalModeEnabled;
 		this.goalModeEnabled = false;
 		this.goalModePaused = false;
 		this.cancelGoalContinuation();
 		this.#updateGoalModeStatus();
-		if (was) this.showStatus(message);
+		if (was) {
+			if (message) this.showStatus(message);
+			else this.showStatus("Goal mode disabled.", feedback.state);
+		}
 	}
 
 	/** Loop iterations and goal continuations hold off; an open (even paused) run counts, its `agent_end` re-arms them. */
@@ -3291,16 +3413,16 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.statusLine.setModes({
 			loop: this.loopModeEnabled
 				? {
-					state,
-					...(this.loopLimit ? { limit: this.loopLimit } : {}),
-					...(this.loopCondition ? { condition: this.loopCondition } : {}),
-				}
+						state,
+						...(this.loopLimit ? { limit: this.loopLimit } : {}),
+						...(this.loopCondition ? { condition: this.loopCondition } : {}),
+					}
 				: undefined,
 		});
 		this.#notifyModeChanged();
 	}
 
-	disableLoopMode(message = "Loop mode disabled."): void {
+	disableLoopMode(message?: string): void {
 		const wasEnabled = this.loopModeEnabled;
 		this.loopModeEnabled = false;
 		this.loopModePaused = false;
@@ -3310,7 +3432,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#cancelLoopAutoSubmit();
 		this.#abortLoopCondition();
 		this.#syncLoopModeStatus();
-		if (wasEnabled) this.showStatus(message);
+		if (wasEnabled) {
+			if (message) this.showStatus(message);
+			else this.showStatus("Loop mode disabled.", feedback.state);
+		}
 	}
 
 	setLoopPrompt(prompt: string): void {
@@ -3374,6 +3499,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const tail = hasPrompt ? "Repeating it after each turn." : "Your next prompt will repeat after each turn.";
 		this.showStatus(
 			`Loop mode enabled.${limitSuffix}${remainingSuffix}${conditionSuffix} ${tail} ${actionKey("app.interrupt", this.keybindings)} suspends the ongoing loop; /loop again to disable.`,
+			feedback.state,
 		);
 	}
 
@@ -3389,10 +3515,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			goal:
 				goalActive || this.goalModePaused
 					? {
-						status: goalActive ? "active" : "paused",
-						objective: goalState?.goal.objective,
-						tokenBudget: goalState?.goal.tokenBudget,
-					}
+							status: goalActive ? "active" : "paused",
+							objective: goalState?.goal.objective,
+							tokenBudget: goalState?.goal.tokenBudget,
+						}
 					: { status: "inactive" },
 			loop: { status: !this.loopModeEnabled ? "inactive" : this.loopModePaused ? "paused" : "active" },
 		};
@@ -3673,6 +3799,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			richText?: readonly RichTextPart[];
 			images?: ImageContent[];
 			imageLinks?: (string | undefined)[];
+			audios?: AudioContent[];
 			customType?: string;
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";
@@ -3686,6 +3813,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			richText: input.richText,
 			images: input.images,
 			imageLinks: input.imageLinks,
+			audios: input.audios,
 			customType: input.customType,
 			display: input.display,
 			streamingBehavior: input.streamingBehavior,
@@ -3747,6 +3875,46 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		this.updateEditorBorderColor();
 		return true;
+	}
+
+	/**
+	 * Esc on a turn whose model has not answered yet — no text, reasoning, or tool call:
+	 * withdraw it like a cancelled submission so its prompt returns to the editor. False once
+	 * any output exists, leaving the press to stop the turn the ordinary way.
+	 */
+	restoreUnstartedTurn(beforeAbort?: () => void): boolean {
+		if (this.focusedAgentId || this.collabGuest) return false;
+		if (!this.session.isStreaming || this.#turnProducedOutput()) return false;
+		beforeAbort?.();
+		void this.#selectorController.restoreUnstartedTurn();
+		return true;
+	}
+
+	/** Whether the running turn emitted any assistant content yet: text, reasoning, a tool call, an image. */
+	#turnProducedOutput(): boolean {
+		const hasOutput = (message: AgentMessage | null): boolean =>
+			message?.role === "assistant" &&
+			message.content.some(block => {
+				switch (block.type) {
+					case "text":
+						return block.text.trim().length > 0;
+					case "thinking":
+						return block.thinking.trim().length > 0;
+					case "fallback":
+						return false;
+					default:
+						return true;
+				}
+			});
+		const state = this.session.state;
+		if (hasOutput(state.streamMessage)) return true;
+		for (let i = state.messages.length - 1; i >= 0; i--) {
+			const message = state.messages[i]!;
+			if (message.role === "assistant") return hasOutput(message);
+			if (message.role === "toolResult") return true;
+			if (message.role === "user") return false;
+		}
+		return false;
 	}
 
 	/** Hand a prompt the session dropped before dispatch (never persisted) back to the editor. */
@@ -3884,6 +4052,23 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (any("compaction.enabled", "compaction.methodOrder")) {
 			this.statusLine.setAutoCompactEnabled(this.session.autoCompactionEnabled);
 		}
+		if (
+			any(
+				"compaction.idleEnabled",
+				"compaction.idleThresholdTokens",
+				"compaction.idleMethodOrder",
+				"compaction.spotlightTargetTokens",
+				// The model's own trigger lowers the idle threshold for a pending switch.
+				"compaction.enabled",
+				"compaction.thresholdPercent",
+				"compaction.thresholdTokens",
+				"compaction.reserveTokens",
+				"compaction.modelThresholds",
+				"compaction.modelThresholdsEnabled",
+			)
+		) {
+			this.syncComposerState();
+		}
 
 		// Field comparisons skip effects the keybinding toggles already applied. The blocks read
 		// these flags reactively; rows already in scrollback change only with a replay.
@@ -3925,6 +4110,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				"display.collapseCompacted",
 				"display.showTokenUsage",
 				"display.showTurnTime",
+				"display.stepSummaries",
 			)
 		) {
 			rebuildChat = true;
@@ -4165,14 +4351,16 @@ export class InteractiveMode implements InteractiveModeContext {
 		});
 		// A focused subagent's view fades the outline so the borrowed session reads as such.
 		this.composer.setBorderColor(color, this.focusedAgentId !== undefined);
-		this.#syncComposerState();
+		this.syncComposerState();
 	}
 
-	/** The composer's mode: running, shell/`/btw` draft, subagent view, skipping the ask above. */
-	#syncComposerState(): void {
+	/** Refresh the composer's mode chips and pending cold-resume/model-switch compaction indicator. */
+	syncComposerState(): void {
 		this.#composerHintRevision.set(this.#composerHintRevision.peek() + 1);
 		const draft = untrack(this.composer.text).trimStart();
 		const viewing = this.#focusController.viewingLineage();
+		const tangent = untrack(this.#tangents.focused);
+		const pendingCompaction = this.viewSession.getPendingColdCompaction?.();
 		this.composer.setState({
 			running: this.#working.kind !== undefined || this.session.isStreaming,
 			...(this.isBashMode
@@ -4183,8 +4371,20 @@ export class InteractiveMode implements InteractiveModeContext {
 						? { shell: { kind: "btw", excluded: false } }
 						: {}),
 			...(untrack(() => this.isBtwFocused) ? { btw: true } : {}),
+			...(tangent !== undefined ? { tangent } : {}),
 			...(viewing ? { viewing } : {}),
 			...(untrack(() => this.#extensionUiController.composerAsk()) === "skip" ? { skipsAsk: true } : {}),
+			...(pendingCompaction
+				? {
+						pendingCompaction: {
+							method: pendingCompaction.method,
+							reason: pendingCompaction.reason,
+							...(pendingCompaction.targetTokens !== undefined
+								? { targetTokens: pendingCompaction.targetTokens }
+								: {}),
+						},
+					}
+				: {}),
 		});
 	}
 
@@ -4256,6 +4456,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	#nativeComposerPlaceholder(): TspText | undefined {
 		this.#composerHintRevision();
 		if (this.isBtwFocused) return "Ask about this…";
+		const tangent = this.#tangents.focused();
+		if (tangent !== undefined) return `Message ${tangent}`;
 		if (this.#extensionUiController.composerAsk()) return NATIVE_ASK_PLACEHOLDER;
 		const agent = this.focusedAgentId;
 		if (agent !== undefined) return `Message ${agent}`;
@@ -4264,6 +4466,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	rebuildChatFromMessages(options: { sessionContext?: SessionContext } = {}): void {
+		this.#uiHelpers.discardParkedView();
 		// Replay committed messages above the live reply and pending calls, without recreating their blocks.
 		const transcript = this.shell.transcript;
 		const original = transcript.blocks();
@@ -4864,27 +5067,20 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		if (sessionContext.mode === "plan") {
 			const planFilePath = sessionContext.modeData?.planFilePath as string | undefined;
-			const prePlanModelIdentity = sessionContext.modeData?.prePlanModelIdentity;
-			const previousModel =
-				typeof prePlanModelIdentity === "string"
-					? resolveExactModelIdentity(prePlanModelIdentity, this.session.modelRegistry)
-					: undefined;
-			const prePlanThinkingLevel = parseConfiguredThinkingLevel(
-				typeof sessionContext.modeData?.prePlanThinkingLevel === "string"
-					? sessionContext.modeData.prePlanThinkingLevel
-					: undefined,
-			);
+			const prePlan = readPrePlanJournalData(sessionContext.modeData);
+			const previousModel = prePlan
+				? resolveExactModelIdentity(prePlan.identity, this.session.modelRegistry)
+				: undefined;
 			await this.#enterPlanMode({
 				planFilePath,
 				preserveRestoredModel: true,
-				previousModelState:
-					typeof prePlanModelIdentity === "string"
-						? {
+				previousModelState: prePlan
+					? {
 							...(previousModel ? { model: previousModel } : {}),
-							identity: prePlanModelIdentity,
-							thinkingLevel: prePlanThinkingLevel,
+							identity: prePlan.identity,
+							thinkingLevel: prePlan.thinkingLevel,
 						}
-						: undefined,
+					: undefined,
 			});
 		}
 	}
@@ -4956,7 +5152,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!options?.preserveRestoredModel) await this.#applyPlanModeModel();
 		this.#updatePlanModeStatus();
 		this.sessionManager.appendModeChange("plan", this.#planModeJournalData(planFilePath));
-		this.showStatus(`Plan mode enabled. Plan file: ${planFilePath}`);
+		this.showStatus(`Plan mode enabled. Plan file: ${planFilePath}`, feedback.state);
 	}
 
 	#planModeJournalData(planFilePath: string): Record<string, unknown> {
@@ -4965,12 +5161,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			previous?.identity ?? (previous?.model ? formatModelStringWithRouting(previous.model) : undefined);
 		return {
 			planFilePath,
-			...(identity
-				? {
-					prePlanModelIdentity: identity,
-					...(previous?.thinkingLevel !== undefined ? { prePlanThinkingLevel: previous.thinkingLevel } : {}),
-				}
-				: {}),
+			...prePlanJournalData(identity ? { identity, thinkingLevel: previous?.thinkingLevel } : undefined),
 		};
 	}
 
@@ -4988,21 +5179,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		} else {
 			await this.session.setModelTemporary(prev.model, prev.thinkingLevel);
 		}
-	}
-
-	/**
-	 * Idempotent post-compaction model transition for the plan-approval compact path (the deferred state is
-	 * consumed once). A failed compaction stays on the plan model: the context is intact.
-	 */
-	async #applyDeferredPlanModelTransition(
-		outcome: CompactionOutcome | undefined,
-		executionModel: ResolvedRoleModel | undefined,
-	): Promise<void> {
-		const deferredPrev = this.#planModePreviousModelState;
-		if (deferredPrev === undefined || outcome === "failed") return;
-		this.#planModePreviousModelState = undefined;
-		if (executionModel) await this.#applyPlanExecutionModel(executionModel);
-		else await this.#restorePlanPreviousModel(deferredPrev);
 	}
 
 	async #restorePrePlanToolPresentation(): Promise<void> {
@@ -5023,7 +5199,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		} else {
 			await this.#tearDownPlanMode();
 		}
-		this.showStatus("Plan mode disabled.");
+		this.showStatus("Plan mode disabled.", feedback.state);
 	}
 
 	async #tearDownPlanMode(approval?: { deferModelRestore: boolean }): Promise<void> {
@@ -5104,9 +5280,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			state = options.resume
 				? await this.session.goalRuntime.resumeGoal()
 				: await this.session.goalRuntime.createGoal({
-					objective: options.objective ?? "",
-					tokenBudget: options.tokenBudget,
-				});
+						objective: options.objective ?? "",
+						tokenBudget: options.tokenBudget,
+					});
 			await this.session.setActiveToolsByName(goalTools);
 		} catch (error) {
 			this.#goalToolAddedByMode = ownedGoalTool;
@@ -5125,7 +5301,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#resetGoalContinuationSuppression();
 		this.#updateGoalModeStatus();
 		if (this.session.isStreaming) await this.session.sendGoalModeContext({ deliverAs: "steer" });
-		if (!options.silent) this.showStatus(options.resume ? "Goal mode resumed." : "Goal mode enabled.");
+		if (!options.silent)
+			this.showStatus(options.resume ? "Goal mode resumed." : "Goal mode enabled.", feedback.state);
 	}
 
 	/** Undo only goal mode's own tool change; tools registered or enabled after entry stay live. */
@@ -5158,9 +5335,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		this.#resetGoalMode(options?.paused ?? false);
 		if (options?.silent) return;
-		if (options?.reason === "completed") this.showStatus("Goal mode completed.");
-		else if (options?.reason === "dropped") this.showStatus("Goal dropped.");
-		else this.showStatus(options?.paused ? "Goal mode paused." : "Goal mode disabled.");
+		if (options?.reason === "completed") this.showStatus("Goal mode completed.", feedback.receipt);
+		else if (options?.reason === "dropped") this.showStatus("Goal dropped.", feedback.state);
+		else this.showStatus(options?.paused ? "Goal mode paused." : "Goal mode disabled.", feedback.state);
 	}
 
 	/** Leave goal mode (optionally paused): continuation state cleared, status refreshed. */
@@ -5463,7 +5640,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	async #copyPlanToClipboard(content: string): Promise<void> {
 		try {
 			await copyToClipboard(content);
-			this.showStatus("Copied plan to clipboard");
+			this.showStatus("Copied plan to clipboard", feedback.receipt);
 		} catch (error) {
 			this.showWarning(`Failed to copy plan to clipboard: ${errorMessage(error)}`);
 		}
@@ -5525,7 +5702,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		const message = `Saved plan to ${shortenPath(destination)}`;
 		if (review && this.#planReview === review && !this.shell.native()) review.setSaveNotice(message);
-		this.showStatus(message);
+		this.showStatus(message, feedback.receipt);
 	}
 
 	async #openPlanInExternalEditor(planFilePath: string): Promise<void> {
@@ -5558,7 +5735,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			if (result !== null) {
 				await Bun.write(resolvedPath, result);
 				this.#planReview?.setPlanContent(result);
-				this.showStatus("Plan updated in external editor.");
+				this.showStatus("Plan updated in external editor.", feedback.state);
 			}
 		} catch (error) {
 			this.showWarning(`Failed to open external editor: ${errorMessage(error)}`);
@@ -5616,6 +5793,18 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Silence the abort the compaction transition raises; the `finally` clears the flag on every outcome.
 		if (options.compactBeforeExecute) this.session.markPlanInternalAbortPending();
 		let compactOutcome: CompactionOutcome | undefined;
+		// One-shot post-compaction model transition: the picked tier, else the deferred pre-plan restore. A failed
+		// compaction stays on the plan model (the context is intact). The tier applies even when plan mode
+		// recorded no pre-plan model, e.g. without a plan role (#22392).
+		let modelTransitioned = false;
+		const transitionModel = async (outcome: CompactionOutcome | undefined): Promise<void> => {
+			if (modelTransitioned || outcome === "failed") return;
+			modelTransitioned = true;
+			const deferredPrev = this.#planModePreviousModelState;
+			this.#planModePreviousModelState = undefined;
+			if (options.executionModel) await this.#applyPlanExecutionModel(options.executionModel);
+			else if (deferredPrev) await this.#restorePlanPreviousModel(deferredPrev);
+		};
 		try {
 			await this.#tearDownPlanMode({ deferModelRestore: options.compactBeforeExecute === true });
 
@@ -5637,12 +5826,10 @@ export class InteractiveMode implements InteractiveModeContext {
 				// `internalGuidance`, not `customInstructions`, which extensions read as user focus (#4359).
 				const readerModel =
 					options.executionModel?.model ?? this.#planModePreviousModelState?.model ?? this.session.model;
-				compactOutcome = await this.handleCompactCommand(
-					undefined,
-					undefined,
-					outcome => this.#applyDeferredPlanModelTransition(outcome, options.executionModel),
-					{ internalGuidance: compactionPrompt, readerModel },
-				);
+				compactOutcome = await this.handleCompactCommand(undefined, undefined, transitionModel, {
+					internalGuidance: compactionPrompt,
+					readerModel,
+				});
 			}
 		} finally {
 			this.session.clearPlanInternalAbortPending();
@@ -5668,7 +5855,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			});
 			if (autosaved) {
 				const displayPath = truncateToWidth(replaceTabs(shortenPath(autosaved)), TRUNCATE_LENGTHS.CONTENT);
-				this.showStatus(`Saved plan to ${displayPath}.`);
+				this.showStatus(`Saved plan to ${displayPath}.`, feedback.receipt);
 			}
 		} catch (error) {
 			const detail = truncateToWidth(
@@ -5685,7 +5872,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Idempotent re-run of the compact path's before-flush transition (covers compaction never running); a
 		// cancelled compaction still leaves the plan model, only the approval stands.
 		if (options.compactBeforeExecute) {
-			await this.#applyDeferredPlanModelTransition(compactOutcome, options.executionModel);
+			await transitionModel(compactOutcome);
 		} else {
 			await this.#applyPlanExecutionModel(options.executionModel);
 		}
@@ -5840,7 +6027,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				}
 			})();
 			// Never reject: a failed skill must not break the chain for later ones.
-			this.#vibeSkillTail = mine.catch(() => { });
+			this.#vibeSkillTail = mine.catch(() => {});
 			await mine;
 			return true;
 		}
@@ -5906,6 +6093,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			if (options?.persistModeChange !== false) this.sessionManager.appendModeChange("vibe", { previousTools });
 			this.showStatus(
 				"Vibe mode enabled. You direct fast/good worker sessions; toolset is read + optional parent Todo + vibe tools.",
+				feedback.state,
 			);
 		})();
 		this.#vibeModeEntry = entry;
@@ -5935,6 +6123,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			killed > 0
 				? `Vibe mode disabled. Killed ${killed} worker session${killed === 1 ? "" : "s"}.`
 				: "Vibe mode disabled.",
+			killed > 0 ? feedback.hint : feedback.state,
 		);
 	}
 
@@ -6148,7 +6337,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			return;
 		}
 		await this.#enterGoalMode({ resume: true, silent: true });
-		this.showStatus("Goal mode resumed.");
+		this.showStatus("Goal mode resumed.", feedback.state);
 		this.#scheduleGoalContinuation();
 	}
 
@@ -6315,19 +6504,20 @@ export class InteractiveMode implements InteractiveModeContext {
 		const slider: HookSelectorSlider | undefined =
 			cycle && cycle.models.length > 1
 				? {
-					caption: "continue with",
-					index: startTierIndex,
-					segments: cycle.models.map(entry => ({
-						label: entry.role,
-						detail: entry.model.name || entry.model.id,
-					})),
-					onChange: index => {
-						selectedTierIndex = index;
-						const next = choicesAt(index);
-						request.options = next.options;
-						this.#planReview?.setChoices(next.choices);
-					},
-				}
+						caption: "continue with",
+						index: startTierIndex,
+						segments: cycle.models.map(entry => ({
+							label: entry.role,
+							detail: entry.model.name || entry.model.id,
+						})),
+						onChange: index => {
+							selectedTierIndex = index;
+							const next = choicesAt(index);
+							request.options = next.options;
+							this.#planReview?.setChoices(next.choices);
+							refreshGuestReview();
+						},
+					}
 				: undefined;
 		// Keep-context follows the executing model: the selected tier, else the pre-plan model. Reported options
 		// keep Refine (an extension brings its own feedback).
@@ -6357,6 +6547,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const helpText = `${actionKey("tui.select.cancel", this.keybindings)} cancel`;
 		// In-overlay edits (mirrored to disk) and the annotation feedback Refine re-prompts with.
 		let editedContent: string | undefined;
+		let editWrite: Promise<number> | undefined;
 		let feedback = "";
 		const annotationStateKey = this.#resolvePlanFilePath(planFilePath);
 
@@ -6371,11 +6562,11 @@ export class InteractiveMode implements InteractiveModeContext {
 			options: initialChoices.options,
 			tiers: slider
 				? cycle!.models.map(entry => ({
-					role: entry.role,
-					provider: entry.model.provider,
-					model: entry.model.id,
-					...(entry.explicitThinkingLevel && entry.thinkingLevel ? { thinkingLevel: entry.thinkingLevel } : {}),
-				}))
+						role: entry.role,
+						provider: entry.model.provider,
+						model: entry.model.id,
+						...(entry.explicitThinkingLevel && entry.thinkingLevel ? { thinkingLevel: entry.thinkingLevel } : {}),
+					}))
 				: undefined,
 		};
 		const reviewId = request.reviewId;
@@ -6398,15 +6589,85 @@ export class InteractiveMode implements InteractiveModeContext {
 			// The slider's onChange for remote answers; undefined when hidden (a lone tier is no selection).
 			selectTier: slider
 				? (role, choice) => {
-					const index = cycle!.models.findIndex(entry => entry.role === role);
-					if (index < 0 || choicesAt(index).options.find(option => option.id === choice)?.disabled)
-						return false;
-					this.#planReview?.setSliderIndex(index);
-					return true;
-				}
+						const index = cycle!.models.findIndex(entry => entry.role === role);
+						if (index < 0 || choicesAt(index).options.find(option => option.id === choice)?.disabled)
+							return false;
+						this.#planReview?.setSliderIndex(index);
+						return true;
+					}
 				: undefined,
 		};
 		const pending = this.#pendingPlanReview;
+		// Bind the mirror to this room and review, not a successor. Replacing its request ID on an
+		// edit or tier change prevents a guest approving a plan or set of choices it hasn't seen.
+		const host = this.collabHost;
+		let guestReview: AbortController | undefined;
+		let guestApprovedContent: string | undefined;
+		const refreshGuestReview = (): void => {
+			guestReview?.abort();
+			const model = this.#planReview;
+			if (!host || !model || this.#pendingPlanReview !== pending || this.#planReviewOwner !== pending) return;
+			guestReview = new AbortController();
+			const { signal } = guestReview;
+			const entries = model
+				.entries()
+				.filter(entry => entry.kind !== "approve" || entry.choice.disabled === undefined);
+			const choices = entries.map(entry => {
+				const { label, meta } = model.entryLabel(entry);
+				return { label, description: entry.kind === "approve" ? (entry.choice.detail ?? meta) : undefined };
+			});
+			const tier = slider?.segments[selectedTierIndex];
+			const heading = tier ? `${details.title} (${tier.label}: ${tier.detail})` : details.title;
+			const body = editedContent === undefined ? model.source() : model.content();
+			const result = host.requestGuestUi(
+				{
+					kind: "select",
+					title: `Review plan: ${heading}\n\n${body}${feedback ? `\n\n${feedback}` : ""}`,
+					options: choices,
+					approval: true,
+				},
+				signal,
+				{ retainOnReconnect: true },
+			);
+			const current = (): boolean => !signal.aborted && this.#pendingPlanReview === pending;
+			void result?.then(async answer => {
+				if (!current() || answer.kind === "unavailable") return;
+				if (answer.value === undefined) {
+					this.#hidePlanReview(pending);
+					return;
+				}
+				const entry = entries[choices.findIndex(choice => choice.label === answer.value)];
+				if (entry?.kind === "save") pending.save();
+				else if (entry?.kind === "approve") {
+					// Read after the overlay's write, and pin these bytes: finalization must
+					// not re-read a different revision after the guest's pick settles.
+					let latest: string | null;
+					try {
+						if (editWrite) await editWrite;
+						latest = await this.#readPlanFile(planFilePath);
+						if (!latest) throw new Error(`Plan file empty or missing at ${planFilePath}`);
+					} catch (error) {
+						if (current()) {
+							this.showError(`Failed to read plan: ${errorMessage(error)}`);
+							this.#hidePlanReview(pending);
+						}
+						return;
+					}
+					if (!current()) return;
+					if (latest !== body) {
+						editedContent = undefined;
+						model.setPlanContent(latest);
+						return; // setPlanContent refreshes the mirror along with the annotations.
+					}
+					if (model.selectOption(entry.choice.id)) {
+						guestApprovedContent = body;
+						return;
+					}
+				} else if (entry && model.selectOption(entry.id)) return;
+				// Save doesn't settle a review. An unknown answer doesn't select a default, either.
+				refreshGuestReview();
+			});
+		};
 		const extensionRunner = this.session.extensionRunner;
 		// `plan_review_resolved` reports the overlay closing (not the pick), after `plan_review_requested` was delivered.
 		const requestDelivered = Promise.withResolvers<void>();
@@ -6421,9 +6682,12 @@ export class InteractiveMode implements InteractiveModeContext {
 				onExternalEditor: () => void this.#openPlanInExternalEditor(planFilePath),
 				onPlanEdited: content => {
 					editedContent = content;
-					void Bun.write(this.#resolvePlanFilePath(planFilePath), content);
+					editWrite = Bun.write(this.#resolvePlanFilePath(planFilePath), content);
 				},
-				onFeedbackChange: value => (feedback = value),
+				onFeedbackChange: value => {
+					feedback = value;
+					refreshGuestReview();
+				},
 				annotationState: this.#planReviewAnnotationState.get(annotationStateKey),
 				onAnnotationStateChange: state => {
 					if (state.annotations.length > 0) this.#planReviewAnnotationState.set(annotationStateKey, state);
@@ -6443,6 +6707,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			},
 			{ slider },
 		);
+		refreshGuestReview();
 		options?.onOpened?.();
 		// Handlers get their own copy so mutating the event cannot re-enable a refused choice.
 		const requestedDelivery = extensionRunner?.emit(structuredClone(request));
@@ -6450,13 +6715,15 @@ export class InteractiveMode implements InteractiveModeContext {
 			() => requestDelivered.resolve(),
 			() => requestDelivered.resolve(),
 		);
-		// The plan waits on the user's approval, after the turn that proposed it has ended.
 		const release = this.holdBlockedStatus({
 			state: "blocked",
 			kind: "permission",
 			msg: `Review plan: ${details.title}`,
 		});
-		const choice = await choicePromise.finally(release);
+		const choice = await choicePromise.finally(() => {
+			guestReview?.abort();
+			release();
+		});
 		if (this.#pendingPlanReview === pending) this.#pendingPlanReview = undefined;
 		const remote = pending.remote;
 		const closePlanReview = (): void => this.#hidePlanReview(pending);
@@ -6464,8 +6731,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (choice === "execute" || choice === "compact" || choice === "keep") {
 			try {
 				// In-overlay edits win; one final write makes the plan file and the prompt carry the same text.
-				const latestPlanContent = editedContent ?? (await this.#readPlanFile(planFilePath));
-				if (editedContent !== undefined) {
+				const latestPlanContent = guestApprovedContent ?? editedContent ?? (await this.#readPlanFile(planFilePath));
+				if (guestApprovedContent === undefined && editedContent !== undefined) {
 					await Bun.write(this.#resolvePlanFilePath(planFilePath), editedContent);
 				}
 				if (!latestPlanContent) {
@@ -6479,10 +6746,10 @@ export class InteractiveMode implements InteractiveModeContext {
 				const restoredIndex =
 					cycle && restoredState?.model
 						? cycle.models.findIndex(entry => {
-							if (!routedModelsAreEqual(entry.model, restoredState.model)) return false;
-							if (!entry.explicitThinkingLevel) return true;
-							return entry.thinkingLevel === restoredState.thinkingLevel;
-						})
+								if (!routedModelsAreEqual(entry.model, restoredState.model)) return false;
+								if (!entry.explicitThinkingLevel) return true;
+								return entry.thinkingLevel === restoredState.thinkingLevel;
+							})
 						: -1;
 				const executionModel =
 					slider && cycle && selectedTierIndex !== restoredIndex ? cycle.models[selectedTierIndex] : undefined;
@@ -6677,6 +6944,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#agentRegistryUnsubscribe?.();
 		this.#agentRegistryUnsubscribe = undefined;
 		this.#agentRegistrySubscriptionTarget = undefined;
+		this.#uiHelpers.discardParkedView();
 		this.#eventController.dispose();
 		this.#fireworks?.close();
 		this.statusLine.dispose();
@@ -6748,7 +7016,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Reversible decisions first: a refusal leaves the session exactly as it was.
 		if (options?.cancellable !== false && !(await this.session.confirmClose(signal))) {
 			this.#abandonClose();
-			this.showStatus("Session close cancelled");
+			this.showStatus("Session close cancelled", feedback.state);
 			// The refusal covers only this quit, not a pending `ctx.shutdown()`.
 			if (this.shutdownRequested) void this.checkShutdownRequested();
 			return;
@@ -6982,7 +7250,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	async checkShutdownRequested(): Promise<void> {
 		if (!this.shutdownRequested || this.isShuttingDown) return;
 		// A settling admitted submission may start a turn whose work waitForIdle() must observe again.
-		for (; ;) {
+		for (;;) {
 			await this.session.waitForIdle();
 			if (!this.session.hasAdmittedSubmission) break;
 			await this.session.waitForAdmittedSubmissions();
@@ -7044,14 +7312,15 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	presentToolCall(spec: ToolCallSpec, options?: { readonly before?: TranscriptBlock }): PendingTool {
-		return this.#presenter.presentToolCall(spec, options);
+		// Publish the block together with its registered tool card: fleet indexes appended blocks.
+		return batch(() => this.#presenter.presentToolCall(spec, options));
 	}
 
 	presentFileChanges(toolCallId: string, toolName: string, details: unknown, at?: number): void {
-		this.#presenter.presentFileChanges(toolCallId, toolName, details, at);
+		batch(() => this.#presenter.presentFileChanges(toolCallId, toolName, details, at));
 	}
 
-	presentReadGroup(options?: { readonly before?: TranscriptBlock }): PendingTool {
+	presentReadGroup(options?: { readonly before?: TranscriptBlock; readonly firstReadId?: string }): PendingTool {
 		return this.#presenter.presentReadGroup(options);
 	}
 
@@ -7072,7 +7341,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	showWorking(kind: WorkingKind, spec: WorkingSpec): void {
 		this.#working.show(kind, spec);
-		this.#syncComposerState();
+		this.syncComposerState();
 	}
 
 	clearWorking(kind?: WorkingKind): boolean {
@@ -7085,16 +7354,16 @@ export class InteractiveMode implements InteractiveModeContext {
 		) {
 			this.ensureWorkingRow();
 		}
-		// A yielded run still waiting on outside work gets its row back naming the wait.
-		if (cleared) this.#eventController.restoreAsyncWait();
+		// A run still waiting on outside work or its advisors gets its row back naming the wait.
+		if (cleared) this.#eventController.restoreWaitLabel();
 		// Synced regardless: Stop also follows `session.isStreaming`, which clears after the submission returns.
-		this.#syncComposerState();
+		this.syncComposerState();
 		return cleared;
 	}
 
 	ensureWorkingRow(): void {
 		this.#working.ensureTurn();
-		this.#syncComposerState();
+		this.syncComposerState();
 	}
 
 	interceptInput(handler: InputInterceptor): () => void {
@@ -7337,7 +7606,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	async #copyToClipboardWithStatus(text: string): Promise<void> {
 		try {
 			await copyToClipboard(text);
-			this.showStatus("Copied to clipboard");
+			this.showStatus("Copied to clipboard", feedback.receipt);
 		} catch (error) {
 			this.showWarning(`Failed to copy: ${errorMessage(error)}`);
 		}
@@ -7384,11 +7653,11 @@ export class InteractiveMode implements InteractiveModeContext {
 						...(session !== this.session
 							? {}
 							: {
-								cancel: (id: string) => {
-									session.cancelAsyncJob(id);
-									tick.set(tick.peek() + 1);
-								},
-							}),
+									cancel: (id: string) => {
+										session.cancelAsyncJob(id);
+										tick.set(tick.peek() + 1);
+									},
+								}),
 						close: () => this.#jobsSheetHandle?.close(),
 					},
 					...(selected ? { selected } : {}),
@@ -7417,6 +7686,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	resetTranscript(): void {
 		this.#resetStreamingCommandOutputTracking();
+		this.#uiHelpers.discardParkedView();
 		this.transcriptBlocks = new WeakMap();
 		this.#frame.welcomeBlock = undefined;
 		this.#headerBlocks = [];
@@ -7612,6 +7882,13 @@ export class InteractiveMode implements InteractiveModeContext {
 	): Promise<void> {
 		for (const message of sessionContext.messages) this.noteDisplayableThinkingContent(message);
 		await this.#uiHelpers.renderSessionContextIncrementally(sessionContext, options, renderChunk);
+	}
+
+	/** Park main before viewing an agent; reconcile optimistic prompts from durable history on return. */
+	parkView(): void {
+		this.#uiHelpers.parkView({
+			optimistic: !!this.#pendingSubmittedInput || this.#optimisticUserMessageBlocks.length !== 0,
+		});
 	}
 
 	async renderInitialMessages(options?: RenderInitialMessagesOptions): Promise<void> {
@@ -7876,8 +8153,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	#dictationCallbacks(target: DictationTarget): SttCallbacks {
 		return {
 			showWarning: (msg: string) => this.showWarning(msg),
-			showStatus: (msg: string) => this.showStatus(msg),
-			clearStatus: () => this.#uiHelpers.clearStatus(),
+			showStatus: (msg: string) => this.showStatus(msg, { key: "dictation" }),
+			clearStatus: () => this.#uiHelpers.clearKeyedStatus("dictation"),
 			onLevel: level => this.#frame.dictationLevel.set(meterValue(voiceEnergy(level))),
 			onStateChange: (state: SttState) => {
 				// Duck assistant speech while the user is talking.
@@ -8061,8 +8338,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#selectorController.showPluginSelector(mode);
 	}
 
-	showUserMessageSelector(startAt?: string): Promise<void> {
-		return this.#selectorController.showUserMessageSelector(startAt);
+	showUserMessageSelector(options?: RewindOpen): Promise<void> {
+		return this.#selectorController.showUserMessageSelector(options);
 	}
 
 	showCopySelector(): Promise<void> {
@@ -8217,6 +8494,22 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#btwController.isFocused();
 	}
 
+	get tangentFocus(): string | undefined {
+		return this.#tangents.focused();
+	}
+
+	submitTangentMessage(text: string, images?: ImageContent[], richText?: readonly RichTextPart[]): Promise<void> {
+		return this.#tangents.submit(text, images, richText);
+	}
+
+	handleTangentEscape(): boolean {
+		return this.#tangents.handleEscape();
+	}
+
+	dispatchTangent(work: string, start: number): TanDispatch {
+		return this.#tangents.dispatch(work, start);
+	}
+
 	submitBtwFollowUp(question: string, images?: ImageContent[]): Promise<boolean> {
 		return this.#btwController.submitFollowUp(question, images);
 	}
@@ -8268,7 +8561,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		try {
 			const result = await this.session.branchFromBtw(question, assistantMessage, leafId, sessionId, images);
 			if (result.cancelled) {
-				this.showStatus("/btw branch cancelled", { dim: true });
+				this.showStatus("/btw branch cancelled", feedback.state);
 				return;
 			}
 			await this.#disposeSideRequests();

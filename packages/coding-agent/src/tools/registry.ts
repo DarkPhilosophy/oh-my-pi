@@ -80,6 +80,7 @@ import { type PlanProposalHandler, specialToolCommands } from "./resolve";
 import { SecurityScanTool } from "./security-scan";
 import { supportsExternalThinking, ThinkTool } from "./think";
 import { TodoTool } from "./todo";
+import { supportsVideoRead, VideoReadTool } from "./video-read";
 import { WriteTool } from "./write";
 import type * as VibeTools from "./vibe";
 import { WaitTool } from "./wait";
@@ -173,6 +174,8 @@ export interface FileChangeReport {
 export interface ToolSession {
 	/** Current working directory */
 	cwd: string;
+	/** Child checkout selected for this cwd at the last system-prompt build. Never starts discovery. */
+	getActiveRepoRoot?: () => string | undefined;
 	/** Agent-owned database references, released independently from other sessions. */
 	[DSM_REFERENCES]?: DsmReferenceOwner;
 	/** Cost gate of the session tree, forwarded to subagents. */
@@ -198,6 +201,8 @@ export interface ToolSession {
 	timedPromotion?: boolean;
 	/** Inherited from the root host, including in subagents. Omitted by headless embeddings. */
 	readonly backgroundLifecycle?: "interactive" | "externalHost";
+	/** An external host that waits for shell jobs with a finite `timeout` (`-p --wait-async`). */
+	readonly waitShellJobs?: boolean;
 	/** A subagent that cannot hand off must finish its anonymous jobs. */
 	readonly strictJobScope?: boolean;
 	/** Whether this session has begun disposal. */
@@ -353,6 +358,7 @@ export interface ToolSession {
 				| "appendModelUsage"
 				| "getArtifactsDir"
 				| "getSessionStorageDirs"
+				| "getStorage"
 				| "branchNavigationRevision"
 				| "getRecapJournalPath"
 			>
@@ -618,6 +624,15 @@ export interface ToolSession {
 	getTelemetry?: () => AgentTelemetryConfig | undefined;
 	/** Return image attachments visible to tools for resolving labels such as `Image #1`. */
 	getImageAttachments?: () => ImageAttachmentEntry[];
+	/** Resolve a session-authorized client `video_id` to its local video file path for `video_read`. */
+	resolveVideoAttachment?: (videoId: string) => string | undefined;
+	/** Total inline media bytes already in conversation history toward the 512 MiB `video_read` request limit. */
+	getVideoInlineMediaBytes?: () => number;
+	/** Persist a durable session copy of an attached or read video/audio file under `local://`. */
+	keepMediaFile?: (
+		absolutePath: string,
+		kind: "video" | "audio",
+	) => Promise<{ url: string; filePath: string } | undefined>;
 }
 
 export type ToolFactory = (session: ToolSession) => Tool | null | Promise<Tool | null>;
@@ -663,6 +678,7 @@ export const HIDDEN_TOOLS: Record<HiddenToolName, ToolFactory> = {
 	think: () => new ThinkTool(),
 	yield: s => new YieldTool(s),
 	goal: s => new GoalTool(s),
+	video_read: s => new VideoReadTool(s),
 };
 
 export type ToolName = BuiltinToolName;
@@ -729,6 +745,7 @@ async function buildBuiltinToolPlan(
 	const goalModeActive = !restrictToolNames && goalEnabled && session.getGoalModeState?.()?.enabled === true;
 	const externalThinkingActive =
 		cfgExternalThinking.get(session.settings) && supportsExternalThinking(session.getActiveModel?.());
+	const videoReadActive = !restrictToolNames && supportsVideoRead(session.getActiveModel?.());
 	if (goalModeActive && requestedTools && !requestedTools.includes("goal")) {
 		requestedTools.push("goal");
 	}
@@ -908,7 +925,11 @@ async function buildBuiltinToolPlan(
 		...(externalThinkingActive ? ["think"] : []),
 		...(includeYield ? ["yield"] : []),
 		...(goalModeActive ? ["goal"] : []),
+		...(videoReadActive ? ["video_read"] : []),
 	];
+	if (requestedTools && videoReadActive && !names.includes("video_read")) {
+		names.push("video_read");
+	}
 	return { requestedTools, names, isAllowed: isToolAllowed };
 }
 

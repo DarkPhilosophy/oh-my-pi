@@ -24,10 +24,24 @@
  * resolve through the last frame's hit regions.
  */
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
-import type { FramePlan, HistoryRowMark, InputEvent, MouseEvent, Screen, TerminalCapabilities, TerminalDriver } from "../driver/contract";
-import { cutBelowAnchoredImage, dropCutImages, holdsImage, PENDING_SIXEL_ROW, RESERVED_ROW } from "../driver/images/anchor";
+import type {
+	FramePlan,
+	HistoryRowMark,
+	InputEvent,
+	MouseEvent,
+	Screen,
+	TerminalCapabilities,
+	TerminalDriver,
+} from "../driver/contract";
+import {
+	cutBelowAnchoredImage,
+	dropCutImages,
+	holdsImage,
+	PENDING_SIXEL_ROW,
+	RESERVED_ROW,
+} from "../driver/images/anchor";
 import { coveredCells, hasGraphics, right } from "../driver/output/ansi";
-import { DEFAULT_CELL } from "../driver/images/fit";
+import { DEFAULT_CELL, layoutCell } from "../driver/images/fit";
 import type { TerminalImages } from "../driver/images/store";
 import { splitKittyBand } from "../driver/images/kitty";
 import { clipViewportImages, maskOverlayImages } from "../driver/images/viewport";
@@ -289,9 +303,10 @@ interface Placed {
 }
 
 /**
- * The paint seam over a driver's image store: its rows, measured in the
- * terminal's reported cell size (a default until the terminal reports one),
- * and whether an image is still being prepared.
+ * The paint seam over a driver's image store: its rows, the layout cell (the
+ * reported cell reshaped to the displayed cell's aspect), the raster cell
+ * (the reported cell; a default until the terminal reports one), and whether
+ * an image is still being prepared.
  */
 export function driverImages(
 	images: Pick<TerminalImages, "rows" | "pending">,
@@ -299,7 +314,11 @@ export function driverImages(
 ): PaintImages {
 	return {
 		rows: (source, request, screen) => images.rows(source, request, screen),
-		cell: () => capabilities().cell ?? DEFAULT_CELL,
+		cell: () => {
+			const caps = capabilities();
+			return layoutCell(caps.cell ?? DEFAULT_CELL, caps.cellAspect);
+		},
+		rasterCell: () => capabilities().cell ?? DEFAULT_CELL,
 		pending: () => images.pending(),
 	};
 }
@@ -419,7 +438,11 @@ interface HistoryBoundary {
 }
 
 /** Recognize the original text, including punctuation, before falling back to the decoration-insensitive block matcher. */
-function remapLiteralPrefix(rows: readonly string[], emitted: readonly string[], count: number): HistoryBoundary | undefined {
+function remapLiteralPrefix(
+	rows: readonly string[],
+	emitted: readonly string[],
+	count: number,
+): HistoryBoundary | undefined {
 	const ink = (text: string) => Bun.stripANSI(text).replace(/\s/gu, "");
 	let literal = "";
 	for (let i = 0; i < count; i++) literal += ink(emitted[i]!);
@@ -432,7 +455,8 @@ function remapLiteralPrefix(rows: readonly string[], emitted: readonly string[],
 			at += own.length;
 			if (at !== literal.length) continue;
 			let end = i + 1;
-			for (let old = count - 1; old >= 0 && !ink(emitted[old]!) && end < rows.length && !ink(rows[end]!); old--) end++;
+			for (let old = count - 1; old >= 0 && !ink(emitted[old]!) && end < rows.length && !ink(rows[end]!); old--)
+				end++;
 			return { count: end, exact: true };
 		}
 		if (!own.startsWith(literal.slice(at))) return undefined;
@@ -444,7 +468,11 @@ function remapLiteralPrefix(rows: readonly string[], emitted: readonly string[],
 			if (at > literal.length) return undefined;
 			if (at === literal.length) {
 				const column = visibleWidth(plain.slice(0, index + segment.length));
-				return { count: i, exact: false, remainder: " ".repeat(column) + sliceColumns(raw, column, visibleWidth(raw)) };
+				return {
+					count: i,
+					exact: false,
+					remainder: " ".repeat(column) + sliceColumns(raw, column, visibleWidth(raw)),
+				};
 			}
 		}
 		return undefined;
@@ -459,11 +487,7 @@ function remapLiteralPrefix(rows: readonly string[], emitted: readonly string[],
  * the first live row can straddle the old cut. Keep only the uncommitted suffix of that row when
  * the literal content still matches, leaving its cells aligned for cursor and hit coordinates.
  */
-function remapEmitted(
-	rows: readonly string[],
-	emitted: readonly string[],
-	count: number,
-): HistoryBoundary {
+function remapEmitted(rows: readonly string[], emitted: readonly string[], count: number): HistoryBoundary {
 	const literal = remapLiteralPrefix(rows, emitted, count);
 	if (literal) return literal;
 	let history = "";
@@ -674,12 +698,14 @@ export class TermBackend {
 		const imageEnvironment = (screen: Screen, overlay: boolean): PaintEnvironment =>
 			images
 				? {
-					...this.#env,
-					images: {
-						rows: (source, request) => images.rows(source, overlay ? { ...request, overlay } : request, screen),
-						cell: () => images.cell(),
-					},
-				}
+						...this.#env,
+						images: {
+							rows: (source, request) =>
+								images.rows(source, overlay ? { ...request, overlay } : request, screen),
+							cell: () => images.cell(),
+							rasterCell: () => images.rasterCell(),
+						},
+					}
 				: this.#env;
 		this.#alternateEnv = imageEnvironment("alternate", false);
 		this.#layerEnv = imageEnvironment("main", true);
@@ -911,6 +937,11 @@ export class TermBackend {
 		this.#frame = setTimeout(() => this.renderNow(), wait);
 	}
 
+	/** Present the frame a change scheduled now instead of at its timer; nothing when none is pending. */
+	presentPending(): void {
+		if (this.#frameRequested) this.renderNow();
+	}
+
 	/** Paint and present a frame now. */
 	renderNow(): void {
 		if (!this.#running) return;
@@ -998,11 +1029,12 @@ export class TermBackend {
 	#scheduleTick(cadence: boolean | "spinner" | undefined): void {
 		if (!this.#running || this.#options.clock) return;
 		const interval = untrack(this.#env.spinnerInterval);
-		const delay = cadence === true
-			? SMOOTH_TICK_MS
-			: cadence === "spinner" && interval > 0
-				? interval - (Date.now() % interval)
-				: Math.min(interval > 0 ? interval : DEFAULT_SPINNER_INTERVAL_MS, DEFAULT_SPINNER_INTERVAL_MS);
+		const delay =
+			cadence === true
+				? SMOOTH_TICK_MS
+				: cadence === "spinner" && interval > 0
+					? interval - (Date.now() % interval)
+					: Math.min(interval > 0 ? interval : DEFAULT_SPINNER_INTERVAL_MS, DEFAULT_SPINNER_INTERVAL_MS);
 		const due = Date.now() + delay;
 		if (this.#tick !== undefined) {
 			if (this.#tickDue <= due) return;
@@ -1239,7 +1271,7 @@ export class TermBackend {
 			const fullscreenSession = !flush && screen === "fullscreen";
 			const restore =
 				fullscreenSession && this.#options.images
-					? maskOverlayImages(rows, top, block.rows.length, left, overlayCols, this.#options.images.cell().w)
+					? maskOverlayImages(rows, top, block.rows.length, left, overlayCols, this.#options.images.rasterCell().w)
 					: undefined;
 			composite(rows, block, top, left, width);
 			restore?.();
@@ -1381,8 +1413,10 @@ export class TermBackend {
 		// change this frame (see the retirement note below), so their changes schedule none.
 		const blocks: (Block | undefined)[] = [];
 		const previousHead = first < main.length ? this.#emitted.get(main[first]!) : undefined;
-		const seam = previousHead && previousHead.width !== width && previousHead.mapped?.width === width
-			? previousHead.mapped : undefined;
+		const seam =
+			previousHead && previousHead.width !== width && previousHead.mapped?.width === width
+				? previousHead.mapped
+				: undefined;
 		const skips: (number | undefined)[] = [];
 		const leads: (number | undefined)[] = [];
 		const blockAt = (i: number): Block => (blocks[i] ??= this.#paint(main[first + i]!, width));
@@ -1531,7 +1565,8 @@ export class TermBackend {
 					const overflow = Math.max(0, liveRows - capacity - lead);
 					const take = Math.min(stable - skip, overflow);
 					const wanted = skip + take;
-					const stop = anchored && take > 0 ? Math.max(skip, cutBelowAnchoredImage(block.rows, wanted, stable)) : wanted;
+					const stop =
+						anchored && take > 0 ? Math.max(skip, cutBelowAnchoredImage(block.rows, wanted, stable)) : wanted;
 					if (settled && stop >= block.rows.length) retireWhole();
 					else if (stop > skip || lead > 0) {
 						for (let i = lead; i > 0; i--) rows.push("");
@@ -1669,7 +1704,11 @@ export class TermBackend {
 			}
 			reserveCut(block.rows, from, start);
 			for (let row = from; row < block.rows.length; row++) {
-				viewport.push(i === 0 && seam?.count === row && block === seam.block ? (seam.remainder ?? block.rows[row]!) : block.rows[row]!);
+				viewport.push(
+					i === 0 && seam?.count === row && block === seam.block
+						? (seam.remainder ?? block.rows[row]!)
+						: block.rows[row]!,
+				);
 			}
 			// Block rows above `from` sit right above it only when they are in history and the block opens the
 			// viewport; how many are still on screen is known once the viewport is placed (below).
@@ -1764,7 +1803,15 @@ export class TermBackend {
 
 		const { top: popupRow, height: popupRows } =
 			!flush && popup && layer.length === 0
-				? this.#placePopup(viewport, popup, popupTop - hidden, width, Math.min(height, viewport.length + free), hits, this.#env)
+				? this.#placePopup(
+						viewport,
+						popup,
+						popupTop - hidden,
+						width,
+						Math.min(height, viewport.length + free),
+						hits,
+						this.#env,
+					)
 				: { top: -1, height: 0 };
 		if (layer.length > 0) for (; free > 0; free--) viewport.push("");
 		for (const node of layer) place(viewport, node);
@@ -1772,27 +1819,28 @@ export class TermBackend {
 		const paintedViewport =
 			panelBlocks?.length && layer.length === 0
 				? compositeRightPanelsInRange(
-					viewport,
-					panelBlocks,
-					width,
-					0,
-					viewport.length,
-					(line, row) => {
-						const dockRow = row + hidden - dockTop;
-						return (
-							(dockRow >= 0 && !panelDockRows[dockRow]) ||
-							(row >= popupRow && row < popupRow + popupRows) ||
-							reservedAtCut?.has(row + hidden + clipped) === true ||
-							(line.endsWith(RESERVED_ROW) && visibleWidth(line) === 0) ||
-							hasGraphics(line) ||
-							coveredCells(viewport, row) > 0
-						);
-					},
-					hasGraphics,
-					panel?.onLayout,
-				)
+						viewport,
+						panelBlocks,
+						width,
+						0,
+						viewport.length,
+						(line, row) => {
+							const dockRow = row + hidden - dockTop;
+							return (
+								(dockRow >= 0 && !panelDockRows[dockRow]) ||
+								(row >= popupRow && row < popupRow + popupRows) ||
+								reservedAtCut?.has(row + hidden + clipped) === true ||
+								(line.endsWith(RESERVED_ROW) && visibleWidth(line) === 0) ||
+								hasGraphics(line) ||
+								coveredCells(viewport, row) > 0
+							);
+						},
+						hasGraphics,
+						panel?.onLayout,
+					)
 				: viewport;
-		const panelRow = paintedViewport === viewport ? -1 : paintedViewport.findIndex((line, row) => line !== viewport[row]);
+		const panelRow =
+			paintedViewport === viewport ? -1 : paintedViewport.findIndex((line, row) => line !== viewport[row]);
 		const transientFrom = Math.min(
 			firstTransient,
 			popupRows > 0 ? popupRow : Infinity,
@@ -1873,22 +1921,24 @@ export class TermBackend {
 		const above = start >= popup.rows.length || start >= after;
 		const available = above ? start : after;
 		if (!available) return { top: -1, height: 0 };
-		const card = popup.rows.length > available && popup.fit
-			? paintNode(env, popup.fit.node, popup.fit.width, available)
-			: popup;
+		const card =
+			popup.rows.length > available && popup.fit
+				? paintNode(env, popup.fit.node, popup.fit.width, available)
+				: popup;
 		const cardRows = card.rows.length > available ? card.rows.slice(0, available) : card.rows;
 		const top = above ? start - cardRows.length : end;
 		if (!cardRows.length) return { top: -1, height: 0 };
 		hideLiveImageUnderlays(viewport, width);
 		while (viewport.length < top + cardRows.length) viewport.push("");
 		composite(viewport, { rows: cardRows }, top, popup.col, width, true, row => {
-			if (this.#window) this.#pointerCovers.push({
-				top: top + row,
-				bottom: top + row + 1,
-				left: popup.col,
-				right: popup.col + visibleWidth(cardRows[row]!),
-				firstHit: hits.length,
-			});
+			if (this.#window)
+				this.#pointerCovers.push({
+					top: top + row,
+					bottom: top + row + 1,
+					left: popup.col,
+					right: popup.col + visibleWidth(cardRows[row]!),
+					firstHit: hits.length,
+				});
 			for (const hit of card.hits ?? []) {
 				if (row < hit.row || row >= hit.row + hit.height) continue;
 				hits.push({ hit: { ...hit, row, height: 1 }, top, left: popup.col });
@@ -1994,7 +2044,7 @@ export class TermBackend {
 			if (this.#options.images) {
 				const from = Math.max(0, -top);
 				const to = Math.min(block.rows.length, content - top);
-				clipViewportImages(window, top + from, block.rows, from, to, this.#options.images.cell().h);
+				clipViewportImages(window, top + from, block.rows, from, to, this.#options.images.rasterCell().h);
 			}
 			if (block.cursor && this.#surface.focused()) {
 				const row = top + block.cursor.row;

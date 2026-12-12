@@ -1,7 +1,7 @@
 import { cfgUsageMaskAccountLabels } from "@oh-my-pi/pi-coding-agent/commands/settings";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import { stripVTControlCharacters } from "node:util";
-import { AuthStorage, type OAuthAccountIdentity, type UsageReport } from "@oh-my-pi/pi-ai";
+import { AuthStorage, type UsageReport } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CommandController, renderUsageReports } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
@@ -24,8 +24,12 @@ beforeAll(() => {
 
 type Limit = UsageReport["limits"][number];
 /** The plain /usage report text for `reports`. */
-const render = (reports: UsageReport[], now = Date.now(), width = 98, active?: Parameters<typeof renderUsageReports>[4]) =>
-	stripVTControlCharacters(renderUsageReports(reports, theme, now, width, active));
+const render = (
+	reports: UsageReport[],
+	now = Date.now(),
+	width = 98,
+	active?: Parameters<typeof renderUsageReports>[4],
+) => stripVTControlCharacters(renderUsageReports(reports, theme, now, width, active));
 
 /** One Codex report per workspace sharing `shared@example.test`. */
 const codexWorkspaces = (fields: (id: string, index: number) => Partial<UsageReport>): UsageReport[] =>
@@ -35,6 +39,25 @@ const codexWorkspaces = (fields: (id: string, index: number) => Partial<UsageRep
 		limits: [],
 		...fields(id, index),
 	}));
+
+const ultraReports = (): UsageReport[] => {
+	const provider = "google-ai-ultra";
+	return ["first", "second"].map((accountId, index) => ({
+		provider,
+		fetchedAt: Date.now(),
+		limits: [
+			{
+				id: "monthly",
+				label: "Monthly allowance",
+				scope: { provider, accountId, windowId: "monthly" },
+				window: { id: "monthly", label: "Monthly" },
+				amount: { unit: "percent", usedFraction: index ? 0.96 : 0.051 },
+				status: index ? "warning" : "ok",
+				modelUsages: [{ modelId: `model-${index}`, usedPercentage: 100 }],
+			},
+		],
+	}));
+};
 
 describe("renderUsageReports content", () => {
 	it("marks only the matching organization name active on metadata-only reset rows", () => {
@@ -81,6 +104,19 @@ describe("renderUsageReports content", () => {
 		expect(text).toContain("Jan***: 1 saved reset");
 		expect(text).toContain("Jan*** (finance): 2 saved resets");
 		expect(text).not.toContain("Jane Doe");
+	});
+
+	it("keeps pooled monthly usage and model shares under the correct Ultra account", () => {
+		const output = stripVTControlCharacters(
+			renderUsageReports(ultraReports(), theme, Date.now(), 98, undefined, {
+				unavailableAccounts: [{ provider: "google-ai-ultra", label: "third" }],
+			}),
+		);
+		expect(output).toContain("third — Usage temporarily unavailable");
+		expect(output).toMatch(
+			/second[^]*96% used \(4% remaining\)[^]*model-1: 100%[^]*first[^]*5\.1% used \(94\.9% remaining\)[^]*model-0: 100%/,
+		);
+		expect(output.match(/Share of usage by model:/g)).toHaveLength(2);
 	});
 
 	it("reports no free quota on windows an account's exhausted longer window strands (#20085)", () => {
@@ -136,7 +172,11 @@ describe("renderUsageReports content", () => {
 					{
 						id: "codex-weekly",
 						label: "Weekly",
-						scope: { provider: "openai-codex", tier: "pro", accountId: "acct-1" },
+						scope: {
+							provider: "openai-codex",
+							tier: "pro",
+							accountId: "acct-1",
+						},
 						window: { id: "weekly", label: "weekly" },
 						amount: { remainingFraction: 0.25, unit: "requests" },
 						status: "ok",
@@ -162,7 +202,11 @@ describe("renderUsageReports content", () => {
 							id: "cursor:requests:gpt-4",
 							label: "gpt-4 requests",
 							scope: { provider: "cursor", windowId: "monthly" },
-							window: { id: "monthly", label: "Monthly", resetsAt: now + 90_000_000 },
+							window: {
+								id: "monthly",
+								label: "Monthly",
+								resetsAt: now + 90_000_000,
+							},
 							amount: {
 								unit: "requests",
 								used: 150,
@@ -510,7 +554,10 @@ describe("renderUsageReports content", () => {
 					windowId,
 					...(google ? {} : { shared: true, sharedGroup: `3p-${windowId}` }),
 				},
-				window: { id: windowId, label: windowId === "5h" ? "5 Hour" : "Weekly" },
+				window: {
+					id: windowId,
+					label: windowId === "5h" ? "5 Hour" : "Weekly",
+				},
 				amount: { unit: "percent", usedFraction: 0.25 },
 				status: "ok",
 			};
@@ -519,7 +566,14 @@ describe("renderUsageReports content", () => {
 			(["google", "anthropic", "openai"] as const).map(counter => quota(counter, windowId)),
 		);
 		const output = render(
-			[{ provider: "google", fetchedAt: Date.now(), limits, metadata: { email: "user@example.test" } }],
+			[
+				{
+					provider: "google",
+					fetchedAt: Date.now(),
+					limits,
+					metadata: { email: "user@example.test" },
+				},
+			],
 			Date.now(),
 			120,
 		);
@@ -587,7 +641,12 @@ describe("renderUsageReports content", () => {
 						amount: { usedFraction: 0.25, unit: "percent" },
 					},
 				],
-				metadata: { email: "shared@example.test", orgId, orgName: "free", planType: "prolite" },
+				metadata: {
+					email: "shared@example.test",
+					orgId,
+					orgName: "free",
+					planType: "prolite",
+				},
 			})),
 			Date.now(),
 			120,
@@ -658,7 +717,10 @@ describe("interactive /usage account visibility", () => {
 				orgId,
 			})),
 		);
-		await authStorage.credentials.set("tavily", { type: "api_key", key: "test-key" });
+		await authStorage.credentials.set("tavily", {
+			type: "api_key",
+			key: "test-key",
+		});
 		const personal = authStorage.oauth.accounts("anthropic").find(account => account.orgId === "org-personal");
 		if (!personal || !authStorage.sessions.pin("anthropic", sessionId, personal.credentialId)) {
 			throw new Error("Expected the personal account to be selectable");
@@ -674,7 +736,11 @@ describe("interactive /usage account visibility", () => {
 	function rowsShell() {
 		const focused = signal<UiNode | null>(null);
 		return {
-			overlays: new Overlays({ focused, focus: node => focused.set(node), fallback: () => null }),
+			overlays: new Overlays({
+				focused,
+				focus: node => focused.set(node),
+				fallback: () => null,
+			}),
 			focus: (node: UiNode | null) => focused.set(node),
 			size: () => ({ columns: 120, rows: 40 }),
 			native: () => false,
@@ -702,7 +768,7 @@ describe("interactive /usage account visibility", () => {
 			},
 			shell,
 			showWarning: (message: string) => warnings.push(message),
-			showError: () => { },
+			showError: () => {},
 		} as unknown as InteractiveModeContext;
 		const selector = new SelectorController(ctx);
 		ctx.showUsageDashboard = reports => selector.showUsageDashboard(reports);
@@ -715,7 +781,12 @@ describe("interactive /usage account visibility", () => {
 	function display(): string {
 		const layer = mounted();
 		return layer
-			? stripVTControlCharacters(renderBlock(layer, 120, { theme: currentTheme(), height: 40 }).rows.join("\n"))
+			? stripVTControlCharacters(
+					renderBlock(layer, 120, {
+						theme: currentTheme(),
+						height: 40,
+					}).rows.join("\n"),
+				)
 			: "";
 	}
 
@@ -735,7 +806,14 @@ describe("interactive /usage account visibility", () => {
 					active: false,
 					contextWindow: 0,
 					contextTokens: 0,
-					tokens: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					tokens: {
+						input: 0,
+						output: 0,
+						reasoning: 0,
+						cacheRead: 0,
+						cacheWrite: 0,
+						total: 0,
+					},
 					cost: 0,
 					messages: { user: 0, assistant: 0, total: 0 },
 					advisors: [
@@ -793,10 +871,23 @@ describe("interactive /usage account visibility", () => {
 		expect(mounted()?.children()[0]?.children().at(-1)?.key()).toBe("actions");
 		expect(ui.node("button", "close").parent).toBe(footer.id);
 
-		ui.send({ ev: "select", sf: ui.sf, id: ui.node("tabs", "tabs").id, item: "detail" });
+		ui.send({
+			ev: "select",
+			sf: ui.sf,
+			id: ui.node("tabs", "tabs").id,
+			item: "detail",
+		});
 		expect(ui.node("tabs", "tabs").p.active).toBe("detail");
 		ui.click("button", "close");
 		expect(mounted()).toBeUndefined();
+	});
+
+	it("shows separate Ultra allowances rather than an account average in the overview", async () => {
+		await command(async () => ultraReports()).handleUsageCommand();
+		const overview = display();
+		expect(overview).toContain("96% used (4% remaining)");
+		expect(overview).toContain("5.1% used (94.9% remaining)");
+		expect(overview).not.toContain("model-0");
 	});
 
 	it("keeps a missing Claude subscription visible beside its same-email sibling's real usage", async () => {
@@ -808,7 +899,12 @@ describe("interactive /usage account visibility", () => {
 				{
 					id: "anthropic:5h",
 					label: "Claude 5 Hour",
-					scope: { provider: "anthropic", accountId: "shared-account", orgId: "org-team", windowId: "5h" },
+					scope: {
+						provider: "anthropic",
+						accountId: "shared-account",
+						orgId: "org-team",
+						windowId: "5h",
+					},
 					window: { id: "5h", label: "5 Hour", resetsAt: now + 3_600_000 },
 					amount: { usedFraction: 0.25, unit: "percent" },
 					status: "ok",
@@ -818,7 +914,10 @@ describe("interactive /usage account visibility", () => {
 		};
 		await command(async () => [report]).handleUsageCommand();
 
-		expect(mounted()?.props()).toMatchObject({ size: "full", role: "omp.app.screen" });
+		expect(mounted()?.props()).toMatchObject({
+			size: "full",
+			role: "omp.app.screen",
+		});
 		const overview = display();
 		for (const text of ["2 accts", email, "org-personal", "usage unavailable", "75%"])
 			expect(overview).toContain(text);

@@ -5,14 +5,23 @@
  */
 import { describe, expect, it, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { type AssistantMessage, Effort } from "@oh-my-pi/pi-ai";
 import type { TranscriptEvent } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
+import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { cfgComposerTokenRate, cfgStatusLineCompactThinkingLevel } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	cfgCompactionIdleEnabled,
+	cfgCompactionIdleMethodOrder,
+	cfgCompactionIdleThresholdTokens,
+	cfgCompactionSpotlightTargetTokens,
+} from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import { compactionLabel } from "@oh-my-pi/pi-coding-agent/session/compaction/labels";
 import { cfgHideThinkingBlock } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { STTController, type SttState, type SttTarget } from "@oh-my-pi/pi-coding-agent/stt";
 import { cfgSttEnabled } from "@oh-my-pi/pi-coding-agent/stt/settings";
@@ -20,6 +29,7 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
 import { nativeShell } from "../helpers/native-shell";
 import { useModeHarness } from "../helpers/tcodingagen19";
@@ -64,7 +74,7 @@ const reminder: TranscriptEvent = {
 describe("turn states", () => {
 	const harness = useModeHarness({
 		eventBus: true,
-		setToolUIContext: () => { },
+		setToolUIContext: () => {},
 		terminal: { columns: 120, rows: 32 },
 		setup: ({ authStorage }) => authStorage.keys.setRuntime("anthropic", "test-key"),
 	});
@@ -93,7 +103,7 @@ describe("turn states", () => {
 		session.setThinkingLevel(Effort.High);
 		cfgHideThinkingBlock.override(session.settings, true);
 		const term = createModeTerminal({ columns: 120, rows: 32 });
-		const mode = new InteractiveMode(session, "test", () => { }, undefined, undefined, new EventBus(), term.frame);
+		const mode = new InteractiveMode(session, "test", () => {}, undefined, undefined, new EventBus(), term.frame);
 		try {
 			mode.presentAssistant(message);
 			await using ui = await nativeShell(mode.shell);
@@ -191,7 +201,8 @@ describe("turn states", () => {
 		expect(ui.get(parentOf(line)).p.role).toBe("omp.editor.btw-ask");
 		const chip = ui.get(line.c[0]!);
 		expect(chip.p).toMatchObject({ role: "omp.composer.mode", title: "Asks a /btw side question" });
-		expect(ui.get(chip.c[0]!).p.spans).toEqual([{ s: "btwMode", t: "btw" }]);
+		expect(ui.get(chip.c[0]!).k).toBe("icon");
+		expect(ui.get(chip.c[0]!).p).toMatchObject({ name: "question" });
 		// The chip stands in for the sigil; the question stays prose.
 		expect(editor.p.decor).toEqual([{ from: 0, to: 2, s: "hide" }]);
 		expect(editor.p.lang).toBeUndefined();
@@ -257,7 +268,7 @@ describe("turn states", () => {
 		mode.isPythonMode = true;
 		mode.updateEditorBorderColor();
 		expect(ui.node("editor").p).toMatchObject({ lang: "python", decor: [{ from: 0, to: 1, s: "hide" }] });
-		expect(ui.children(ui.node("row", "mode")).map(node => node.k)).toEqual(["text"]);
+		expect(ui.children(ui.node("row", "mode")).map(node => node.p.name)).toEqual(["python"]);
 	});
 
 	it("shows the native agent lineage above the draft and uses its advertised ancestor and main actions", async () => {
@@ -309,7 +320,7 @@ describe("turn states", () => {
 			expect(ui.node("text", "agent").p.text).toBe(leafId);
 			expect(input().p.placeholder).toBe(`Message ${leafId}`);
 			expect(ui.node("text", `crumb:${rootId}`).p.actions).toEqual({ click: `focus:${rootId}` });
-			mode.composer.setPredictions({ choices: () => ["run the tests"], shown: () => { }, accepted: () => { } });
+			mode.composer.setPredictions({ choices: () => ["run the tests"], shown: () => {}, accepted: () => {} });
 			expect(input().p).toMatchObject({ ghost: "run the tests" });
 			expect(input().p.placeholder).toBeUndefined();
 			ui.type("run");
@@ -384,15 +395,17 @@ describe("turn states", () => {
 		const pending = Promise.withResolvers<void>();
 		let state: SttState = "idle";
 		let target: SttTarget | undefined;
-		const start = vi
-			.spyOn(STTController.prototype, "start")
-			.mockImplementation(async function(this: STTController, draft, options) {
-				Object.defineProperty(this, "state", { configurable: true, get: () => state });
-				expect(options.manualSubmit).toBe(true);
-				target = draft;
-				if (start.mock.calls.length === 1) return pending.promise;
-				term.frame.dictation.set((state = "recording"));
-			});
+		const start = vi.spyOn(STTController.prototype, "start").mockImplementation(async function (
+			this: STTController,
+			draft,
+			options,
+		) {
+			Object.defineProperty(this, "state", { configurable: true, get: () => state });
+			expect(options.manualSubmit).toBe(true);
+			target = draft;
+			if (start.mock.calls.length === 1) return pending.promise;
+			term.frame.dictation.set((state = "recording"));
+		});
 		const stop = vi.spyOn(STTController.prototype, "stop").mockImplementation(async () => {
 			if (state === "idle") {
 				pending.resolve();
@@ -525,5 +538,79 @@ describe("turn states", () => {
 		paint();
 		term.press("up");
 		expect(mode.composer.text()).toBe("older history");
+	});
+
+	it("reports manual snapcompaction once, in the token divider", async () => {
+		const { mode, session } = harness;
+		const manager = session.sessionManager;
+		manager.appendMessage({ role: "user", content: "Earlier work", timestamp: 1 });
+		manager.appendMessage(message);
+		const firstKeptEntryId = manager.appendMessage({ role: "user", content: "Continue", timestamp: 11 });
+		vi.spyOn(session, "compact").mockImplementation(async () => {
+			const summary = "Earlier work summarized";
+			const tokensBefore = 692_000;
+			manager.appendCompaction(summary, undefined, firstKeptEntryId, tokensBefore, {
+				method: "snapcompact",
+				tokensAfter: 98_000,
+			});
+			session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+			return { summary, firstKeptEntryId, tokensBefore, details: { method: "snapcompact" } };
+		});
+		await using ui = await nativeShell(mode.shell);
+		expect(await mode.handleCompactCommand()).toBe("ok");
+		const rows = ui.surface().main.filter(node => JSON.stringify(ui.tree(node.id)).includes("Snapcompacted"));
+		expect(rows.map(node => node.p.role)).toEqual(["omp.compaction"]);
+	});
+
+	it("shows a cancellable leading compaction chip on cold resume and model switch, and dismisses it on Backspace at offset 0", async () => {
+		const { mode, session } = harness;
+		session.sessionManager.appendMessage({ role: "user", content: "initial prompt", timestamp: 1 });
+		session.sessionManager.appendMessage(message);
+		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+		cfgCompactionIdleEnabled.set(session.settings, true);
+		cfgCompactionIdleMethodOrder.set(session.settings, ["shake"]);
+		cfgCompactionIdleThresholdTokens.set(session.settings, 1);
+		cfgCompactionSpotlightTargetTokens.set(session.settings, 80_000);
+		session.modelRegistry.authStorage.keys.setRuntime("openai", "test-key");
+		mode.eventController.subscribeToAgent();
+		new InputController(mode).setupKeyHandlers();
+		mode.syncComposerState();
+		await using ui = await nativeShell(mode.shell);
+
+		const line = () => ui.get(parentOf(ui.node("editor")));
+		// Old resumed session (timestamp: 10) already shows the chip before any model switch.
+		expect(session.getPendingColdCompaction()).toMatchObject({
+			method: "shake",
+			reason: "idle-timeout",
+			targetTokens: 80_000,
+		});
+		const initialChip = ui.get(line().c[0]!);
+		expect(initialChip.p).toMatchObject({
+			role: "omp.composer.mode",
+			tone: "accent",
+			title: "Shake to <80k tokens on send (cold resume) · ⌫ at start or click to cancel",
+			actions: { click: "compaction.cancel" },
+		});
+		const symbols = currentTheme().symbols;
+		const cold = compactionLabel("shake", "pending", symbols, "cold-resume");
+		expect(ui.get(initialChip.c[0]!).p.spans).toEqual([{ s: "accent strong", t: `${cold} <80k` }]);
+
+		// Pressing Backspace at offset 0 cancels the pending cold-resume compaction and clears the chip.
+		mode.composer.field.handlers.onKey?.({ id: "backspace", kind: "press", raw: "\x7f" });
+		expect(session.getPendingColdCompaction()).toBeUndefined();
+		expect(line().c).toHaveLength(1);
+
+		// Switching models afterwards re-arms the chip as a model-switch compaction.
+		const other = getBundledModel("openai", "gpt-4o-mini")!;
+		await session.setModel(other);
+		await Promise.resolve();
+		expect(session.getPendingColdCompaction()).toMatchObject({
+			method: "shake",
+			reason: "model-switch",
+			targetTokens: 80_000,
+		});
+		const switchedChip = ui.get(line().c[0]!);
+		const switched = compactionLabel("shake", "pending", symbols);
+		expect(ui.get(switchedChip.c[0]!).p.spans).toEqual([{ s: "accent strong", t: `${switched} <80k` }]);
 	});
 });

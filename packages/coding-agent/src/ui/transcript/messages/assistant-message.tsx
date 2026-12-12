@@ -9,7 +9,12 @@
  *   (once the block closes). A settled reply's ```svg fences become rasters
  *   in a terminal; a native terminal keeps them in its Markdown and draws
  *   them itself.
- * - Thinking is a quiet collapsible `section`: "Thinking…" with a starburst,
+ * - A standalone `<img>` / `<iframe>` line leaves the Markdown as an embed:
+ *   in a terminal once the reply settles, in a native terminal as soon as
+ *   its tag closes (so a picture streams in at the size it keeps). There,
+ *   consecutive pictures share a `col` (role `omp.embeds`) Tern lays out
+ *   side by side.
+ * - A run of thinking items shares one collapsible `section`: "Thinking…" with a starburst,
  *   a ticking timer and tok/s while it streams, then "Thought for 12s"
  *   (folded unless thinking stays expanded). Hidden thinking shows only the
  *   live head.
@@ -27,12 +32,13 @@
  *
  * Terminal look: `omp.assistant` (`src/ui/styles/messages/assistant.ts`).
  */
-import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, ThinkingContent } from "@oh-my-pi/pi-ai";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
 import {
 	computed,
 	effect,
 	For,
+	Index,
 	type JSXNode,
 	nativeRendering,
 	onCleanup,
@@ -58,12 +64,15 @@ import {
 	formatThinkingForDisplay,
 	hasDisplayableThinking,
 } from "../../../session/transcript/thinking-display";
-import { resolveAssistantErrorPresentation } from "../../../session/transcript/transcript-render-helpers";
+import {
+	assistantShowsError,
+	resolveAssistantErrorPresentation,
+} from "../../../session/transcript/transcript-render-helpers";
 import type { AssistantTextRenderer, AssistantThinkingRenderer } from "../../../extensibility/extensions/render-types";
 import { extensionTheme, renderExtension } from "../../extensions/render-output";
 import type { WireReferenceResolver } from "../../../atoms";
 import { type EmbedHost, EmbedFigure, parseEmbed } from "../figures/embed";
-import { figureSegments, mightHaveFigures } from "../figures/figure-markdown";
+import { figureSegments, holdPartialEmbed, mightHaveFigures } from "../figures/figure-markdown";
 import { DEFAULT_FIGURE_CELL, type FigureCell } from "../figures/svg";
 import { markdownSvgRasters } from "../figures/svg-figure";
 import { ChartFigure } from "../figures/table-chart";
@@ -207,9 +216,10 @@ type Part =
 	  }
 	| { kind: "chart"; source: string | Promise<void> }
 	| { kind: "embed"; html: string }
+	/** Consecutive `<img>` embeds a native terminal lays out side by side. */
+	| { kind: "embeds"; html: readonly string[] }
 	| {
 			kind: "thinking";
-			index: number;
 			text: string;
 			source: string;
 			marks?: readonly TspSpan[];
@@ -229,12 +239,12 @@ type Part =
 			spaceAfter: boolean;
 	  }
 	| {
-		kind: "thinkingExtension";
-		/** The thinking block's index in the full reply, and among the reply's thinking blocks. */
-		contentIndex: number;
-		thinkingIndex: number;
-		text: string;
-	}
+			kind: "thinkingExtension";
+			/** The thinking block's index in the full reply, and among the reply's thinking blocks. */
+			contentIndex: number;
+			thinkingIndex: number;
+			text: string;
+	  }
 	| { kind: "image"; image: ImageContent; tool: boolean; path?: string }
 	| { kind: "reads"; media: ReadonlyMap<string, ToolResultMedia> }
 	| { kind: "error"; error: ErrorPart };
@@ -243,15 +253,15 @@ type Part =
 type ErrorPart =
 	| { kind: "abort"; text: string }
 	| {
-		kind: "failed";
-		code?: string;
-		text: string;
-		preview: string;
-		actions: boolean;
-		termHidden: boolean;
-		/** Rows the message keeps while collapsed. */
-		lines?: number;
-	}
+			kind: "failed";
+			code?: string;
+			text: string;
+			preview: string;
+			actions: boolean;
+			termHidden: boolean;
+			/** Rows the message keeps while collapsed. */
+			lines?: number;
+	  }
 	| { kind: "recovered"; attempt: number; body: string; note: string };
 
 interface ThinkingClock {
@@ -262,8 +272,26 @@ interface ThinkingClock {
 
 type ThinkingPart = Extract<Part, { kind: "thinking" }>;
 
+/** Display-only: each provider item keeps its own timing, signature and extension context. */
+interface ThinkingRun {
+	first: number;
+	last: number;
+	text: string;
+	took?: number;
+	start?: number;
+	tokens: number;
+	extensions?: Extract<Part, { kind: "thinkingExtension" }>[];
+}
+
 function hasVisibleText(content: AssistantMessage["content"][number]): boolean {
 	return content.type === "text" && canonicalizeMessage(content.text) !== "";
+}
+
+function thinkingText(block: ThinkingContent & { rawThinking?: string }, proseOnly: boolean): string | undefined {
+	// The streaming reveal already folded the displayed prefix. Don't strip its fences a second time.
+	const raw = block.rawThinking;
+	const text = raw === undefined ? formatThinkingForDisplay(block.thinking, proseOnly) : block.thinking;
+	return hasDisplayableThinking(raw ?? block.thinking, text) ? text.trim() : undefined;
 }
 
 /** Index of the thinking block being produced right now, if the tail of an unsettled reply is thinking. */
@@ -402,22 +430,19 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 		const links = read(model.linkTargets);
 		const proseOnly = model.proseOnlyThinking ?? true;
 		let tailIndex = -1;
-		for (let i = 0; i < answer.content.length; i++) {
-			const content = answer.content[i]!;
-			if (hasVisibleText(content) || (content.type === "thinking" && canonicalizeMessage(content.thinking))) {
+		let lastVisible = -1;
+		for (let i = displayed.content.length - 1; i >= 0; i--) {
+			const content = displayed.content[i]!;
+			if (hasVisibleText(content) || (content.type === "thinking" && thinkingText(content, proseOnly))) {
 				tailIndex = i;
+				if (lastVisible < 0) lastVisible = i;
+				break;
+			}
+			if (lastVisible < 0 && content.type === "image" && content.data && content.mimeType && showImages) {
+				lastVisible = i;
 			}
 		}
-		const visibleAfter = (from: number): boolean =>
-			displayed.content
-				.slice(from + 1)
-				.some(
-					c =>
-						hasVisibleText(c) ||
-						(c.type === "image" && !!c.data && !!c.mimeType) ||
-						(c.type === "thinking" &&
-							hasDisplayableThinking(c.thinking, formatThinkingForDisplay(c.thinking, proseOnly))),
-				);
+		const liveThought = live && tail !== undefined ? tailIndex : -1;
 		const toggles = toggled();
 		const tokens = answer.usage.reasoningTokens ?? answer.usage.output;
 		const textRenderers = read(model.textRenderers) ?? [];
@@ -425,20 +450,49 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 		const offset = model.contentOffset ?? 0;
 		let view: AssistantMessage | undefined;
 		let thinkingIndex = 0;
+		let run: ThinkingRun | undefined;
+		const finishThinking = () => {
+			if (!run) return;
+			// Keep the first key (and any fold choice) as the provider opens more reasoning items.
+			const { first, last, text, took, start, tokens, extensions } = run;
+			run = undefined;
+			const streaming = live && last === tailIndex;
+			const thinkingLive = last === liveThought;
+			const shown = providerTextView(text, obfuscator, streaming, wireRefs);
+			out.set(`k${first}`, {
+				kind: "thinking",
+				source: shown?.text ?? text,
+				text: shown?.text ?? text,
+				marks: shown?.marks,
+				termChips: shown?.termChips,
+				live: thinkingLive,
+				stream: streaming,
+				collapsed: toggles.get(first) ?? (hide || (!thinkingLive && !expand)),
+				tokens,
+				start,
+				took: thinkingLive ? undefined : took,
+				hidden: hide,
+				spaceAfter: lastVisible > last,
+			});
+			if (extensions) {
+				for (const extension of extensions) out.set(`x${extension.contentIndex - offset}`, extension);
+			}
+		};
 		for (let i = 0; i < displayed.content.length; i++) {
 			const content = displayed.content[i]!;
 			const streaming = live && i === tailIndex;
-			if (content.type === "thinking") thinkingIndex++;
-			if (content.type === "text" && canonicalizeMessage(content.text)) {
+			if (content.type === "text" && !canonicalizeMessage(content.text)) continue;
+			if (content.type !== "thinking") finishThinking();
+			if (content.type === "text") {
 				const rendered =
 					textRenderers.length > 0
 						? renderAssistantText(
-							textRenderers,
-							(view ??= structuredClone(current.raw)),
-							offset + i,
-							content.text,
-							streaming,
-						)
+								textRenderers,
+								(view ??= structuredClone(current.raw)),
+								offset + i,
+								content.text,
+								streaming,
+							)
 						: content.text;
 				let count = 0;
 				const slot = (): string => (count++ === 0 ? `t${i}` : `t${i}.${count - 1}`);
@@ -504,26 +558,32 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					continue;
 				}
 				const candidate = mightHaveFigures(rendered, false, renderEmbeds);
-				if (!candidate || live) {
+				// A terminal keeps a streaming reply one run: its figures would commit placeholders to scrollback.
+				if (!candidate || (live && !native)) {
 					markdown(rendered, streaming, candidate);
 					continue;
 				}
-				const figures = figureSegments(rendered, { charts: false, showImages, renderSvg: false, renderEmbeds });
+				const text = streaming && renderEmbeds ? holdPartialEmbed(rendered) : rendered;
+				const figures = figureSegments(text, { charts: false, showImages, renderSvg: false, renderEmbeds });
 				if (figures.every(figure => figure.kind === "md")) {
-					markdown(rendered, false);
+					if (text.trim()) markdown(text, streaming);
 					continue;
 				}
-				for (const figure of figures) {
-					if (figure.kind === "md") markdown(figure.text, false);
-					else if (figure.kind === "embed") out.set(`embed:${slot()}`, figure);
+				let pictures: string[] | undefined;
+				for (const [at, figure] of figures.entries()) {
+					const picture = native && figure.kind === "embed" && parseEmbed(figure.html)?.kind === "img";
+					if (!picture) pictures = undefined;
+					if (figure.kind === "md") markdown(figure.text, streaming && at === figures.length - 1);
+					else if (picture) {
+						if (pictures) pictures.push(figure.html);
+						else out.set(`embeds:${slot()}`, { kind: "embeds", html: (pictures = [figure.html]) });
+					} else if (figure.kind === "embed") out.set(`${figure.kind}:${slot()}`, figure);
 				}
 			} else if (content.type === "thinking") {
-				// A display message's thinking (`rawThinking` set) is already formatted: formatting it again
-				// would strip its fences a second time.
-				const raw = (content as { rawThinking?: string }).rawThinking;
-				const text = raw !== undefined ? content.thinking : formatThinkingForDisplay(content.thinking, proseOnly);
-				if (!hasDisplayableThinking(raw ?? content.thinking, text)) continue;
-				const thinkingLive = streaming && tail === i;
+				const ordinal = thinkingIndex++;
+				const text = thinkingText(content, proseOnly);
+				if (!text) continue;
+				const thinkingLive = i === liveThought;
 				let clock = clocks.get(i);
 				if (thinkingLive) {
 					if (clock) clock.tokens = tokens || clock.tokens;
@@ -532,36 +592,32 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					clock.end = untrack(now);
 				}
 				if (hide && !thinkingLive) continue;
-				const source = text.trim();
-				const shown = providerTextView(source, obfuscator, streaming, wireRefs);
-				out.set(`k${i}`, {
-					kind: "thinking",
-					index: i,
-					text: shown?.text ?? source,
-					marks: shown?.marks,
-					termChips: shown?.termChips,
-					source: shown?.text ?? (streaming ? text : source),
-					live: thinkingLive,
-					stream: streaming,
-					collapsed: toggles.get(i) ?? (hide || (!thinkingLive && !expand)),
-					tokens: thinkingLive ? tokens : (clock?.tokens ?? 0),
-					start: clock?.start,
-					took: content.duration ?? (clock?.end === undefined ? undefined : clock.end - clock.start),
-					hidden: hide,
-					spaceAfter: visibleAfter(i),
-				});
+				const took = content.duration ?? (clock?.end === undefined ? undefined : clock.end - clock.start);
+				const count = thinkingLive ? tokens : (clock?.tokens ?? 0);
+				if (!run) {
+					run = { first: i, last: i, text, took, start: clock?.start, tokens: count };
+				} else {
+					run.last = i;
+					run.text += `\n\n${text}`;
+					run.start ??= clock?.start;
+					if (took !== undefined) run.took = (run.took ?? 0) + took;
+					run.tokens = count || run.tokens;
+				}
 				if (!hide && thinkingRenderers.length > 0) {
-					out.set(`x${i}`, {
+					(run.extensions ??= []).push({
 						kind: "thinkingExtension",
 						contentIndex: offset + i,
-						thinkingIndex: thinkingIndex - 1,
+						thinkingIndex: ordinal,
 						text: providerDisplayText(content.thinking, obfuscator, streaming),
 					});
 				}
+				// Plain terminals render independent Markdown blocks, with extension output beneath each.
+				if (!native) finishThinking();
 			} else if (content.type === "image" && content.data && content.mimeType && showImages) {
 				out.set(`i${i}`, { kind: "image", image: content, tool: false });
 			}
 		}
+		finishThinking();
 		// What the turn's reads showed the agent: a gallery on a native host, the images inline on a terminal.
 		const toolMedia = read(model.toolResultMedia);
 		if (toolMedia?.size && showImages && flag(model.showToolResultImages, true)) {
@@ -626,12 +682,12 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				const at = reply()?.answer.timestamp;
 				return usage() && answered() && at !== undefined && !rewound() && actions()
 					? {
-						hold: turnHoldEntries("assistant", {
-							id: "copy-answer",
-							label: "Copy reply",
-							icon: "copy",
-						}),
-					}
+							hold: turnHoldEntries("assistant", {
+								id: "copy-answer",
+								label: "Copy reply",
+								icon: "copy",
+							}),
+						}
 					: undefined;
 			}}
 			term={() => ({ thinkingDots: thinkingDots() })}
@@ -758,7 +814,7 @@ function errorPart(message: AssistantMessage, model: AssistantMessageModel): Err
 			note: providerDisplayText(text, obfuscator),
 		};
 	}
-	if (presentation.kind !== "full" || message.content.some(content => content.type === "toolCall")) return undefined;
+	if (presentation.kind !== "full" || !assistantShowsError(message)) return undefined;
 	const preview = providerDisplayText(presentation.text, obfuscator);
 	if (message.stopReason === "aborted") return { kind: "abort", text: preview };
 	const { code, detail } = errorParts(preview);
@@ -865,6 +921,30 @@ function ReplyPart(props: {
 				maxRows={props.figureRows}
 				theme={currentTheme}
 			/>
+		);
+	}
+	if (kind === "embeds") {
+		const html = (): readonly string[] => {
+			const part = props.part();
+			return part?.kind === "embeds" ? part.html : [];
+		};
+		// By position: a streaming reply only appends pictures, so each keeps its node (and its loaded blob).
+		return (
+			<col key={slot} role="omp.embeds">
+				<Index each={html}>
+					{(source, n) => (
+						<EmbedFigure
+							embed={computed(() => parseEmbed(source()))}
+							nodeKey={`${slot}.${n}`}
+							showImages={props.showFigureImages}
+							host={props.embedHost}
+							cell={props.figureCell}
+							maxRows={props.figureRows}
+							theme={currentTheme}
+						/>
+					)}
+				</Index>
+			</col>
 		);
 	}
 	if (kind === "thinking") {

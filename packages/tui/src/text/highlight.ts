@@ -9,6 +9,7 @@ import {
 	HighlightStream,
 	highlightCode as nativeHighlight,
 	supportsLanguage as nativeSupports,
+	warmHighlighter,
 } from "@oh-my-pi/pi-natives";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
@@ -62,6 +63,13 @@ function canHighlight(code: string, lang: string | undefined): lang is string {
 
 /** One row of highlighted code. */
 export type HighlightedLine = TspSpan[];
+
+let warming: Promise<undefined> | undefined;
+
+/** Initialize the process-lifetime native grammars on the blocking pool before interactive highlighting. */
+export function prepareHighlighting(): Promise<undefined> {
+	return (warming ??= warmHighlighter());
+}
 
 /** Whether `lang` (a name or alias: `ts`, `python`, `diff`) has a grammar. */
 export function supportsLanguage(lang: string): boolean {

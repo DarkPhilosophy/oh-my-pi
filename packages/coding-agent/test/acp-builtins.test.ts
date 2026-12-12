@@ -66,10 +66,10 @@ function createRuntime() {
 		// A typed title passes through uncarded; a bare /rename has nothing to generate from.
 		renameTitle: async (title?: string) => title || null,
 		_todoPhases: [] as TodoPhase[],
-		dispose: async () => { },
-		setTitleSystemPrompt: () => { },
-		refreshSkillsAndCommands: async () => { },
-		refreshProjectScope: async () => { },
+		dispose: async () => {},
+		setTitleSystemPrompt: () => {},
+		refreshSkillsAndCommands: async () => {},
+		refreshProjectScope: async () => {},
 		isFastModeEnabled: () => session.fastMode,
 		isUltrafastModeEnabled: () => false,
 		isSlowModeEnabled: () => false,
@@ -83,7 +83,7 @@ function createRuntime() {
 		},
 		// Custom messages recorded by the session, e.g. a `/move` notice.
 		_sentMessages: [] as Array<{ customType?: string; content?: string; display?: boolean; details?: unknown }>,
-		async abort() { },
+		async abort() {},
 		async withQueueDrainPaused(teardown: () => Promise<void>) {
 			await teardown();
 		},
@@ -103,19 +103,19 @@ function createRuntime() {
 			fakeSessionManager.appendCustomEntry("user_todo_edit", { phases });
 		},
 		getAsyncJobTree: () => null,
-		requestJobCaptions: () => { },
+		requestJobCaptions: () => {},
 		formatSessionAsText: () => "",
 		dumpLlmRequestToTmpDir: async () => undefined,
 		messages: [] as unknown[],
 		model: undefined as FakeModel | undefined,
 		settings,
-		compact: async (_args?: string) => { },
+		compact: async (_args?: string) => {},
 		getAvailableModels: (): FakeModel[] => [],
 		scopedModels: [],
 		modelRegistry: {
 			getAll: (): FakeModel[] => session.getAvailableModels(),
 			getAvailable: (): FakeModel[] => session.getAvailableModels(),
-			awaitBackgroundRefresh: async () => { },
+			awaitBackgroundRefresh: async () => {},
 		},
 		setModel: async (_model: unknown) => {},
 		setModelTemporary: async (_model: unknown, _thinkingLevel?: string) => {},
@@ -134,8 +134,8 @@ function createRuntime() {
 			output: (text: string) => {
 				output.push(text);
 			},
-			refreshCommands: () => { },
-			reloadPlugins: async () => { },
+			refreshCommands: () => {},
+			reloadPlugins: async () => {},
 			notifyTitleChanged: undefined as (() => Promise<void> | void) | undefined,
 			notifyConfigChanged: undefined as (() => Promise<void> | void) | undefined,
 		},
@@ -219,9 +219,9 @@ const outputCases: Array<{ cmd: string; failed?: boolean; out: Array<string | Re
 		failed: true,
 		out: ["Failed to export session: disk full"],
 		setup: t =>
-		(t.session.exportToHtml = async () => {
-			throw new Error("disk full");
-		}),
+			(t.session.exportToHtml = async () => {
+				throw new Error("disk full");
+			}),
 	},
 	{ cmd: "/todo", out: ["No todos. Use /todo append <task> to start one."] },
 	{
@@ -249,9 +249,9 @@ const outputCases: Array<{ cmd: string; failed?: boolean; out: Array<string | Re
 		failed: true,
 		out: ["Compaction failed: no available model"],
 		setup: t =>
-		(t.session.compact = async () => {
-			throw new Error("no available model");
-		}),
+			(t.session.compact = async () => {
+				throw new Error("no available model");
+			}),
 	},
 	{ cmd: "/mcp help", out: ["list", "enable", "disable", "remove", "reload"] },
 	{ cmd: "/mcp add", failed: true, out: ["Usage"] },
@@ -899,7 +899,7 @@ describe("/move", () => {
 		using target = TempDir.createSync("omp-move-target-");
 		const targetDir = target.path();
 		const originalProjectDir = getProjectDir();
-		const { output, runtime, fakeSessionManager } = createRuntime();
+		const { output, runtime, fakeSessionManager, session } = createRuntime();
 		const flush = spyOn(runtime.settings, "flush").mockResolvedValue(undefined);
 		const reloadForCwd = spyOn(runtime.settings, "reloadForCwd");
 		let configNotified = 0;
@@ -911,6 +911,8 @@ describe("/move", () => {
 			expect(reloadForCwd).toHaveBeenCalledWith(targetDir);
 			expect(configNotified).toBe(1);
 			expect(output[0]).toContain(`Moved to ${targetDir}.`);
+			// Nothing happened in the session yet: the model needs no notice.
+			expect(session._sentMessages).toEqual([]);
 			// Bash tools and discovery must run in the new project.
 			expect(getProjectDir()).toBe(path.resolve(targetDir));
 		} finally {
@@ -1225,13 +1227,13 @@ describe("settings, MCP, SSH, plugins, and context commands", () => {
 		const result = run("/compact", runtime);
 		try {
 			await Promise.race([entered.promise, result]);
-			expect(output).not.toContain("Compaction complete.");
+			expect(output).toEqual([]);
 		} finally {
 			release.resolve();
 			await result;
 		}
 		expect(await result).toEqual(CONSUMED);
-		expect(output[0]).toContain("Compaction complete.");
+		expect(output).toEqual(["Compacted."]);
 	});
 
 	it("/ssh add writes the parsed host config", async () => {

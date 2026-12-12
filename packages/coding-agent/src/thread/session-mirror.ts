@@ -284,6 +284,7 @@ export interface SessionViewState {
 	/** Tool calls emitted by the current run (kept live by a mid-turn transcript rebuild). */
 	runToolCallIds: string[];
 	systemPrompt: string[];
+	activeRepoRoot?: string;
 	skills: Skill[];
 	/** TTSR rules; null when the session has no TTSR manager. */
 	rules: Rule[] | null;
@@ -389,7 +390,7 @@ export type SessionHostProtocol = {
 		RoleModelCycleResult | undefined
 	>;
 	applyRoleModel: RpcMethod<[entry: ResolvedRoleModel], void>;
-	fetchUsageReports: RpcMethod<[signal?: AbortSignal], UsageReport[] | null>;
+	fetchUsageReports: RpcMethod<[signal?: AbortSignal, background?: boolean], UsageReport[] | null>;
 	runEphemeralTurn: RpcMethod<[args: EphemeralTurnOptions], EphemeralTurnResult>;
 	exportToHtml: RpcMethod<[outputPath?: string, useUserThemes?: boolean], string>;
 	enableIdleMaintenance: RpcMethod<[options: IdleMaintenanceOptions], void>;

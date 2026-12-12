@@ -23,6 +23,7 @@ import {
 import { widgetContext, widgetFor } from "@oh-my-pi/pi-tui/term/widgets";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage, logger } from "@oh-my-pi/pi-utils";
+import { feedback } from "../view-model/chrome/status-notice";
 import type { CollabUiRequestDraft, CollabUiSelectItem } from "@oh-my-pi/pi-wire";
 import type { CollabHost } from "../../collab/host";
 import type {
@@ -171,7 +172,6 @@ type RightWidgetEntry =
 	| ({ kind: "blocks"; blocks: RightWidgetPanelBlock[] } & OwnedWidget)
 	| ({ kind: "component"; view: WidgetView } & OwnedWidget);
 
-
 /** Both local and guest dialogs share the caller's lifetime. */
 
 function isWidgetBlock(value: unknown): value is ExtensionWidgetBlock {
@@ -274,7 +274,7 @@ export class ExtensionUiController {
 	 */
 	#denyingSteering: readonly AgentMessage[] | undefined;
 	#toolUIContext: ExtensionUIContext | undefined;
-	constructor(private ctx: InteractiveModeContext) { }
+	constructor(private ctx: InteractiveModeContext) {}
 
 	/** Ctrl+G in a dialog editor: the editor gets the terminal, the TUI stops rendering and reading keys until it exits. */
 	#editDialogExternally = async (text: string): Promise<string | null> => {
@@ -423,8 +423,8 @@ export class ExtensionUiController {
 				typeof themeArg === "string"
 					? await setTheme(themeArg)
 					: { success: false, error: "Direct theme object not supported" },
-			setFooter: () => { },
-			setHeader: () => { },
+			setFooter: () => {},
+			setHeader: () => {},
 			getToolsExpanded: () => this.ctx.toolOutputExpanded,
 			setToolsExpanded: expanded => this.ctx.setToolsExpanded(expanded),
 			openTerminal: launchTerminal,
@@ -507,7 +507,7 @@ export class ExtensionUiController {
 			reload: async () => {
 				await session.reload();
 				await this.#reloadTranscript();
-				this.ctx.showStatus("Reloaded session");
+				this.ctx.showStatus("Reloaded session", feedback.state);
 			},
 			newSession: async options => {
 				await this.ctx.prepareSessionSwitch();
@@ -533,7 +533,7 @@ export class ExtensionUiController {
 				this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 				await this.#reloadTranscript();
 				this.ctx.composer.setDraft(result.selectedText, result.selectedImages);
-				this.ctx.showStatus("Branched to new session");
+				this.ctx.showStatus("Branched to new session", feedback.state);
 				return { cancelled: false };
 			},
 			navigateTree: async (targetId, options) => {
@@ -545,7 +545,7 @@ export class ExtensionUiController {
 				if (result.editorText && !this.ctx.composer.text().trim()) {
 					this.ctx.composer.setDraft(result.editorText, result.editorImages);
 				}
-				this.ctx.showStatus("Navigated to selected point");
+				this.ctx.showStatus("Navigated to selected point", feedback.state);
 				return { cancelled: false };
 			},
 			compact: async instructionsOrOptions => {
@@ -621,14 +621,14 @@ export class ExtensionUiController {
 				const entry: RightWidgetEntry = next
 					? { kind: "component", view: next, ...position }
 					: {
-						kind: "blocks",
-						blocks: blocks
-							? blocks.filter(block => block.lines.length > 0).map(block => ({ ...block }))
-							: lines?.length
-								? [{ lines: lines.map(String) }]
-								: [],
-						...position,
-					};
+							kind: "blocks",
+							blocks: blocks
+								? blocks.filter(block => block.lines.length > 0).map(block => ({ ...block }))
+								: lines?.length
+									? [{ lines: lines.map(String) }]
+									: [],
+							...position,
+						};
 				this.ctx.hud.widgets.set(key, undefined);
 				this.#rightWidgets.set(key, entry);
 				if (entry.kind === "blocks" && entry.blocks.length === 0) this.#widgetLayoutCache.delete(key);
@@ -695,7 +695,9 @@ export class ExtensionUiController {
 	#rightWidgetLines(width: number, paint: RightPanelPainter): RightPanelBlock[] {
 		// Right blocks fit independently, sorted by priority, height, then registration order.
 		const runner = this.ctx.session.extensionRunner;
-		const visible = [...this.#rightWidgets].filter(([, entry]) => !entry.owner || !runner?.isExtensionSuspended(entry.owner));
+		const visible = [...this.#rightWidgets].filter(
+			([, entry]) => !entry.owner || !runner?.isExtensionSuspended(entry.owner),
+		);
 		const blocks = visible.flatMap(([key, entry], widgetIndex) =>
 			this.#rightWidgetBlocks(entry, width, paint).map((block, blockIndex) => ({
 				lines: block.lines,
@@ -937,42 +939,42 @@ export class ExtensionUiController {
 					let node: UiNode | undefined;
 					slot.set(
 						() =>
-						(node = singleNode(
-							ApprovalDialog({
-								prompt: prompt.compact,
-								onApprove: answer,
-								onDeny: () => settle("Deny"),
-								options: {
-									fullPrompt: prompt.full,
-									strictKeys: cfgToolsApprovalKeys.get(this.ctx.settings) === "strict",
-									timeout: dialogOptions?.timeout,
-									onTimeout: dialogOptions?.onTimeout,
-									onTimeoutStart: dialogOptions?.onTimeoutStart,
-									onTimeoutReset: dialogOptions?.onTimeoutReset,
-									...(sessionLabel ? { session: { label: sessionLabel } } : {}),
-									...(grants.length > 0 ? { grants } : {}),
-									draft: {
-										hasDraft: () => composer.text().length > 0 || composer.pendingImages.length > 0,
-										handleInput: key => {
-											if (this.ctx.keybindings.matches(key, "app.clear")) composer.clearDraft();
-											else if (this.ctx.keybindings.matches(key, "app.clipboard.pasteImage"))
-												void this.ctx.handleImagePaste();
-											else if (!composer.handleDraftKey(key))
-												widgetFor(field)?.key?.(field, key, fieldContext());
-										},
-										handlePaste: paste => {
-											if (!bubblePaste(path, paste))
-												widgetFor(field)?.paste?.(field, paste, fieldContext());
+							(node = singleNode(
+								ApprovalDialog({
+									prompt: prompt.compact,
+									onApprove: answer,
+									onDeny: () => settle("Deny"),
+									options: {
+										fullPrompt: prompt.full,
+										strictKeys: cfgToolsApprovalKeys.get(this.ctx.settings) === "strict",
+										timeout: dialogOptions?.timeout,
+										onTimeout: dialogOptions?.onTimeout,
+										onTimeoutStart: dialogOptions?.onTimeoutStart,
+										onTimeoutReset: dialogOptions?.onTimeoutReset,
+										...(sessionLabel ? { session: { label: sessionLabel } } : {}),
+										...(grants.length > 0 ? { grants } : {}),
+										draft: {
+											hasDraft: () => composer.text().length > 0 || composer.pendingImages.length > 0,
+											handleInput: key => {
+												if (this.ctx.keybindings.matches(key, "app.clear")) composer.clearDraft();
+												else if (this.ctx.keybindings.matches(key, "app.clipboard.pasteImage"))
+													void this.ctx.handleImagePaste();
+												else if (!composer.handleDraftKey(key))
+													widgetFor(field)?.key?.(field, key, fieldContext());
+											},
+											handlePaste: paste => {
+												if (!bubblePaste(path, paste))
+													widgetFor(field)?.paste?.(field, paste, fieldContext());
+											},
 										},
 									},
-								},
-							}),
-						)),
+								}),
+							)),
 					);
 					if (node) this.ctx.shell.focus(node);
 					// Its submissions steer this (main) session, even from a focused agent's view.
 					this.ctx.approvalOwnsComposer = true;
-					const releaseComposerOwner = node ? this.#claimComposerOwner(node, () => true) : () => { };
+					const releaseComposerOwner = node ? this.#claimComposerOwner(node, () => true) : () => {};
 					return () => {
 						this.ctx.approvalOwnsComposer = false;
 						releaseComposerOwner();
@@ -1061,9 +1063,9 @@ export class ExtensionUiController {
 				result.kind === "unavailable"
 					? localWinner
 					: {
-						remote: true,
-						value: result.kind === "answered" ? result.value : undefined,
-					},
+							remote: true,
+							value: result.kind === "answered" ? result.value : undefined,
+						},
 			),
 		]);
 		(winner.remote ? localAbort : remoteAbort).abort();
@@ -1230,9 +1232,9 @@ export class ExtensionUiController {
 					onPasteClipboard: () => this.ctx.handleImagePaste(),
 					...(dialogOptions.acceptImages
 						? {
-							onPasteImage: () => void this.ctx.handleImagePaste(),
-							onPasteImagePath: (path: string) => void this.ctx.handleImagePathPaste(path),
-						}
+								onPasteImage: () => void this.ctx.handleImagePaste(),
+								onPasteImagePath: (path: string) => void this.ctx.handleImagePathPaste(path),
+							}
 						: {}),
 				},
 				{
@@ -1269,6 +1271,7 @@ export class ExtensionUiController {
 								node: askNode,
 								attachImage: (image, dims) => void model.attachImage(image, dims),
 								setText: text => void model.setBoxText(text),
+								insertText: text => model.insertText(text),
 							};
 							const takesImages = computed(() => model.imagesTaken());
 							effect(() => {
@@ -1307,11 +1310,11 @@ export class ExtensionUiController {
 			const model = new SwipeDeckModel(
 				form,
 				{
-					onSubmit: data => settle({ data }),
+					onSubmit: result => settle(result),
 					onCancel: () => settle(undefined),
-					onTimeout: data => {
+					onTimeout: result => {
 						dialogOptions.onTimeout?.();
-						settle({ data, timedOut: true });
+						settle({ ...result, timedOut: true });
 					},
 					claimKeys: () => this.focusAsk(),
 					releaseKeys: () => this.#focusComposer(),
@@ -1337,7 +1340,7 @@ export class ExtensionUiController {
 			return () => {
 				// Closed by its signal (a message sent instead, the turn aborted): the cards swiped so far go along.
 				if (signal?.aborted) {
-					const given = givenFormAnswers(form, { data: model.data() });
+					const given = givenFormAnswers(form, model.result());
 					if (given) dialogOptions.onAbandon?.(given);
 				}
 				unmount();
@@ -1387,7 +1390,7 @@ export class ExtensionUiController {
 			[card.yes, card.no].map(label => sanitizeCarriageReturns(label)),
 			[ASK_SKIP_CARD_OPTION],
 		);
-		const choice = await this.#requestGuestUiString(
+		const choice = await this.#requestGuestAsk(
 			host,
 			{
 				kind: "select",
@@ -1433,23 +1436,23 @@ export class ExtensionUiController {
 			if (other !== undefined) checkedIndices.push(labels.length);
 			const request: CollabUiRequestDraft = field.multi
 				? {
-					kind: "select",
-					title: question,
-					options: [...rows, ASK_NEXT_OPTION],
-					selectionMarker: "checkbox",
-					checkedIndices,
-					markableCount: rows.length,
-					helpText: guestToggleHelpText(),
-				}
+						kind: "select",
+						title: question,
+						options: [...rows, ASK_NEXT_OPTION],
+						selectionMarker: "checkbox",
+						checkedIndices,
+						markableCount: rows.length,
+						helpText: guestToggleHelpText(),
+					}
 				: {
-					kind: "select",
-					title: question,
-					options: rows,
-					initialIndex: Math.max(0, preselected),
-					selectionMarker: "radio",
-					helpText: guestAskHelpText("select"),
-				};
-			const choice = await this.#requestGuestUiString(host, request, signal);
+						kind: "select",
+						title: question,
+						options: rows,
+						initialIndex: Math.max(0, preselected),
+						selectionMarker: "radio",
+						helpText: guestAskHelpText("select"),
+					};
+			const choice = await this.#requestGuestAsk(host, request, signal);
 			if (choice.kind !== "answered") return choice;
 			if (field.multi && choice.value === ASK_NEXT_OPTION) {
 				return { kind: "answered", value: choiceValue(field, checked, other) };
@@ -1460,7 +1463,7 @@ export class ExtensionUiController {
 					continue;
 				}
 				// A free-text answer on one line.
-				const typed = await this.#requestGuestUiString(host, { kind: "editor", title: question }, signal);
+				const typed = await this.#requestGuestAsk(host, { kind: "editor", title: question }, signal);
 				if (typed.kind === "unavailable") return typed;
 				const text = typed.kind === "answered" ? typed.value.replace(/[\r\n]+/g, " ") : undefined;
 				// A cancelled or blank Other answer re-shows a radio group's options, leaves a checkbox's Other unchecked.
@@ -1494,7 +1497,7 @@ export class ExtensionUiController {
 		let text = field.value;
 		let error: string | undefined;
 		while (true) {
-			const input = await this.#requestGuestUiString(
+			const input = await this.#requestGuestAsk(
 				host,
 				{
 					kind: "editor",
@@ -1594,6 +1597,7 @@ export class ExtensionUiController {
 							if (marker) editor?.paste(marker);
 						},
 						setText: text => editor?.setText(text),
+						insertText: text => editor?.paste(text),
 					};
 				return promise;
 			};
@@ -1609,17 +1613,17 @@ export class ExtensionUiController {
 						),
 					onImagePrompt: dialogOptions.acceptImages
 						? (prompt, prefill) =>
-							askPrompt(
-								prompt,
-								prefill?.text,
-								{
-									acceptImages: true,
-									images: prefill?.images,
-									onPasteImage: () => this.ctx.handleImagePaste(),
-									onPasteImagePath: path => this.ctx.handleImagePathPaste(path),
-								},
-								value => value,
-							)
+								askPrompt(
+									prompt,
+									prefill?.text,
+									{
+										acceptImages: true,
+										images: prefill?.images,
+										onPasteImage: () => this.ctx.handleImagePaste(),
+										onPasteImagePath: path => this.ctx.handleImagePathPaste(path),
+									},
+									value => value,
+								)
 						: undefined,
 				},
 				{
@@ -1677,9 +1681,9 @@ export class ExtensionUiController {
 		const baseOptions: CollabUiSelectItem[] = question.options.map((option, index) =>
 			option.description?.trim()
 				? {
-					label: displayLabels[index]!,
-					description: sanitizeCarriageReturns(option.description.trim()),
-				}
+						label: displayLabels[index]!,
+						description: sanitizeCarriageReturns(option.description.trim()),
+					}
 				: displayLabels[index]!,
 		);
 		const markableCount = question.options.length;
@@ -1689,32 +1693,32 @@ export class ExtensionUiController {
 		while (true) {
 			const request: CollabUiRequestDraft = question.multi
 				? {
-					kind: "select",
-					title: displayQuestion,
-					// Next is always offered: an empty answer is the guest's to give, as in the local dialog.
-					options: [...baseOptions, ASK_OTHER_OPTION, ASK_NEXT_OPTION, ASK_CHAT_OPTION],
-					selectionMarker: "checkbox",
-					checkedIndices: question.options.flatMap((option, index) =>
-						selected.has(option.label) ? [index] : [],
-					),
-					markableCount,
-					helpText: guestToggleHelpText(),
-				}
+						kind: "select",
+						title: displayQuestion,
+						// Next is always offered: an empty answer is the guest's to give, as in the local dialog.
+						options: [...baseOptions, ASK_OTHER_OPTION, ASK_NEXT_OPTION, ASK_CHAT_OPTION],
+						selectionMarker: "checkbox",
+						checkedIndices: question.options.flatMap((option, index) =>
+							selected.has(option.label) ? [index] : [],
+						),
+						markableCount,
+						helpText: guestToggleHelpText(),
+					}
 				: {
-					kind: "select",
-					title: displayQuestion,
-					options: [...baseOptions, ASK_OTHER_OPTION, ASK_CHAT_OPTION],
-					initialIndex,
-					selectionMarker: "radio",
-					markableCount,
-					helpText: guestAskHelpText("select"),
-				};
-			const choice = await this.#requestGuestUiString(host, request, signal);
+						kind: "select",
+						title: displayQuestion,
+						options: [...baseOptions, ASK_OTHER_OPTION, ASK_CHAT_OPTION],
+						initialIndex,
+						selectionMarker: "radio",
+						markableCount,
+						helpText: guestAskHelpText("select"),
+					};
+			const choice = await this.#requestGuestAsk(host, request, signal);
 			if (choice.kind !== "answered") return choice;
 			if (choice.value === ASK_CHAT_OPTION) return { kind: "answered", value: "chat" };
 			if (question.multi && choice.value === ASK_NEXT_OPTION) break;
 			if (choice.value === ASK_OTHER_OPTION) {
-				const input = await this.#requestGuestUiString(
+				const input = await this.#requestGuestAsk(
 					host,
 					{
 						kind: "editor",
@@ -1749,13 +1753,14 @@ export class ExtensionUiController {
 		};
 	}
 
-	async #requestGuestUiString(
+	async #requestGuestAsk(
 		host: CollabHost,
 		request: CollabUiRequestDraft,
 		signal: AbortSignal,
 	): Promise<GuestResult<string>> {
 		const remote = host.requestGuestUi(request, signal, {
 			retainOnReconnect: true,
+			ask: true,
 		});
 		if (!remote) return { kind: "unavailable" };
 		const result = await remote;
@@ -2125,7 +2130,7 @@ export class ExtensionUiController {
 	#sendExtensionUserMessage: SendUserMessageHandler = (content, options) => {
 		if (this.#rejectGuestExtensionTurn()) {
 			const denied = Promise.reject(new Error("Extension-initiated turns are host-only during a collab session"));
-			denied.catch(() => { });
+			denied.catch(() => {});
 			return denied;
 		}
 		const task = this.ctx.session.sendUserMessage(content, options);

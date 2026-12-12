@@ -57,10 +57,8 @@ export interface TerminalDriverOptions extends ProcessInputOptions {
 }
 
 /** The full terminal driver plus what the app and painters reach beyond the contract. */
-export interface ProcessTerminalDriver extends TerminalDriver, Pick<
-	TerminalInput,
-	"tspExpected" | "onHelloSettled" | "refreshAppearance"
-> {
+export interface ProcessTerminalDriver
+	extends TerminalDriver, Pick<TerminalInput, "tspExpected" | "onHelloSettled" | "refreshAppearance"> {
 	readonly identity: TerminalIdentity;
 	/** Inline images: painters ask it for rows, frames carry its sequences. */
 	readonly images: TerminalImages;
@@ -185,6 +183,8 @@ export function createTerminalDriver(
 		options.resizeScrollback ?? SCROLLBACK_MODES[env.PI_TUI_RESIZE_SCROLLBACK ?? ""] ?? "preserve";
 	const forcedInPlace = options.inPlaceResize ?? envFlag(env.PI_TUI_RESIZE_IN_PLACE);
 	const multiplexed = (): boolean => terminal.identity.multiplexer !== null;
+	// Inside a multiplexer the mux, not conhost, owns the grid and answers the cursor report.
+	const hostOwnsGrid = (): boolean => terminal.identity.conpty && !multiplexed();
 	const warp = (): boolean => terminal.identity.id === "warp";
 
 	const kittyReady = signal(true);
@@ -259,7 +259,9 @@ export function createTerminalDriver(
 		if (!stream) return false;
 		const pending = stream.pending();
 		sampleStall(pending);
-		if (pending <= limit) return false;
+		// ConPTY can resize while an async write is in flight. Don't queue more frames against
+		// the submitted grid; redraw at the current geometry once the outstanding bytes drain.
+		if (pending === 0 || (!hostOwnsGrid() && pending <= limit)) return false;
 		if (!deferred) {
 			const registration = {};
 			deferred = registration;
@@ -269,8 +271,9 @@ export function createTerminalDriver(
 				emitResize();
 			});
 			// The stream may have drained while the listener was being registered.
-			return deferred === registration || stream.pending() > limit;
+			return deferred === registration || stream.pending() > (hostOwnsGrid() ? 0 : limit);
 		}
+		// A stream without fd backpressure can report itself drained synchronously.
 		return true;
 	};
 
@@ -283,8 +286,7 @@ export function createTerminalDriver(
 		rows: terminal.rows,
 		synchronizedOutput: () => terminal.capabilities.synchronizedOutput,
 		multiplexer: multiplexed,
-		// Inside a multiplexer the mux, not conhost, owns the grid and answers the cursor report.
-		hostOwnsGrid: () => terminal.identity.conpty && !multiplexed(),
+		hostOwnsGrid,
 		warp,
 		// Herdr: an alt-screen switch toggles its scrollbar gutter (#8433), changing pane width by one
 		// column and looping resize -> ?1049h/l -> SIGWINCH. Repaint in place like Warp outside muxes.

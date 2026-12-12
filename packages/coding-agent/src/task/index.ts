@@ -26,6 +26,7 @@ import type { Usage } from "@oh-my-pi/pi-ai";
 import { $env, isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "..";
 import type { EffectiveExtensionRoots } from "../capability/types";
+import { normalizeModelPatternList, resolveEffectiveAgentModelSelection } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import taskDescriptionTemplate from "../prompts/tools/task.md" with { type: "text" };
 import taskAsyncContractTemplate from "../prompts/tools/task-async-contract.md" with { type: "text" };
@@ -33,7 +34,7 @@ import taskCoordinationAdvisoryTemplate from "../prompts/tools/task-coordination
 import taskFollowUpTemplate from "../prompts/tools/task-follow-up.md" with { type: "text" };
 import taskSpawnFeedbackTemplate from "../prompts/tools/task-spawn-feedback.md" with { type: "text" };
 import taskSpecializationAdvisoryTemplate from "../prompts/tools/task-specialization-advisory.md" with { type: "text" };
-import { AgentRegistry, isResumable } from "../registry/agent-registry";
+import { AgentRegistry, agentTranscriptStorage, isResumable } from "../registry/agent-registry";
 import { truncateForPrompt } from "../tools/approval";
 import { hasWaitTool } from "../tools/wait";
 import { IrcBus } from "../irc/bus";
@@ -46,7 +47,7 @@ import type { AgentProgress, SingleResult, TaskItem, TaskParams, TaskToolDetails
 import { AsyncJobError, type AsyncJobManagerApi } from "../async";
 import { cancelAgentRegistration } from "../async/job-control";
 import { AGENT_KILL_LABEL } from "../session/messages";
-import { hasResolvableTranscript } from "../internal-urls/registry-helpers";
+import { callerTranscriptStorage, hasResolvableTranscript } from "../internal-urls/registry-helpers";
 import { type DiscoveryResult, discoverAgents, getAgentDiscoverySources } from "./discovery";
 import { createEvalCustomTools, describeEvalTools, evalToolsEnabled } from "./eval-tools";
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "./model-approval";
@@ -70,6 +71,7 @@ import type { TextTap } from "../job-widgets/text-tap";
 import type { SubagentToolResult, WakeJobUpdate } from "./executor";
 import { appendToolResult, createTaskWidgetInputs } from "./widget-inputs";
 import {
+	cfgTaskAgentModelOverrides,
 	cfgTaskBatch,
 	cfgTaskDisabledAgents,
 	cfgTaskEnableEffort,
@@ -159,6 +161,9 @@ interface TaskDescriptionOptions {
 	ircEnabled: boolean;
 	asyncGuidance: string;
 	parentSpawns: string;
+	strictSchemaDefault: boolean;
+	/** Resolves `task.agentModelOverrides` and role aliases so each agent names the model it runs on. */
+	settings: Settings;
 }
 
 /** Render the tool description from a cached agent list and current settings. */
@@ -174,9 +179,15 @@ function renderDescription(options: TaskDescriptionOptions): string {
 		const allowed = new Set(spawnPolicy.allowedAgents);
 		filteredAgents = filteredAgents.filter(agent => allowed.has(agent.name));
 	}
+	const overrides = cfgTaskAgentModelOverrides.get(options.settings);
 	const renderedAgents = filteredAgents.map(agent => ({
 		name: agent.name,
 		description: agent.description,
+		...configuredAgentModels(
+			agent,
+			Object.hasOwn(overrides, agent.name) ? overrides[agent.name] : undefined,
+			options.settings,
+		),
 		readOnly: isReadOnlyAgent(agent),
 		// Declared grant so the spawner routes on capability (e.g. no shell); unset = full toolset.
 		// `yield` is internal plumbing, never a capability the spawner routes on.
@@ -205,7 +216,32 @@ function renderDescription(options: TaskDescriptionOptions): string {
 		hasModelMentions: options.sessionAgents.length > 0,
 		ircEnabled: options.ircEnabled,
 		asyncGuidance: options.asyncGuidance,
+		strictSchemaDefault: options.strictSchemaDefault,
 	});
+}
+
+/**
+ * The model candidates an agent's override or frontmatter configures, in the order the spawn
+ * tries them, with role aliases expanded (`@slow` names models, not the role's usual one).
+ * `modelRole` is set only when the whole selector is one role alias. Static config only, so
+ * the description stays prompt-cache stable; which candidate is available is decided at spawn.
+ * Empty when the agent follows the caller's model.
+ */
+function configuredAgentModels(
+	agent: AgentDefinition,
+	override: string | string[] | undefined,
+	settings: Settings,
+): { models?: string[]; modelRole?: string } {
+	const { source, patterns } = resolveEffectiveAgentModelSelection({
+		settingsOverride: override,
+		agentModel: agent.model,
+		settings,
+	});
+	if (source === undefined || patterns.length === 0) return {};
+	const selectors = normalizeModelPatternList(source);
+	const [selector] = selectors;
+	const isRole = selectors.length === 1 && selector.startsWith("@") && selector !== patterns[0];
+	return isRole ? { models: patterns, modelRole: selector } : { models: patterns };
 }
 /**
  * Append the spawn advisory to a result's first text part (or as a new part). Returns a fresh result
@@ -914,6 +950,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			ircEnabled: isSessionIrcEnabled(this.session),
 			asyncGuidance: this.delegationGuidance,
 			parentSpawns: this.session.getSessionSpawns() ?? "*",
+			strictSchemaDefault: this.session.outputSchemaMode === "strict",
+			settings: this.session.settings,
 		});
 	}
 	private constructor(
@@ -980,6 +1018,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		if (!manager) {
 			manager = new AgentOutputManager(this.session.getArtifactsDir ?? (() => null), {
 				settings: this.session.settings,
+				sessionStorage: this.session.sessionManager?.getStorage?.(),
 			});
 			this.session.agentOutputManager = manager;
 		}
@@ -1587,8 +1626,14 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			const isolated = spawnParams.isolated === true;
 			// A failed or killed run may never have written the transcript a revival
 			// reads, so a resumable-looking ref alone does not make it messageable.
-			const transcriptAvailable = await hasResolvableTranscript(agentId);
-			const ref = AgentRegistry.global().get(agentId);
+			const caller = {
+				sessionFile: this.session.getSessionFile() ?? undefined,
+				sessionStorage: this.session.sessionManager?.getStorage?.(),
+			};
+			const transcriptAvailable = await hasResolvableTranscript(agentId, caller);
+			const candidate = AgentRegistry.global().get(agentId);
+			const ref =
+				candidate && agentTranscriptStorage(candidate) === callerTranscriptStorage(caller) ? candidate : undefined;
 			return `\n\n${prompt.render(taskFollowUpTemplate, {
 				agentId,
 				aborted,
@@ -1677,6 +1722,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				);
 				if (!permitHeld || runSignal.aborted) {
 					progress.status = "aborted";
+					// Publish the aborted card before throwing: nothing else settles a run that never started.
+					await reportProgress(
+						`Aborted background task ${agentId} before execution`,
+						buildDetails() as unknown as Record<string, unknown>,
+					);
 					throw new Error("Aborted before execution");
 				}
 				try {

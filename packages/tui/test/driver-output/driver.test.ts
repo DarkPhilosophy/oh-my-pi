@@ -11,6 +11,7 @@ import { createRoot, jsx, signal } from "@oh-my-pi/pi-tui";
 import { createSurface, settle } from "@oh-my-pi/pi-tui/surface";
 import { TermBackend } from "@oh-my-pi/pi-tui/term/backend";
 import { jamoWidth, setJamoWidth } from "@oh-my-pi/pi-tui/text/width";
+import { KittyTerminal } from "kitty-vt-wasm";
 import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
 
 import { terminalCapabilities } from "../helpers/Utui1";
@@ -67,7 +68,7 @@ class FakeInput implements TerminalInput {
 	}
 
 	onCapabilities(_listener: (capabilities: TerminalCapabilities) => void): () => void {
-		return () => { };
+		return () => {};
 	}
 
 	rearmsPaste = false;
@@ -81,13 +82,13 @@ class FakeInput implements TerminalInput {
 	}
 	readonly tspExpected = false;
 	onHelloSettled(): () => void {
-		return () => { };
+		return () => {};
 	}
-	setTitle(): void { }
-	setMouse(): void { }
-	refreshAppearance(): void { }
-	setProgress(): void { }
-	setCursorShape(): void { }
+	setTitle(): void {}
+	setMouse(): void {}
+	refreshAppearance(): void {}
+	setProgress(): void {}
+	setCursorShape(): void {}
 
 	switchScreen(alternate: boolean): ScreenSwitch {
 		return alternate
@@ -125,7 +126,7 @@ function makeDriver(
 			write: data => {
 				out += data;
 			},
-			flush: async () => { },
+			flush: async () => {},
 			...sink,
 		},
 		input: port => {
@@ -160,7 +161,13 @@ describe("createTerminalDriver", () => {
 
 	it("delays the first Ghostty Kitty image through the startup settle window", async () => {
 		vi.useFakeTimers();
-		const { driver, output } = makeDriver({ id: "ghostty" }, {}, {}, undefined, terminalCapabilities({ images: "kitty" }));
+		const { driver, output } = makeDriver(
+			{ id: "ghostty" },
+			{},
+			{},
+			undefined,
+			terminalCapabilities({ images: "kitty" }),
+		);
 		const render = () =>
 			createRoot(dispose => {
 				try {
@@ -212,7 +219,7 @@ describe("createTerminalDriver", () => {
 		const seen: string[] = [];
 		const label = (event: InputEvent) => (event.type === "osc" ? event.raw : event.type);
 		// The first listener opens a page (a new listener) and closes another, as Esc Esc's rewind does.
-		let unsubscribeLate: () => void = () => { };
+		let unsubscribeLate: () => void = () => {};
 		driver.onInput(event => {
 			seen.push(`opener:${label(event)}`);
 			if (label(event) !== "first") return;
@@ -434,6 +441,55 @@ describe("createTerminalDriver terminal quirks", () => {
 		}
 	});
 
+	it("does not deliver a superseded ConPTY frame after widening back to 144 columns", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tui-conpty-resize-"));
+		const output = path.join(dir, "frames.bin");
+		const fd = fs.openSync(output, "w");
+		vi.useFakeTimers();
+		try {
+			const sink = streamSink({ write: () => true, once: () => {}, isTTY: true, fd }, { conpty: () => true });
+			const term = KittyTerminal.createSync({ columns: 144, rows: 6, scrollback: 0 });
+			const { driver, input } = await setup({ conpty: true }, sink, { HC_TERMINAL_ID: "t7" }, (_, input) => {
+				input.resize(144, 6);
+			});
+			try {
+				const present = (row: string) => driver.present({ viewport: [row], cursor: null });
+				await sink.flush();
+				present("a".repeat(144));
+				await sink.flush();
+				const beforeResize = await Bun.file(output).text();
+				term.write(beforeResize);
+				term.resize(102, 6);
+				input.resize(102, 6);
+				vi.advanceTimersByTime(100);
+
+				// Neither fd callback can run before the geometry changes again.
+				present("b".repeat(102));
+				const superseded = "c".repeat(102);
+				present(superseded);
+				term.resize(144, 6);
+				input.resize(144, 6);
+				const restored = "d".repeat(144);
+				driver.onResize(() => present(restored));
+				vi.advanceTimersByTime(100);
+				await sink.flush();
+				await sink.flush(); // The first drain can submit the current-width repaint.
+
+				const delivered = (await Bun.file(output).text()).slice(beforeResize.length);
+				expect(delivered).not.toContain(superseded);
+				term.write(delivered);
+				expect(term.line(0)).toBe(restored);
+			} finally {
+				await driver.stop();
+				term.dispose();
+			}
+		} finally {
+			vi.useRealTimers();
+			fs.closeSync(fd);
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	// Herdr toggles its scrollbar gutter on an alternate-screen switch, resizing the pane again (#8433).
 	it("repaints a settled resize in place inside Herdr instead of replaying history", async () => {
 		const cases: Record<string, [Partial<TerminalIdentity>, Record<string, string>]> = {
@@ -489,7 +545,7 @@ describe("createTerminalDriver terminal quirks", () => {
 		vi.useFakeTimers();
 		try {
 			let pending = 0;
-			const { driver } = await setup({}, { pending: () => pending, onDrain: () => { } });
+			const { driver } = await setup({}, { pending: () => pending, onDrain: () => {} });
 
 			const reasons: string[] = [];
 			driver.onDisconnect(reason => reasons.push(reason));

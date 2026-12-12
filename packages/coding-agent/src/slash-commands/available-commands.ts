@@ -84,7 +84,7 @@ export async function buildAvailableSlashCommands(
 			aliases: command.aliases,
 			description: command.acpDescription ?? command.description,
 			input: hint ? { hint } : undefined,
-			subcommands: command.subcommands,
+			subcommands: command.subcommands?.map(({ name, description, usage }) => ({ name, description, usage })),
 			source: "builtin",
 			owner: command.owner ?? (command.handle ? "daemon" : "client"),
 		});

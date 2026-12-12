@@ -150,7 +150,6 @@ import { DownloadManager, type BrowserDownload, fetchFileFromPage } from "./down
 import { InitScriptManager, type InitScriptInfo } from "./init-scripts";
 import { applyInsecure } from "./open-options";
 import { explainFirefoxConnectError, firefoxWorkerTransport } from "./relay/firefox";
-import { FOREIGN_FRAME_REFUSAL } from "./relay/protocol";
 import type { TabNavigation } from "./relay/protocol";
 import { describeWithheldPage, type WithheldPage, withheldPage } from "./relay/withheld";
 import {
@@ -248,10 +247,9 @@ import {
 	formatScreenshotLegend,
 	installScreenshotAnnotations,
 	type PdfOptions,
-	pngPixelChangeRatio,
 	type ScreenshotAnnotationTarget,
 	type ScreenshotChangeResult,
-	type ScreenshotHistory,
+	ScreenshotHistory,
 	type ScreenshotOptions,
 	type ScreenshotRun,
 	screenshotArea,
@@ -354,7 +352,7 @@ declare module "devtools-protocol/types/protocol-mapping" {
 }
 
 declare global {
-	interface Element extends HTMLElement { }
+	interface Element extends HTMLElement {}
 	function getComputedStyle(element: Element): Record<string, unknown>;
 	var innerWidth: number;
 	var innerHeight: number;
@@ -714,7 +712,7 @@ async function runGuardedHandleAction<T>(
 	if (state.invalidatedBy) {
 		throw new ToolError(
 			`${label} cannot run: this handle was invalidated after ${state.invalidatedBy} timed out; ` +
-			"run tab.observe() or tab.ariaSnapshot() to resolve a fresh handle",
+				"run tab.observe() or tab.ariaSnapshot() to resolve a fresh handle",
 		);
 	}
 	throwIfAborted(signal);
@@ -883,10 +881,10 @@ function waitInPage(
 		MutationObserver: new (callback: () => void) => Observer;
 	};
 	// Async functions use the realm's intrinsic Promise even when the page replaces the global constructor.
-	const IntrinsicPromise = (async () => { })().constructor as PromiseConstructor;
+	const IntrinsicPromise = (async () => {})().constructor as PromiseConstructor;
 	const { promise, resolve, reject } = IntrinsicPromise.withResolvers<unknown>();
 	// The host attaches to this promise in its next protocol call, after the page's rejection checkpoint.
-	void promise.catch(() => { });
+	void promise.catch(() => {});
 	let settled = false;
 	let observer: Observer | undefined;
 	let frame: number | undefined;
@@ -1004,7 +1002,7 @@ function createRunPage(page: Page, signal: AbortSignal): Page {
 					);
 					let poller: JSHandle<PagePoller> | undefined;
 					const stop = () => {
-						if (poller) void target.evaluate(held => held.stop(), poller).catch(() => { });
+						if (poller) void target.evaluate(held => held.stop(), poller).catch(() => {});
 					};
 					try {
 						throwIfAborted(evalSignal);
@@ -1023,13 +1021,13 @@ function createRunPage(page: Page, signal: AbortSignal): Page {
 					} finally {
 						evalSignal.removeEventListener("abort", stop);
 						if (poller) {
-							await target.evaluate(held => held.stop(), poller).catch(() => { });
+							await target.evaluate(held => held.stop(), poller).catch(() => {});
 							await poller.dispose();
 						}
 						await predicate.dispose();
 					}
 				};
-				for (; ;) {
+				for (;;) {
 					if (waitSignal.aborted) throw waitSignal.reason;
 					const left = Math.max(0, deadline - Date.now());
 					// The deadline also bounds a predicate that never settles, not only the polls between attempts.
@@ -1044,7 +1042,7 @@ function createRunPage(page: Page, signal: AbortSignal): Page {
 							.then(value => {
 								if (evalSignal.aborted) return value.dispose();
 							})
-							.catch(() => { });
+							.catch(() => {});
 						const value = await untilAborted(evalSignal, () => pending);
 						let returned = false;
 						try {
@@ -1056,7 +1054,7 @@ function createRunPage(page: Page, signal: AbortSignal): Page {
 						} finally {
 							if (!returned) {
 								const cleanup = value.dispose();
-								void cleanup.catch(() => { });
+								void cleanup.catch(() => {});
 								await untilAborted(evalSignal, () => cleanup);
 							}
 						}
@@ -1344,10 +1342,10 @@ function redactUrlCredentials(url: string): string {
 }
 
 /** `tab.goto` outlasted its budget; the page stays on what loaded. */
-class NavigationTimeoutError extends ToolError { }
+class NavigationTimeoutError extends ToolError {}
 
 /** The page's renderer crashed; every later call on the page stalls until its timeout. */
-class RendererCrashedError extends ToolError { }
+class RendererCrashedError extends ToolError {}
 
 /**
  * The worker's Puppeteer page no longer reaches its target (its main frame detached, or its CDP session closed), so
@@ -2112,11 +2110,11 @@ export function parseAriaSnapshotLines(snapshot: string): AriaSnapshotLine[] {
 		const boxMatch = /\[box=(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)\]/.exec(metadata);
 		const box = boxMatch
 			? {
-				x: Number(boxMatch[1]),
-				y: Number(boxMatch[2]),
-				width: Number(boxMatch[3]),
-				height: Number(boxMatch[4]),
-			}
+					x: Number(boxMatch[1]),
+					y: Number(boxMatch[2]),
+					width: Number(boxMatch[3]),
+					height: Number(boxMatch[4]),
+				}
 			: undefined;
 		for (const depth of boxesByDepth.keys()) {
 			if (depth >= indent) boxesByDepth.delete(depth);
@@ -2204,9 +2202,9 @@ export async function collectBiDiObservationEntries(
 	const entries: ObservationEntry[] = [];
 	const viewport = options.viewportOnly
 		? ((await page.evaluate(() => ({ width: innerWidth, height: innerHeight }))) as {
-			width: number;
-			height: number;
-		})
+				width: number;
+				height: number;
+			})
 		: undefined;
 	for (const node of parseAriaSnapshotLines(snapshot)) {
 		const requiresFocusCheck = !options.includeAll && !isInteractiveAriaSnapshotNode(node.role, node.states);
@@ -2462,7 +2460,7 @@ interface WorkerPageState {
 	tracing?: BrowserTracingController;
 	ariaSnapshotBaselines: Map<string, AriaSnapshotBaseline>;
 	emulation?: BrowserEmulationController;
-	screenshotHistory: Map<string, ScreenshotHistory>;
+	screenshotHistory: ScreenshotHistory;
 	webmcp?: WebMcpController;
 	/** Session holding the certificate override until this page state closes. */
 	certificateOverride?: CDPSession;
@@ -2474,7 +2472,7 @@ function createWorkerPageState(): WorkerPageState {
 	return {
 		consoleCapture: new PageConsoleCapture(),
 		ariaSnapshotBaselines: new Map(),
-		screenshotHistory: new Map(),
+		screenshotHistory: new ScreenshotHistory(),
 		recording: new RecordingController(),
 		pointerSpace: new PointerSpace(),
 	};
@@ -2874,9 +2872,9 @@ export class WorkerCore {
 				this.#page = payload.page.targetId
 					? await findBiDiPageByTargetId(await this.#browser.pages(), payload.page.targetId)
 					: await pickElectronTarget(this.#browser, {
-						matcher: payload.targetMatcher,
-						preferVisible: !payload.targetMatcher,
-					});
+							matcher: payload.targetMatcher,
+							preferVisible: !payload.targetMatcher,
+						});
 				this.#observeDialogs();
 				if (payload.dialogs) this.#applyDialogPolicy(payload.dialogs);
 			} else {
@@ -3018,7 +3016,11 @@ export class WorkerCore {
 		} catch (error) {
 			const recoverTab = error instanceof Error && error.name === "TimeoutError";
 			const reported = errorPayload(recoverTab ? new ToolError(error.message, { cause: error }) : error);
-			this.#transport.send({ type: "select-failed", id: msg.id, error: { ...reported, recoverTab: recoverTab || undefined } });
+			this.#transport.send({
+				type: "select-failed",
+				id: msg.id,
+				error: { ...reported, recoverTab: recoverTab || undefined },
+			});
 		} finally {
 			if (this.#activeSelection?.id === msg.id) this.#activeSelection = undefined;
 		}
@@ -3186,7 +3188,9 @@ export class WorkerCore {
 	#observeDialogs(): void {
 		const page = this.#requirePage();
 		this.#pageState.dialogs?.dispose();
-		this.#pageState.dialogs = new RuntimeDialogController(page, (message, details) => this.#log("debug", message, details));
+		this.#pageState.dialogs = new RuntimeDialogController(page, (message, details) =>
+			this.#log("debug", message, details),
+		);
 		this.#pageState.dialogs.observe();
 		this.#pageDialogs?.stop();
 		this.#pageDialogs = new PageDialogWatcher(
@@ -3327,7 +3331,8 @@ export class WorkerCore {
 				this.#requirePage(),
 				this.#webDriverBiDi ? () => (this.#cleanupRequired = true) : undefined,
 				target => {
-					const network = target === this.#page ? this.#pageState.network : this.#bidiPageStates.get(target)?.network;
+					const network =
+						target === this.#page ? this.#pageState.network : this.#bidiPageStates.get(target)?.network;
 					return network?.restoreInterception() ?? target.setRequestInterception(false);
 				},
 			);
@@ -3437,7 +3442,10 @@ export class WorkerCore {
 			if (ac.signal.aborted || timeoutSignal.aborted) this.#releaseHeldInput();
 			// Stop a pending main-frame load only when cancelling or when that page's interception restore
 			// otherwise waits on it. An ordinary unawaited navigation remains free to finish.
-			if ((ac.signal.aborted || runPage?.interceptionChanged) && this.#pageState.network?.hasPendingMainFrameNavigation()) {
+			if (
+				(ac.signal.aborted || runPage?.interceptionChanged) &&
+				this.#pageState.network?.hasPendingMainFrameNavigation()
+			) {
 				await this.#stopLoading();
 			}
 			try {
@@ -3573,7 +3581,7 @@ export class WorkerCore {
 		const page = this.#page;
 		if (page) {
 			for (const button of this.#heldButtons) releaseButtonOffPage(page, { button });
-			for (const key of this.#heldKeys) void page.keyboard.up(key).catch(() => { });
+			for (const key of this.#heldKeys) void page.keyboard.up(key).catch(() => {});
 		}
 		this.#heldButtons.clear();
 		this.#heldKeys.clear();
@@ -3784,7 +3792,7 @@ export class WorkerCore {
 				break;
 			}
 		}
-		return await new Promise<never>(() => { });
+		return await new Promise<never>(() => {});
 	}
 
 	/**
@@ -4779,8 +4787,8 @@ export class WorkerCore {
 				parseAriaRefSelector(options.selector) !== null
 					? await this.#resolveAriaRef(options.selector)
 					: ((await untilAborted(options.signal, () =>
-						page.$(normalizeSelector(options.selector!)),
-					)) as ElementHandle | null);
+							page.$(normalizeSelector(options.selector!)),
+						)) as ElementHandle | null);
 			if (!root) throw new ToolError(`tab.observe: selector ${JSON.stringify(options.selector)} matched no element`);
 		}
 		const entries: ObservationEntry[] = [];
@@ -4820,7 +4828,8 @@ export class WorkerCore {
 						includeAll,
 						viewportOnly,
 						compact: options.compact ?? false,
-						interactiveAncestors, inMenu,
+						interactiveAncestors,
+						inMenu,
 					});
 				}
 			}
@@ -4880,7 +4889,12 @@ export class WorkerCore {
 		for (const entry of entries) {
 			if (resolved >= OBSERVE_PATH_LIMIT) break;
 			const name = entry.name;
-			if (entry.id === undefined || !name || ((counts.get(`${entry.role}\n${name}`) ?? 0) < 2 && !inMenu.has(entry.id))) continue;
+			if (
+				entry.id === undefined ||
+				!name ||
+				((counts.get(`${entry.role}\n${name}`) ?? 0) < 2 && !inMenu.has(entry.id))
+			)
+				continue;
 			const observed = this.#elementCacheState().observed.get(entry.id);
 			const handle = observed ? await untilAborted(signal, () => resolveObservedElement(observed)) : null;
 			if (!handle) continue;
@@ -4929,7 +4943,7 @@ export class WorkerCore {
 		const captureScale = opts.silent ? undefined : ((await this.#viewport(signal)).deviceScaleFactor ?? 1);
 		const cleanupAnnotations = opts.annotate
 			? await installScreenshotAnnotations(page, annotationTargets, signal)
-			: async (): Promise<void> => { };
+			: async (): Promise<void> => {};
 		const resolveSelector = async (selector: string): Promise<ElementHandle | null> =>
 			parseAriaRefSelector(selector) !== null
 				? await this.#resolveAriaRef(selector)
@@ -4950,14 +4964,12 @@ export class WorkerCore {
 		const { comparison: comparisonBuffer, image: buffer } = captured;
 		let changeResult: ScreenshotChangeResult | undefined;
 		if (changeDetection) {
-			const scope = screenshotScope(opts);
-			const previous = this.#pageState.screenshotHistory.get(scope);
-			const pixelChangeRatio = previous ? pngPixelChangeRatio(previous.png, comparisonBuffer) : 1;
-			const changed = !previous || pixelChangeRatio > threshold;
-			const revision = previous ? previous.revision + (changed ? 1 : 0) : 1;
-			this.#pageState.screenshotHistory.set(scope, { png: comparisonBuffer, revision });
-			changeResult = { changed, revision, pixelChangeRatio };
-			if (!changed) return changeResult;
+			changeResult = await this.#pageState.screenshotHistory.record(
+				screenshotScope(opts),
+				comparisonBuffer,
+				threshold,
+			);
+			if (!changeResult.changed) return changeResult;
 		}
 		const dest = await emitScreenshot(
 			{
@@ -4988,7 +5000,9 @@ export class WorkerCore {
 		const page = this.#requirePage();
 		return await emitScreenshotDiff(baselinePath, opts, { session, output, screenshots, signal }, async () => {
 			if (this.#webDriverBiDi) await preparePageForScreenshot(page, signal, true);
-			return await whileDrawing(page, signal, () => captureScreenshotBuffer(page, {}, signal, async () => null, "png"));
+			return await whileDrawing(page, signal, () =>
+				captureScreenshotBuffer(page, {}, signal, async () => null, "png"),
+			);
 		});
 	}
 

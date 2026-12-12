@@ -9,6 +9,7 @@ import { driverImages, TermBackend } from "@oh-my-pi/pi-tui/term/backend";
 import { defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { paintOpenableImage } from "@oh-my-pi/pi-tui/term/painters/image";
 import { hyperlinkTarget } from "@oh-my-pi/pi-tui/text/osc";
+import { CONSERVATIVE_EMOJI } from "@oh-my-pi/pi-tui/theme/contract";
 import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
 import { CELL_U32, CellFlags } from "kitty-vt-wasm";
 import { QrCode, renderQrHalfBlocks } from "../src/chrome/qrcode";
@@ -27,6 +28,11 @@ const CAPABILITIES: TerminalCapabilities = {
 	background: null,
 	dark: true,
 	cell: { w: 10, h: 10 },
+	cellAspect: null,
+	emoji: CONSERVATIVE_EMOJI,
+	styledUnderlines: false,
+	italics: true,
+	glyphs: false,
 	multiplexer: null,
 	textSizing: false,
 	tsp: false,

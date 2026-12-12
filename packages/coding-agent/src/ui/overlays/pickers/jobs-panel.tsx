@@ -9,7 +9,9 @@
  * task's intent and caption) or the command it runs, its facts, its live
  * widget, and its output: the run's own output, or — for a traced command —
  * the output of a step the user picked in the command's step view or a pipe
- * or file it writes, chosen from the source menu.
+ * or file it writes, chosen from the source menu. Until the user picks one,
+ * the pane follows where the command writes now: `just e2e > e2e.log 2>&1`
+ * shows `e2e.log` while the run's own output stays quiet.
  *
  * The sheet reads the session through {@link JobsPanelSource} whenever
  * `refresh` changes (the host ticks it while the sheet is open). A selected
@@ -49,7 +51,12 @@ import type { JobWidgetView } from "../../../tools/details/job-widget";
 import { ShellSteps, type ShellStepView, type ShellStream } from "../../../tools/shell-steps";
 import { defaultShellVizPreferences, isShellVizNode } from "../../../tools/shell-viz";
 import { sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
-import { buildJobTree, type JobTreeAgent, type JobTreeRow, jobTreeGuide } from "../../../modes/view-model/overlays/job-tree";
+import {
+	buildJobTree,
+	type JobTreeAgent,
+	type JobTreeRow,
+	jobTreeGuide,
+} from "../../../modes/view-model/overlays/job-tree";
 import "../../styles/pickers/jobs";
 import type { JobsSheetTerm, JobsTermDetail, JobsTermRow } from "../../styles/pickers/jobs";
 import { JobWidget } from "../../tools/jobs/widget";
@@ -458,7 +465,8 @@ function JobListRow(props: { entry: JobTreeRow<JobsPanelJob>; now: number }): JS
 	const age = formatDuration(jobAge(job, props.now));
 	const title = jobTitle(job);
 	const state = job.status === "completed" ? "done" : job.status;
-	if (job.agentId !== undefined) label.push({ t: `${sanitizeDisplaySingleLine(job.agentId)} `, s: "strong" }, { t: title });
+	if (job.agentId !== undefined)
+		label.push({ t: `${sanitizeDisplaySingleLine(job.agentId)} `, s: "strong" }, { t: title });
 	else label.push({ t: title, s: "mono" });
 	const tooltip = [
 		title,
@@ -584,17 +592,17 @@ function JobOutput(props: { shown: ShellStepView; running: boolean }): JSXNode {
 	const menu: TspMenuProps | undefined =
 		shown.sources.length > 1
 			? {
-				text: shown.label,
-				trigger: "quiet",
-				align: "start",
-				items: shown.sources.map(entry => ({
-					id: `${SOURCE_ACT}${entry.id}`,
-					label: entry.label,
-					...(entry.detail ? { detail: entry.detail } : {}),
-					radio: "source",
-					checked: entry.id === shown.id,
-				})),
-			}
+					text: shown.label,
+					trigger: "quiet",
+					align: "start",
+					items: shown.sources.map(entry => ({
+						id: `${SOURCE_ACT}${entry.id}`,
+						label: entry.label,
+						...(entry.detail ? { detail: entry.detail } : {}),
+						radio: "source",
+						checked: entry.id === shown.id,
+					})),
+				}
 			: undefined;
 	const note =
 		shown.text === undefined

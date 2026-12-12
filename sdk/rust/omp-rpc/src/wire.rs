@@ -339,6 +339,81 @@ impl<'de> Deserialize<'de> for ImageContent {
 	}
 }
 
+/// Inline audio attachment carried in user or tool-result messages.
+///
+/// Open record: declared fields are decoded leniently (a value that does not fit stays
+/// in `extra`) and every other key is kept in `extra`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AudioContent {
+	pub r#type: Option<LitAudio>,
+	/// Base64-encoded audio bytes.
+	pub data: Option<String>,
+	pub mime_type: Option<String>,
+	pub format: Option<String>,
+	pub sample_rate: Option<f64>,
+	pub duration_seconds: Option<f64>,
+	pub source_path: Option<String>,
+	/// Every key not decoded into a declared field.
+	pub extra: Map<String, Value>,
+}
+
+impl Serialize for AudioContent {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		let mut map = serializer.serialize_map(None)?;
+		if let Some(value) = &self.r#type {
+			map.serialize_entry("type", value)?;
+		}
+		if let Some(value) = &self.data {
+			map.serialize_entry("data", value)?;
+		}
+		if let Some(value) = &self.mime_type {
+			map.serialize_entry("mimeType", value)?;
+		}
+		if let Some(value) = &self.format {
+			map.serialize_entry("format", value)?;
+		}
+		if let Some(value) = &self.sample_rate {
+			map.serialize_entry("sampleRate", value)?;
+		}
+		if let Some(value) = &self.duration_seconds {
+			map.serialize_entry("durationSeconds", value)?;
+		}
+		if let Some(value) = &self.source_path {
+			map.serialize_entry("sourcePath", value)?;
+		}
+		for (key, value) in &self.extra {
+			match key.as_str() {
+				"type" if self.r#type.is_some() => continue,
+				"data" if self.data.is_some() => continue,
+				"mimeType" if self.mime_type.is_some() => continue,
+				"format" if self.format.is_some() => continue,
+				"sampleRate" if self.sample_rate.is_some() => continue,
+				"durationSeconds" if self.duration_seconds.is_some() => continue,
+				"sourcePath" if self.source_path.is_some() => continue,
+				_ => {}
+			}
+			map.serialize_entry(key, value)?;
+		}
+		map.end()
+	}
+}
+
+impl<'de> Deserialize<'de> for AudioContent {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let mut extra = Map::<String, Value>::deserialize(deserializer)?;
+		Ok(Self {
+			r#type: take(&mut extra, "type"),
+			data: take(&mut extra, "data"),
+			mime_type: take(&mut extra, "mimeType"),
+			format: take(&mut extra, "format"),
+			sample_rate: take(&mut extra, "sampleRate"),
+			duration_seconds: take(&mut extra, "durationSeconds"),
+			source_path: take(&mut extra, "sourcePath"),
+			extra,
+		})
+	}
+}
+
 ///
 /// Open record: declared fields are decoded leniently (a value that does not fit stays
 /// in `extra`) and every other key is kept in `extra`.
@@ -510,6 +585,8 @@ pub enum UserContent {
 	Text(TextContent),
 	/// Inline image; also the shape hosts send with prompts.
 	Image(ImageContent),
+	/// Inline audio attachment carried in user or tool-result messages.
+	Audio(AudioContent),
 }
 
 impl UserContent {
@@ -518,6 +595,7 @@ impl UserContent {
 		let decode: fn(Value) -> Result<Self, serde_json::Error> = match value.get("type").and_then(Value::as_str) {
 			Some("text") => |value| serde_json::from_value(value).map(Self::Text),
 			Some("image") => |value| serde_json::from_value(value).map(Self::Image),
+			Some("audio") => |value| serde_json::from_value(value).map(Self::Audio),
 			other => {
 				return Err(serde_json::Error::custom(format!("unknown UserContent type {other:?}")));
 			}
@@ -531,6 +609,7 @@ impl Serialize for UserContent {
 		match self {
 			Self::Text(member) => serialize_tagged(member, &[("type", "text")], serializer),
 			Self::Image(member) => serialize_tagged(member, &[("type", "image")], serializer),
+			Self::Audio(member) => serialize_tagged(member, &[("type", "audio")], serializer),
 		}
 	}
 }
@@ -2510,6 +2589,8 @@ pub enum Effort {
 	Xhigh,
 	#[serde(rename = "max")]
 	Max,
+	#[serde(rename = "persistent")]
+	Persistent,
 }
 
 impl Effort {
@@ -2522,6 +2603,7 @@ impl Effort {
 			Self::High => "high",
 			Self::Xhigh => "xhigh",
 			Self::Max => "max",
+			Self::Persistent => "persistent",
 		}
 	}
 }
@@ -2545,6 +2627,8 @@ pub enum ThinkingLevel {
 	Xhigh,
 	#[serde(rename = "max")]
 	Max,
+	#[serde(rename = "persistent")]
+	Persistent,
 }
 
 impl ThinkingLevel {
@@ -2559,6 +2643,7 @@ impl ThinkingLevel {
 			Self::High => "high",
 			Self::Xhigh => "xhigh",
 			Self::Max => "max",
+			Self::Persistent => "persistent",
 		}
 	}
 }
@@ -2584,6 +2669,8 @@ pub enum ConfiguredThinkingLevel {
 	Xhigh,
 	#[serde(rename = "max")]
 	Max,
+	#[serde(rename = "persistent")]
+	Persistent,
 }
 
 impl ConfiguredThinkingLevel {
@@ -2599,6 +2686,7 @@ impl ConfiguredThinkingLevel {
 			Self::High => "high",
 			Self::Xhigh => "xhigh",
 			Self::Max => "max",
+			Self::Persistent => "persistent",
 		}
 	}
 }
@@ -3473,6 +3561,8 @@ pub struct RestoredQueuedMessage {
 	pub rich_text: Option<Value>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub audios: Option<Vec<AudioContent>>,
 }
 
 /// User-authored queued input withdrawn before the abort, oldest first.
@@ -4170,6 +4260,17 @@ pub struct AdvisorReviewStartedEvent {}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdvisorYieldedEvent {}
 
+/// The primary loop is parked at a turn boundary until its advisors catch up on review.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdvisorCatchupStartEvent {
+	/// Named advisors being waited on; the default advisor is not listed.
+	pub advisors: Vec<String>,
+}
+
+/// The wait announced by the matching `advisor_catchup_start` ended.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdvisorCatchupEndEvent {}
+
 /// Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TtsrTriggeredEvent {
@@ -4266,6 +4367,10 @@ pub enum RpcAgentEvent {
 	AdvisorCostChanged(AdvisorCostChangedEvent),
 	AdvisorReviewStarted(AdvisorReviewStartedEvent),
 	AdvisorYielded(AdvisorYieldedEvent),
+	/// The primary loop is parked at a turn boundary until its advisors catch up on review.
+	AdvisorCatchupStart(AdvisorCatchupStartEvent),
+	/// The wait announced by the matching `advisor_catchup_start` ended.
+	AdvisorCatchupEnd(AdvisorCatchupEndEvent),
 	/// Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`.
 	TtsrTriggered(TtsrTriggeredEvent),
 	TodoReminder(TodoReminderEvent),
@@ -4310,6 +4415,8 @@ impl RpcAgentEvent {
 			Some("advisor_cost_changed") => |value| serde_json::from_value(value).map(Self::AdvisorCostChanged),
 			Some("advisor_review_started") => |value| serde_json::from_value(value).map(Self::AdvisorReviewStarted),
 			Some("advisor_yielded") => |value| serde_json::from_value(value).map(Self::AdvisorYielded),
+			Some("advisor_catchup_start") => |value| serde_json::from_value(value).map(Self::AdvisorCatchupStart),
+			Some("advisor_catchup_end") => |value| serde_json::from_value(value).map(Self::AdvisorCatchupEnd),
 			Some("ttsr_triggered") => |value| serde_json::from_value(value).map(Self::TtsrTriggered),
 			Some("todo_reminder") => |value| serde_json::from_value(value).map(Self::TodoReminder),
 			Some("todo_auto_clear") => |value| serde_json::from_value(value).map(Self::TodoAutoClear),
@@ -4355,6 +4462,8 @@ impl Serialize for RpcAgentEvent {
 			Self::AdvisorCostChanged(member) => serialize_tagged(member, &[("type", "advisor_cost_changed")], serializer),
 			Self::AdvisorReviewStarted(member) => serialize_tagged(member, &[("type", "advisor_review_started")], serializer),
 			Self::AdvisorYielded(member) => serialize_tagged(member, &[("type", "advisor_yielded")], serializer),
+			Self::AdvisorCatchupStart(member) => serialize_tagged(member, &[("type", "advisor_catchup_start")], serializer),
+			Self::AdvisorCatchupEnd(member) => serialize_tagged(member, &[("type", "advisor_catchup_end")], serializer),
 			Self::TtsrTriggered(member) => serialize_tagged(member, &[("type", "ttsr_triggered")], serializer),
 			Self::TodoReminder(member) => serialize_tagged(member, &[("type", "todo_reminder")], serializer),
 			Self::TodoAutoClear(member) => serialize_tagged(member, &[("type", "todo_auto_clear")], serializer),
@@ -4810,6 +4919,9 @@ pub struct SelectUiRequest {
 	/// Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set.
 	#[serde(rename = "markableCount", default, skip_serializing_if = "Option::is_none")]
 	pub markable_count: Option<i64>,
+	/// The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub approval: Option<bool>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub timeout: Option<i64>,
 }
@@ -5435,7 +5547,7 @@ impl RpcNotification {
 			Some("session_info_update") => |value| serde_json::from_value(value).map(Self::SessionInfoUpdate),
 			Some("config_update") => |value| serde_json::from_value(value).map(Self::ConfigUpdate),
 			Some("rpc_frame_error") => |value| serde_json::from_value(value).map(Self::RpcFrameError),
-			Some("agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_review_started" | "advisor_yielded" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcAgentEvent),
+			Some("agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_review_started" | "advisor_yielded" | "advisor_catchup_start" | "advisor_catchup_end" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcAgentEvent),
 			_ => |value| Ok(Self::Unknown(value)),
 		};
 		decode(value)
@@ -5498,7 +5610,7 @@ impl RpcServerFrame {
 		let decode: fn(Value) -> Result<Self, serde_json::Error> = match value.get("type").and_then(Value::as_str) {
 			Some("response") => |value| serde_json::from_value(value).map(Self::Response),
 			Some("host_tool_call" | "host_tool_cancel" | "host_uri_request" | "host_uri_cancel") => |value| serde_json::from_value(value).map(Self::RpcHostRequest),
-			Some("ready" | "prompt_result" | "session_settled" | "extension_error" | "extension_ui_request" | "available_commands_update" | "subagent_lifecycle" | "subagent_progress" | "subagent_event" | "live_phase" | "live_levels" | "live_transcript" | "live_end" | "dictation_state" | "dictation_transcript" | "dictation_end" | "btw_delta" | "btw_record" | "command_output" | "session_info_update" | "config_update" | "rpc_frame_error" | "agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_review_started" | "advisor_yielded" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcNotification),
+			Some("ready" | "prompt_result" | "session_settled" | "extension_error" | "extension_ui_request" | "available_commands_update" | "subagent_lifecycle" | "subagent_progress" | "subagent_event" | "live_phase" | "live_levels" | "live_transcript" | "live_end" | "dictation_state" | "dictation_transcript" | "dictation_end" | "btw_delta" | "btw_record" | "command_output" | "session_info_update" | "config_update" | "rpc_frame_error" | "agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_review_started" | "advisor_yielded" | "advisor_catchup_start" | "advisor_catchup_end" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcNotification),
 			_ => |value| Ok(Self::Unknown(value)),
 		};
 		decode(value)
@@ -6178,6 +6290,27 @@ impl ImageContentDetail {
 			Self::Low => "low",
 			Self::High => "high",
 			Self::Original => "original",
+		}
+	}
+}
+
+/// The constant `"audio"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct LitAudio;
+
+impl Serialize for LitAudio {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.serialize_str("audio")
+	}
+}
+
+impl<'de> Deserialize<'de> for LitAudio {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let value = Value::deserialize(deserializer)?;
+		if value.as_str() == Some("audio") {
+			Ok(Self)
+		} else {
+			Err(D::Error::custom(format!("expected \"audio\", got {value}")))
 		}
 	}
 }

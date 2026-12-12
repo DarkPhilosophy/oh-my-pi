@@ -451,6 +451,9 @@ export class ShellSteps {
 		];
 		const carrying = candidates.filter(candidate => candidate.carrying);
 		if (input.settled) return own.carrying ? OWN_OUTPUT : (carrying.at(-1)?.id ?? OWN_OUTPUT);
+		// Fresh command output takes precedence over redirected logs. Keep the
+		// current stream when only competing redirections are still flowing.
+		if (own.carrying && own.modified > 0 && now - own.modified <= FLOW_WINDOW_MS) return OWN_OUTPUT;
 		const followed = carrying.find(candidate => candidate.id === this.#followed);
 		if (followed && now - followed.modified <= FLOW_WINDOW_MS) return followed.id;
 		let newest: Candidate | undefined;

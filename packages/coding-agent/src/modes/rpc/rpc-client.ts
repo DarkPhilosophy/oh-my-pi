@@ -183,6 +183,8 @@ const sessionEventTypes: Record<WireSessionEvent["type"], true> = {
 	advisor_cost_changed: true,
 	advisor_review_started: true,
 	advisor_yielded: true,
+	advisor_catchup_start: true,
+	advisor_catchup_end: true,
 	ttsr_triggered: true,
 	todo_reminder: true,
 	todo_auto_clear: true,

@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { createRoot, effect, type UiNode } from "@oh-my-pi/pi-tui";
+import { bubbleEvent, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { paintNode } from "@oh-my-pi/pi-tui/term/paint";
 import { plainRows } from "@oh-my-pi/pi-tui/testing/cells";
 import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
@@ -16,6 +17,7 @@ import { getDocFilenames } from "../../../src/internal-urls/docs-index";
 import { createModelBrowserSource } from "../../../src/modes/model-browser-source";
 import type { ModelBrowserItem } from "../../../src/modes/view-model/overlays/model-browser";
 import { Settings } from "../../../src/config/settings";
+import { supportedModelSpeeds } from "../../../src/config/service-tier";
 import { buildArgumentCompletions } from "../../../src/slash-commands/builtin-completions";
 import { Composer, inCompletionContext } from "../../../src/ui/composer";
 import { getTestModel } from "../../helpers/model-fixtures";
@@ -134,7 +136,7 @@ describe("composer completion sources", () => {
 		expect(typeof label === "string" ? label : label?.map(span => span.t).join("")).toBe("🚀 :rocket:");
 	});
 
-	test("offers submitted commands and their arguments but only skills after prompt text", async () => {
+	test("offers command arguments at the start of the draft and inserts skill tokens after prose", async () => {
 		const composer = new Composer();
 		// The welcome frame already accepts input before interactive mode binds its provider.
 		sendPaste(composer.node, composer.field, " \n  /s");
@@ -158,6 +160,8 @@ describe("composer completion sources", () => {
 		type(composer, "/sec");
 		await offered(composer, "skill:security-review");
 		expect(offers(composer.node, "switch")).toBe(false);
+		type(composer, "\r");
+		expect(composer.text()).toBe("review this\n/skill:security-review ");
 	});
 
 	test("inline slash skills respect the popup setting after prose", async () => {
@@ -165,7 +169,13 @@ describe("composer completion sources", () => {
 		type(composer, "s /");
 		await offered(composer, "skill:brainstorming");
 		const rows = (commands: boolean, suggestions: boolean) => {
-			composer.setPopupSettings({ commands, suggestions, contextual: false, referenceStyle: "compact", fill: false });
+			composer.setPopupSettings({
+				commands,
+				suggestions,
+				contextual: false,
+				referenceStyle: "compact",
+				fill: false,
+			});
 			return popupRows(composer, 80);
 		};
 		const inline = rows(false, false);
@@ -193,6 +203,80 @@ describe("composer completion sources", () => {
 		expect(await offered("/hmz")).toEqual([]);
 		expect(await offered("/writing")).toEqual([]);
 	});
+
+	test("Enter on /ultrafas runs the toggle immediately without sending the draft or disturbing its caret and attachment", () => {
+		const edits: string[] = [];
+		const sent: string[] = [];
+		const composer = new Composer({ onSubmit: text => sent.push(text) });
+		composer.setAutocomplete(prompt([{ name: "ultrafast", runInline: () => edits.push(composer.text()) }]));
+		const image = { type: "image", data: "aGk=", mimeType: "image/png" } as const;
+		composer.setRichText(["review ", { type: "image", n: 1 }, "\nkeep  this"], [image]);
+		const draft = composer.text();
+		const caret = draft.indexOf(" this");
+		composer.setCursor(caret);
+		type(composer, "/ultrafas", "\r");
+		expect(edits).toEqual([draft]);
+		expect(composer.cursor()).toBe(caret);
+		expect(composer.pendingImages).toEqual([image]);
+		expect(composer.richText()).toEqual(["review ", { type: "image", n: 1 }, "\nkeep  this"]);
+		expect(sent).toEqual([]);
+	});
+
+	test("Tab spells out a bare inline command; arguments with no action row stay in the prompt", () => {
+		const sent: string[] = [];
+		let runs = 0;
+		const composer = new Composer({
+			autocomplete: prompt([{ name: "ultrafast", runInline: () => runs++ }]),
+			onSubmit: text => sent.push(text),
+		});
+		type(composer, "draft /ultrafas", "\t");
+		expect([composer.text(), runs]).toEqual(["draft /ultrafast", 0]);
+		type(composer, "\r");
+		expect([composer.text(), runs]).toEqual(["draft ", 1]);
+		type(composer, "/ultrafast later", "\r");
+		expect(sent).toEqual(["draft /ultrafast later"]);
+		expect(runs).toBe(1);
+	});
+
+	test.each(["Enter", "Tab", "click"])(
+		"%s runs the selected inline subcommand, not the bare toggle or the draft",
+		pick => {
+			const ran: string[] = [];
+			const sent: string[] = [];
+			const composer = new Composer({
+				text: "review\nkeep  this",
+				autocomplete: prompt([
+					{
+						name: "advisor",
+						runInline: () => ran.push("toggle"),
+						getInlineArgumentCompletions: prefix =>
+							["on", "off", "status"]
+								.filter(arg => arg.startsWith(prefix))
+								.map(arg => ({
+									value: arg,
+									label: arg,
+									inlineAction: { accept: "pick", run: () => ran.push(arg) },
+								})),
+					},
+				]),
+				onSubmit: text => sent.push(text),
+			});
+			const caret = composer.text().indexOf(" this");
+			composer.setCursor(caret);
+			type(composer, "/adv", "\t");
+			expect(offers(composer.node, "status")).toBe(true);
+			if (pick === "Enter") type(composer, "sta");
+			else if (pick === "Tab") type(composer, "\x1b[B", "\x1b[B");
+			expect(ran).toEqual([]);
+			if (pick === "click") {
+				const list = popup(composer).children()[0]!.children()[0]!;
+				bubbleEvent(pathTo([composer.node], list), { type: "select", key: "list", item: "status" });
+			} else type(composer, pick === "Enter" ? "\r" : "\t");
+			expect(ran).toEqual(["status"]);
+			expect(sent).toEqual([]);
+			expect([composer.text(), composer.cursor()]).toEqual(["review\nkeep  this", caret]);
+		},
+	);
 
 	test("dispatches emoji, hash actions, GitHub references and internal URLs from the live token", async () => {
 		const composer = new Composer();
@@ -240,7 +324,7 @@ describe("composer completion sources", () => {
 						label: "Copy current line",
 						description: "",
 						keywords: ["copy"],
-						execute: () => { },
+						execute: () => {},
 					},
 				],
 			),
@@ -304,7 +388,7 @@ describe("composer completion sources", () => {
 		expect(offers(composer.node, "issue://123")).toBe(true);
 		sendKey(composer.node, composer.field, key("\x1b[B"));
 		type(composer, "\t");
-		expect(composer.text()).toBe("/skill:code-review inspect issue://123 ");
+		expect(composer.expandedText()).toBe("/skill:code-review inspect issue://123 ");
 	});
 
 	test("revalidates a stale number and qualifier without touching an embedded hash", async () => {
@@ -451,8 +535,17 @@ describe("composer completion sources", () => {
 
 	test("keeps the first twenty ranked model rows and replaces the entire live mention token", async () => {
 		const model = getTestModel("anthropic");
-		const candidates = Array.from({ length: 21 }, (_, index) => modelCandidate({ ...model, id: `model-${index + 1}` }));
-		const provider = new PromptActionAutocompleteProvider([], process.cwd(), [], undefined, undefined, () => candidates);
+		const candidates = Array.from({ length: 21 }, (_, index) =>
+			modelCandidate({ ...model, id: `model-${index + 1}` }),
+		);
+		const provider = new PromptActionAutocompleteProvider(
+			[],
+			process.cwd(),
+			[],
+			undefined,
+			undefined,
+			() => candidates,
+		);
 		const suggestions = await provider.getSuggestions(["see ^"], 0, 5);
 		expect(suggestions?.items.map(item => item.value)).toEqual(candidates.slice(0, 20).map(item => item.selector));
 		const mention = "see ^model-extra";
@@ -468,7 +561,9 @@ describe("composer completion sources", () => {
 	});
 
 	test.each(["h", "\x7f"])("accepts the model row for the latest edit %j before a refresh turns", async edit => {
-		const candidate = modelCandidate(getTestModel("anthropic", model => getSupportedEfforts(model).includes(Effort.High)));
+		const candidate = modelCandidate(
+			getTestModel("anthropic", model => getSupportedEfforts(model).includes(Effort.High)),
+		);
 		const { selector } = candidate;
 		const composer = new Composer({
 			autocomplete: new PromptActionAutocompleteProvider(
@@ -477,7 +572,7 @@ describe("composer completion sources", () => {
 				[],
 				undefined,
 				undefined,
-				query => selector.includes(query) ? [candidate] : [],
+				query => (selector.includes(query) ? [candidate] : []),
 			),
 		});
 		type(composer, `/btw ^${selector}:`);
@@ -495,7 +590,9 @@ describe("composer completion sources", () => {
 					{
 						name: "target",
 						async getArgumentCompletions(text) {
-							return text === `${prefix}-alias` ? [{ value: "published-alias", label: "Published alias" }] : null;
+							return text === `${prefix}-alias`
+								? [{ value: "published-alias", label: "Published alias" }]
+								: null;
 						},
 					},
 				],
@@ -503,7 +600,7 @@ describe("composer completion sources", () => {
 				[],
 				undefined,
 				undefined,
-				query => candidate.selector.includes(query) ? [candidate] : [],
+				query => (candidate.selector.includes(query) ? [candidate] : []),
 			),
 		});
 		type(composer, `/target ${prefix}`);
@@ -521,13 +618,8 @@ describe("composer completion sources", () => {
 		const sample = modelCandidate({ ...base, id: "sample" });
 		const literal = modelCandidate({ ...fixed, id: "sample:high" });
 		const candidates = [sample, literal, modelCandidate({ ...fixed, id: "fixed" })];
-		const provider = new PromptActionAutocompleteProvider(
-			[],
-			process.cwd(),
-			[],
-			undefined,
-			undefined,
-			query => candidates.filter(candidate => candidate.selector.includes(query)),
+		const provider = new PromptActionAutocompleteProvider([], process.cwd(), [], undefined, undefined, query =>
+			candidates.filter(candidate => candidate.selector.includes(query)),
 		);
 		const all = await provider.getSuggestions(["^sample:"], 0, "^sample:".length);
 		expect(all?.items.map(item => item.value)).toEqual([
@@ -535,6 +627,9 @@ describe("composer completion sources", () => {
 			...getSupportedEfforts(base)
 				.filter(effort => effort !== Effort.High)
 				.map(effort => `${sample.selector}:${effort}`),
+			...[sample, literal].flatMap(({ model, selector }) =>
+				supportedModelSpeeds(model).map(speed => `${selector}:${speed}`),
+			),
 		]);
 		const filtered = await provider.getSuggestions(["^sample:h"], 0, "^sample:h".length);
 		expect(filtered?.items.map(item => item.value)).toEqual([literal.selector]);
@@ -549,11 +644,12 @@ describe("composer completion sources", () => {
 		const provider = new PromptActionAutocompleteProvider(
 			[],
 			process.cwd(),
-			[{ id: "copy-line", label: "Copy line", description: "", keywords: ["copy"], execute: () => { } }],
+			[{ id: "copy-line", label: "Copy line", description: "", keywords: ["copy"], execute: () => {} }],
 			undefined,
 			undefined,
 			Object.assign(
-				(query: string) => (recovering ? [old] : [fresh, old]).filter(candidate => candidate.selector.includes(query)),
+				(query: string) =>
+					(recovering ? [old] : [fresh, old]).filter(candidate => candidate.selector.includes(query)),
 				{ retryDiscovery: () => (recovering ? recovery.promise : undefined) },
 			),
 		);
@@ -582,32 +678,30 @@ describe("composer completion sources", () => {
 		expect(composer.completing()).toBe(false);
 	});
 
-	test.each(["backspace", "delete", "undo"])("reopens model completion when %s restores a live mention", async action => {
-		const candidate = modelCandidate();
-		const mention = `^${candidate.id}`;
-		const provider = new PromptActionAutocompleteProvider(
-			[],
-			process.cwd(),
-			[],
-			undefined,
-			undefined,
-			query => candidate.selector.includes(query) ? [candidate] : [],
-		);
-		const composer = new Composer({ autocomplete: provider });
-		composer.setText(action === "undo" ? mention : `${mention}~`);
-		if (action === "undo") type(composer, "~");
-		expect(composer.completing()).toBe(false);
-		if (action === "delete") {
-			composer.setCursor(mention.length);
-			sendKey(composer.node, composer.field, key("\x1b[3~"));
-		} else {
-			sendKey(composer.node, composer.field, key(action === "undo" ? "\x1b[45;5u" : "\x7f"));
-		}
-		expect(composer.text()).toBe(mention);
-		expect(offers(composer.node, candidate.selector)).toBe(true);
-		type(composer, "\t");
-		expect(composer.text()).toBe(`^${candidate.selector} `);
-	});
+	test.each(["backspace", "delete", "undo"])(
+		"reopens model completion when %s restores a live mention",
+		async action => {
+			const candidate = modelCandidate();
+			const mention = `^${candidate.id}`;
+			const provider = new PromptActionAutocompleteProvider([], process.cwd(), [], undefined, undefined, query =>
+				candidate.selector.includes(query) ? [candidate] : [],
+			);
+			const composer = new Composer({ autocomplete: provider });
+			composer.setText(action === "undo" ? mention : `${mention}~`);
+			if (action === "undo") type(composer, "~");
+			expect(composer.completing()).toBe(false);
+			if (action === "delete") {
+				composer.setCursor(mention.length);
+				sendKey(composer.node, composer.field, key("\x1b[3~"));
+			} else {
+				sendKey(composer.node, composer.field, key(action === "undo" ? "\x1b[45;5u" : "\x7f"));
+			}
+			expect(composer.text()).toBe(mention);
+			expect(offers(composer.node, candidate.selector)).toBe(true);
+			type(composer, "\t");
+			expect(composer.text()).toBe(`^${candidate.selector} `);
+		},
+	);
 
 	test("accepts a still-matching quoted attachment while the narrowed file provider is busy", async () => {
 		const provider = new PromptActionAutocompleteProvider([], process.cwd(), []);
@@ -643,55 +737,61 @@ describe("composer completion sources", () => {
 		}
 	});
 
-	test.each(["escape", "force"])("lets %s through when an in-flight file refresh has no visible matches", async action => {
-		const provider = new PromptActionAutocompleteProvider([], process.cwd(), []);
-		const pending = Promise.withResolvers<{ prefix: string; items: { value: string }[] }>();
-		const running = Promise.withResolvers<AbortSignal | undefined>();
-		const submitted: string[] = [];
-		const composer = new Composer({
-			onSubmit: text => submitted.push(text),
-			autocomplete: {
-				async getSuggestions(lines, line, col, signal) {
-					const prefix = lines[line]!.slice(0, col);
-					if (prefix === "@") return { prefix, items: [{ value: "@alpha.txt" }] };
-					running.resolve(signal);
-					return pending.promise;
+	test.each(["escape", "force"])(
+		"lets %s through when an in-flight file refresh has no visible matches",
+		async action => {
+			const provider = new PromptActionAutocompleteProvider([], process.cwd(), []);
+			const pending = Promise.withResolvers<{ prefix: string; items: { value: string }[] }>();
+			const running = Promise.withResolvers<AbortSignal | undefined>();
+			const submitted: string[] = [];
+			const composer = new Composer({
+				onSubmit: text => submitted.push(text),
+				autocomplete: {
+					async getSuggestions(lines, line, col, signal) {
+						const prefix = lines[line]!.slice(0, col);
+						if (prefix === "@") return { prefix, items: [{ value: "@alpha.txt" }] };
+						running.resolve(signal);
+						return pending.promise;
+					},
+					getForceFileSuggestions: async () => ({
+						prefix: "@z",
+						items: [{ value: "@zeta.txt", label: "zeta.txt" }],
+					}),
+					applyCompletion: provider.applyCompletion.bind(provider),
 				},
-				getForceFileSuggestions: async () => ({ prefix: "@z", items: [{ value: "@zeta.txt", label: "zeta.txt" }] }),
-				applyCompletion: provider.applyCompletion.bind(provider),
-			},
-		});
-		try {
-			type(composer, "@");
-			await offered(composer, "@alpha.txt");
-			type(composer, "z");
-			const signal = await running.promise;
-			expect(composer.completing()).toBe(false);
-			sendKey(composer.node, composer.field, key("\x1b[C"));
-			expect(composer.cursor()).toBe(2);
-			if (action === "escape") {
-				sendKey(composer.node, composer.field, key("\x1b"));
-			} else {
-				type(composer, "\t");
-				await offered(composer, "@zeta.txt");
-				expect(composer.text()).toBe("@z");
-			}
-			expect(signal?.aborted).toBe(true);
-			pending.resolve({ prefix: "@z", items: [{ value: "@z-old.txt" }] });
-			await settle();
-			if (action === "escape") {
+			});
+			try {
+				type(composer, "@");
+				await offered(composer, "@alpha.txt");
+				type(composer, "z");
+				const signal = await running.promise;
 				expect(composer.completing()).toBe(false);
-				type(composer, "\r");
-				expect(submitted).toEqual(["@z"]);
-			} else {
-				expect(offers(composer.node, "@z-old.txt")).toBe(false);
-				type(composer, "\t");
-				expect(composer.text()).toBe("@zeta.txt ");
+				sendKey(composer.node, composer.field, key("\x1b[C"));
+				expect(composer.cursor()).toBe(2);
+				if (action === "escape") {
+					sendKey(composer.node, composer.field, key("\x1b"));
+				} else {
+					type(composer, "\t");
+					await offered(composer, "@zeta.txt");
+					expect(composer.text()).toBe("@z");
+				}
+				expect(signal?.aborted).toBe(true);
+				pending.resolve({ prefix: "@z", items: [{ value: "@z-old.txt" }] });
+				await settle();
+				if (action === "escape") {
+					expect(composer.completing()).toBe(false);
+					type(composer, "\r");
+					expect(submitted).toEqual(["@z"]);
+				} else {
+					expect(offers(composer.node, "@z-old.txt")).toBe(false);
+					type(composer, "\t");
+					expect(composer.text()).toBe("@zeta.txt ");
+				}
+			} finally {
+				pending.resolve({ prefix: "@z", items: [] });
 			}
-		} finally {
-			pending.resolve({ prefix: "@z", items: [] });
-		}
-	});
+		},
+	);
 
 	test.each([
 		{ draft: "/ac", expected: "/x" },
@@ -701,17 +801,20 @@ describe("composer completion sources", () => {
 		{ draft: "/not-a-command", expected: "/not-a-command" },
 		{ draft: "/sk", expected: "/sk" },
 		{ draft: "/x arguments", expected: "/x arguments" },
-	])("uses the live command name or leaves typed text intact on Enter without a popup ($draft)", ({ draft, expected }) => {
-		const { composer, submitted } = commandComposer([
-			{ name: "x", aliases: ["abcd"], description: "ace" },
-			{ name: "loop", description: DESCRIPTION_HIT },
-			{ name: "skill:hardening", description: "Security scan" },
-		]);
-		composer.setText(draft);
-		expect(composer.completing()).toBe(false);
-		type(composer, "\r");
-		expect(submitted).toEqual([expected]);
-	});
+	])(
+		"uses the live command name or leaves typed text intact on Enter without a popup ($draft)",
+		({ draft, expected }) => {
+			const { composer, submitted } = commandComposer([
+				{ name: "x", aliases: ["abcd"], description: "ace" },
+				{ name: "loop", description: DESCRIPTION_HIT },
+				{ name: "skill:hardening", description: "Security scan" },
+			]);
+			composer.setText(draft);
+			expect(composer.completing()).toBe(false);
+			type(composer, "\r");
+			expect(submitted).toEqual([expected]);
+		},
+	);
 
 	test.each([false, true])("only runs a description-only command hit if explicitly selected (%s)", async choose => {
 		const { composer, submitted } = commandComposer([{ name: "loop", description: DESCRIPTION_HIT }]);
@@ -763,14 +866,17 @@ describe("composer completion sources", () => {
 		{ suffix: "", draft: "run a /skill:hardening ", key: "\r", sent: [] },
 		{ suffix: "sig", draft: "run a /sig", key: "\t", sent: [] },
 		{ suffix: "missing", draft: "", key: "\r", sent: ["run a /missing"] },
-	])("only accepts a matching live mid-prompt skill ($suffix / $key)", async ({ suffix, draft, key: accept, sent }) => {
-		const { composer, submitted } = commandComposer([{ name: "skill:hardening", description: "Security scan" }]);
-		type(composer, "run a /");
-		await offered(composer, "skill:hardening");
-		type(composer, suffix + accept);
-		expect(composer.text()).toBe(draft);
-		expect(submitted).toEqual([...sent]);
-	});
+	])(
+		"only accepts a matching live mid-prompt skill ($suffix / $key)",
+		async ({ suffix, draft, key: accept, sent }) => {
+			const { composer, submitted } = commandComposer([{ name: "skill:hardening", description: "Security scan" }]);
+			type(composer, "run a /");
+			await offered(composer, "skill:hardening");
+			type(composer, suffix + accept);
+			expect(composer.text()).toBe(draft);
+			expect(submitted).toEqual([...sent]);
+		},
+	);
 
 	test.each([
 		{ input: "\t", value: "fixture-dir/" },
@@ -782,7 +888,13 @@ describe("composer completion sources", () => {
 		type(composer, input);
 		await offered(composer, value);
 		const rows = (commands: boolean, suggestions: boolean) => {
-			composer.setPopupSettings({ commands, suggestions, contextual: false, referenceStyle: "compact", fill: false });
+			composer.setPopupSettings({
+				commands,
+				suggestions,
+				contextual: false,
+				referenceStyle: "compact",
+				fill: false,
+			});
 			return popupRows(composer, 80);
 		};
 		const inline = rows(false, false);
@@ -807,7 +919,13 @@ describe("composer completion sources", () => {
 		type(composer, "\t");
 		await offered(composer, "~/sample/");
 		const rows = (suggestions: boolean) => {
-			composer.setPopupSettings({ commands: false, suggestions, contextual: false, referenceStyle: "compact", fill: false });
+			composer.setPopupSettings({
+				commands: false,
+				suggestions,
+				contextual: false,
+				referenceStyle: "compact",
+				fill: false,
+			});
 			return popupRows(composer, 80);
 		};
 		const inline = rows(false);
@@ -928,7 +1046,7 @@ describe("composer completion sources", () => {
 		const { composer } = commandComposer([
 			{
 				name: "scope",
-				getArgumentCompletions: text => text === "all " ? [{ value: "all visible", label: "Visible" }] : null,
+				getArgumentCompletions: text => (text === "all " ? [{ value: "all visible", label: "Visible" }] : null),
 			},
 		]);
 		type(composer, "/scope all");

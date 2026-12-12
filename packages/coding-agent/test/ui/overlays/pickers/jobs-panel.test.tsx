@@ -17,6 +17,7 @@ import { nativeShell } from "../../../helpers/native-shell";
 import {
 	type JobsPanelDetail,
 	JobsPanel,
+	type JobsPanelJob,
 	type JobsPanelSnapshot,
 	type JobsPanelSource,
 } from "../../../../src/ui/overlays/pickers/jobs-panel";
@@ -122,7 +123,7 @@ function withGroupedJobs(check: (root: UiNode, list: () => UiNode, cancelled: st
 				load: () => GROUPED_JOBS,
 				inspect: () => undefined,
 				cancel: id => void cancelled.push(id),
-				close() { },
+				close() {},
 			};
 			const [root] = resolveChildren(<JobsPanel source={source} selected="audit-2" now={() => NOW} />)();
 			if (!root) throw new Error("missing jobs panel");
@@ -191,7 +192,9 @@ test("moves selection across a painted heading and keeps row actions keyed by jo
 		const env = staticEnvironment(theme);
 		const last = theme.symbols.symbol("tree.last");
 		const groupRows = () =>
-			paintNode(env, root, 80).rows.slice(4, 8).map(row => stripEscapes(row).slice(2, -2).trimEnd());
+			paintNode(env, root, 80)
+				.rows.slice(4, 8)
+				.map(row => stripEscapes(row).slice(2, -2).trimEnd());
 		expect(groupRows()).toEqual([
 			`> ${last} running  bash 1.0s  sort ledger`,
 			"  Verify",
@@ -211,6 +214,70 @@ test("moves selection across a painted heading and keeps row actions keyed by jo
 		expect(groupRows()[3]).toBe("> running  bash 10.0s  run suite");
 		bubbleKey([root], keyFromRaw("x"));
 		expect(cancelled).toEqual(["main"]);
+	});
+});
+
+test("follows the log a running command redirects into until its own output takes over or the user picks it", () => {
+	createRoot(dispose => {
+		try {
+			const clock = signal(NOW);
+			let own = { text: "", modified: undefined as number | undefined };
+			let logModified = NOW - 100;
+			const job: JobsPanelJob = {
+				id: "e2e",
+				type: "bash",
+				status: "running",
+				label: "just e2e >/tmp/e2e.log 2>&1",
+				startTime: NOW - 5_000,
+			};
+			const log = (): ShellStream => ({
+				id: "file:1",
+				kind: "file",
+				producer: "just e2e >/tmp/e2e.log 2>&1",
+				consumer: "/tmp/e2e.log",
+				node: "1:0:15",
+				bytes: 14,
+				open: true,
+				modified: logModified,
+				tail: () => "e2e: 3 passed\n",
+			});
+			const source: JobsPanelSource = {
+				load: () => ({ running: [job], recent: [] }),
+				inspect: () => ({
+					command: job.label,
+					pids: [7],
+					output: own.text,
+					outputModified: own.modified,
+					streams: [log()],
+				}),
+				close() {},
+			};
+			const [root] = resolveChildren(<JobsPanel source={source} refresh={clock} now={() => clock()} />)();
+			if (!root) throw new Error("missing jobs panel");
+			const env = staticEnvironment(currentTheme());
+			const painted = () => paintNode(env, root, 80).rows.join("\n");
+
+			expect(painted()).toContain("e2e: 3 passed");
+
+			// The run's own output flows: it leads until the log is written after it.
+			own = { text: "rebuilding\n", modified: NOW + 1_000 };
+			clock.set(NOW + 1_200);
+			expect(painted()).toContain("rebuilding");
+			expect(painted()).not.toContain("e2e: 3 passed");
+
+			logModified = NOW + 2_000;
+			clock.set(NOW + 3_000);
+			expect(painted()).toContain("e2e: 3 passed");
+
+			// Picking Output from the source menu holds it while the log keeps flowing.
+			bubbleEvent([root], { type: "action", key: "", act: "source:out", mods: [] });
+			logModified = NOW + 4_000;
+			clock.set(NOW + 4_500);
+			expect(painted()).toContain("rebuilding");
+			expect(painted()).not.toContain("e2e: 3 passed");
+		} finally {
+			dispose();
+		}
 	});
 });
 
@@ -239,15 +306,15 @@ pickerSuite({
 		const source: JobsPanelSource = {
 			load,
 			inspect: id => DETAILS[id],
-			...(caseName === "read-only-selected" ? {} : { cancel() { } }),
-			close() { },
+			...(caseName === "read-only-selected" ? {} : { cancel() {} }),
+			close() {},
 		};
 		const selected =
 			caseName === "read-only-selected" ? "bash-sub" : caseName === "evicted-held" ? "bash-2" : undefined;
 		const action =
 			(act: string, key = "") =>
-				(d: Driver) =>
-					void d.emit({ type: "action", key, act, mods: [] });
+			(d: Driver) =>
+				void d.emit({ type: "action", key, act, mods: [] });
 		return {
 			view: () => <JobsPanel source={source} selected={selected} refresh={refresh} now={() => clock()} />,
 			focus: d => d.root,
@@ -279,7 +346,7 @@ test("terminal jobs sheet frames its output and only advertises cancellation for
 	] as const) {
 		createRoot(dispose => {
 			try {
-				const source: JobsPanelSource = { load: () => JOBS, inspect: id => DETAILS[id], cancel() { }, close() { } };
+				const source: JobsPanelSource = { load: () => JOBS, inspect: id => DETAILS[id], cancel() {}, close() {} };
 				const [node] = resolveChildren(<JobsPanel source={source} selected={selected} now={() => NOW} />)();
 				const rows = paintNode(env, node!, 90).rows.map(stripEscapes);
 				expect(rows[0]).toContain("Background jobs · 3 running");
@@ -311,7 +378,7 @@ test("keeps a selected evicted job's ancestry and last output, but does not let 
 		load: state,
 		inspect: id => (id === child.id && state().agents?.length ? { pids: [], output } : undefined),
 		cancel: id => cancelled.push(id),
-		close() { },
+		close() {},
 	};
 	const term = createTestTerminal(
 		() => ({ main: <JobsPanel source={source} selected={child.id} now={() => NOW} /> }),
@@ -370,7 +437,7 @@ test("frames sanitized intent and captions, preserves the widget before output, 
 	const source: JobsPanelSource = {
 		load: () => ({ running: [run], recent: [track] }),
 		inspect: id => (id === track.id ? details.track : details.run),
-		close() { },
+		close() {},
 	};
 	const term = createTestTerminal(
 		() => ({ main: <JobsPanel source={source} selected={track.id} now={() => NOW} /> }),
@@ -409,7 +476,7 @@ test("selects the first newly listed job in an open native sheet and routes only
 		load: state,
 		inspect: id => ({ pids: [], output: `output of ${id}` }),
 		cancel: id => cancelled.push(id),
-		close() { },
+		close() {},
 	};
 	await using ui = await nativeShell();
 	const handle = ui.shell.overlays.show(() => (
@@ -494,7 +561,7 @@ test("follows, pins and releases actual native job output sources without reread
 	const source: JobsPanelSource = {
 		load: () => ({ running: [job], recent: [] }),
 		inspect: () => ({ command: job.label, output: "first\ndone\nunattributed\n", trace, streams, pids: [] }),
-		close() { },
+		close() {},
 	};
 	await using ui = await nativeShell();
 	const visualization = signal(true);

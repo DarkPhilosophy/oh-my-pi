@@ -23,7 +23,7 @@ import type { PreparedExtension } from "../extensibility/extensions/types";
 import { cfgDisabledExtensions, cfgSkills } from "../extensibility/settings";
 import { loadSkills, type Skill } from "../extensibility/skills";
 import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
-import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { type AgentRef, AgentRegistry, agentTranscriptStorage, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { createAgentSession } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
@@ -37,9 +37,11 @@ import { rpcSync } from "../thread/rpc";
 import { subagentWorkerPool } from "../thread/subagent-worker";
 import type { PersistedSessionInit } from "../session/session-entries";
 import { extractSessionInit, hasConversationalHistory, SessionManager } from "../session/session-manager";
+import { customSessionStorage, type SessionStorage } from "../session/session-storage";
 import type { EventBus } from "../utils/event-bus";
 import {
 	attachIrcWakeTurnMonitor,
+	cacheRetentionSettings,
 	compactionThresholdSettings,
 	createSubagentSettings,
 	followMCPTools,
@@ -96,6 +98,8 @@ export interface PersistedReviveSpec {
 	readonly displayName: string;
 	readonly parentId: string | undefined;
 	readonly sessionFile: string;
+	/** Backend that supplied the child's persisted session contract. */
+	readonly sessionStorage?: SessionStorage;
 	/** Depth derived from the persisted parent chain (drives capability gating). */
 	readonly taskDepth: number;
 	readonly backgroundLifecycle?: AgentSession["backgroundLifecycle"];
@@ -184,7 +188,10 @@ export function createPersistedSubagentReviverFactory(
 	return async ref => {
 		const sessionFile = ref.sessionFile;
 		if (!sessionFile) return undefined;
-		const peek = await SessionManager.peekSessionInit(sessionFile);
+		const sessionStorage = ctx.session.sessionFile ? ctx.session.sessionManager.getStorage() : undefined;
+		// Revive only through the backend holding the transcript; the same path in another one is a different file.
+		if (agentTranscriptStorage(ref) !== customSessionStorage(sessionStorage)) return undefined;
+		const peek = await SessionManager.peekSessionInit(sessionFile, sessionStorage);
 		// No persisted contract (pre-session_init file) or the recorded workspace
 		// is gone (isolated/merged worktree, moved dir): leave it transcript-only
 		// (history://) rather than resurrect a wrong or broken session.
@@ -220,6 +227,7 @@ export function createPersistedSubagentReviverFactory(
 				displayName: ref.displayName,
 				parentId: ref.parentId,
 				sessionFile,
+				sessionStorage,
 				taskDepth,
 				root,
 				backgroundLifecycle: root.backgroundLifecycle,
@@ -292,7 +300,7 @@ export async function revivePersistedSubagent(
 	const registry = AgentRegistry.global();
 	// Re-open fresh on every revive: park closes the writer, so this takes
 	// the single-writer lock cleanly and restores the full message history.
-	const reopened = await SessionManager.open(sessionFile, undefined, undefined, {
+	const reopened = await SessionManager.open(sessionFile, undefined, spec.sessionStorage, {
 		suppressBreadcrumb: true,
 		throwIfMissing: true,
 	});
@@ -422,6 +430,7 @@ export async function revivePersistedSubagent(
 				}
 			: undefined),
 		...compactionThresholdSettings(init.compactionThreshold),
+		...cacheRetentionSettings(init.cacheRetention),
 	});
 	// Restore the `subagent:<id>` fallback chain the spawn installed; the
 	// transcript alone cannot rebuild it (multi-model agent patterns and

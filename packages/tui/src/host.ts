@@ -24,11 +24,7 @@ import { LoopWatchdog } from "./diag/loop-watchdog";
 import type { KeyEvent } from "./events";
 import { encodeHelloQuery, NativeSurfaces, TspConnection } from "./native";
 import { HELLO_TIMEOUT_MS } from "./native/connection";
-import {
-	canDiscoverHerdrNativeTransport,
-	canUseHerdrNativeTransport,
-	HERDR_PING_TIMEOUT_MS,
-} from "./driver/mux/herdr";
+import { canDiscoverHerdrNativeTransport, canUseHerdrNativeTransport, HERDR_PING_TIMEOUT_MS } from "./driver/mux/herdr";
 import { isTernPane, replaysPromptMarks } from "./driver/caps/identity";
 import { isDirectHerdrPane } from "./driver/mux/detect";
 import type { UiNode } from "./node";
@@ -202,6 +198,11 @@ export interface Host {
 	 */
 	requestFrame(): void;
 	/**
+	 * Present the frame pending changes scheduled now instead of at its timer, so they show before
+	 * synchronous work that would hold the timer back. Nothing when no change is pending.
+	 */
+	presentNow(): void;
+	/**
 	 * Set the terminal's mouse reporting (the driver's `setMouse`). Turning it off also forgets
 	 * the hovered hit, whose band no report would clear anymore.
 	 */
@@ -311,6 +312,7 @@ type Renderer = Pick<
 	| "suspend"
 	| "requestFrame"
 	| "renderNow"
+	| "presentNow"
 > & {
 	/** Stop rendering and release the renderer; discard an unconfirmed native view when `keep` is false. */
 	stop(keep?: boolean): void;
@@ -368,15 +370,15 @@ export async function startHost(options: HostOptions): Promise<Host> {
 	const connecting =
 		native && !optimistic
 			? TspConnection.connect(driver, {
-				queried: true,
-				settled: listener => driver.onHelloSettled(listener),
-				signal: probe.signal,
-				...(env.TMUX && !options.driver?.input
-					? { timeout: null }
-					: discoverRelay
-						? { timeout: HELLO_TIMEOUT_MS + HERDR_PING_TIMEOUT_MS }
-						: {}),
-			})
+					queried: true,
+					settled: listener => driver.onHelloSettled(listener),
+					signal: probe.signal,
+					...(env.TMUX && !options.driver?.input
+						? { timeout: null }
+						: discoverRelay
+							? { timeout: HELLO_TIMEOUT_MS + HERDR_PING_TIMEOUT_MS }
+							: {}),
+				})
 			: Promise.resolve(null);
 	// Keys typed while the driver probes and the renderer is chosen would reach no listener: hold them for it.
 	const early: InputEvent[] = [];
@@ -433,7 +435,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			...(relayed ? { intercept: () => true } : options.intercept ? { intercept: options.intercept } : {}),
 			...(debug ? { onFrame: frame => debug.sent(frame) } : {}),
 		});
-		if (!relayed) debug?.start({ surface: options.surface, driver, native: true, theme: options.theme, stop: host.stop });
+		if (!relayed)
+			debug?.start({ surface: options.surface, driver, native: true, theme: options.theme, stop: host.stop });
 		const close = (keep: boolean): void => {
 			try {
 				backend.dispose(keep);
@@ -467,7 +470,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			},
 			retired: () => false,
 			contentInHistory: () => false,
-			replayHistory: () => { },
+			replayHistory: () => {},
 			renderNow: () => backend.renderNow(),
 			redescribe: node => backend.redescribe(node),
 			renew: () => backend.renew(),
@@ -479,7 +482,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			openSearch: () => false,
 			copySelection: () => false,
 			extendSelection: () => false,
-			requestFrame: () => { },
+			requestFrame: () => {},
+			presentNow: () => backend.flush(),
 			async suspend(run) {
 				backend.stop(false);
 				await driver.stop();
@@ -593,6 +597,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			feature: name => native?.feature(name) ?? false,
 			checkoutShown: () => native?.checkoutShown() ?? false,
 			requestFrame: () => backend.requestRender(),
+			presentNow: () => backend.presentPending(),
 			setMouse(tracking) {
 				mouse = tracking;
 				driver.setMouse(tracking, options.screen?.() === "fullscreen");
@@ -667,6 +672,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		checkoutShown: () => renderer.checkoutShown(),
 		suspend: run => renderer.suspend(run),
 		requestFrame: () => renderer.requestFrame(),
+		presentNow: () => renderer.presentNow(),
 		onFrame(listener) {
 			frameListeners.add(listener);
 			return () => frameListeners.delete(listener);
@@ -714,9 +720,10 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			if (unconfirmed.hello.hour12 !== undefined) changed();
 		});
 		const offSettled = driver.onHelloSettled(() => {
-			if (unconfirmed.confirmation === "assumed") fallBack("the driver's hello probe settled before a supported reply");
+			if (unconfirmed.confirmation === "assumed")
+				fallBack("the driver's hello probe settled before a supported reply");
 		});
-		let cancelDeadline = (): void => { };
+		let cancelDeadline = (): void => {};
 		const arm = (delay: number): void => {
 			const due = unconfirmed.clock.now() + delay;
 			cancelDeadline = unconfirmed.clock.setTimeout(() => {

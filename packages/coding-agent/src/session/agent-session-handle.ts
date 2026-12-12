@@ -48,6 +48,7 @@ import type {
 	SteerOptions,
 } from "./agent-session-types";
 import type { BlobPutOptions, BlobPutResult } from "./blob-store";
+import type { PendingColdCompaction } from "./compaction/types";
 import type { IdleMaintenanceOptions } from "./idle-maintenance";
 import type { CustomMessage } from "./messages";
 import type { ServingModel } from "./retry-fallback-chains";
@@ -200,6 +201,8 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	getLeafId(): string | null;
 	/** How many times the active branch's context was compacted. */
 	getCompactionCount(): number;
+	/** Prompt-cache token counters for this session's own assistant turns since the latest compaction or reset. */
+	getAssistantCacheStatistics(): { input: number; cacheRead: number; cacheWrite: number };
 	/** The newest entry that moves the conversation, when the active branch ends at it (`conversationTip`). */
 	getConversationTip(): SessionEntry | undefined;
 	/**
@@ -286,6 +289,8 @@ export function isAgentViewSession(session: AgentSessionHandle): session is Agen
 
 /** Extra surface the TUI reads on a focused subagent (`ctx.viewSession`). */
 export interface AgentViewSession extends AgentSessionHandle {
+	/** Child checkout used by this session's internal URLs. */
+	readonly activeRepoRoot?: string;
 	/** Agent loop pause flag, live state, and pending tool results. */
 	readonly agent: AgentViewLoop;
 	/** Agent loop state (same object as `agent.state`). */
@@ -384,7 +389,7 @@ export interface AgentViewSession extends AgentSessionHandle {
 	/** Whether advisors bill through a subscription. */
 	isAdvisorUsingSubscription(): boolean;
 	/** Provider usage reports for the active account. */
-	fetchUsageReports(signal?: AbortSignal): Promise<UsageReport[] | null>;
+	fetchUsageReports(signal?: AbortSignal, background?: boolean): Promise<UsageReport[] | null>;
 	/** Snapshot of the session's async jobs. */
 	getAsyncJobSnapshot(options?: { recentLimit?: number }): AsyncJobSnapshot | null;
 	/** Tree of the session's async jobs. */
@@ -419,6 +424,10 @@ export interface AgentViewSession extends AgentSessionHandle {
 	abortRetry(): void;
 	/** Cancel an in-progress compaction. */
 	abortCompaction(reason?: unknown): void;
+	/** Deferred cold-resume or model-switch compaction queued for the next user turn, if any. */
+	getPendingColdCompaction?(): PendingColdCompaction | undefined;
+	/** Cancel any deferred cold-resume or model-switch compaction queued for the next user turn; returns whether one was cleared. */
+	cancelPendingColdCompaction?(): boolean;
 	/** Run a side turn (e.g. /btw) against the session's model without touching its transcript. */
 	runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult>;
 	/** Whether an ephemeral turn's `maxTokens` reaches the provider unchanged. */

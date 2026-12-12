@@ -50,6 +50,8 @@ export type LimitStatus = UsageLimit["status"];
 /** One quota bucket of a provider: the mean across its accounts. */
 export interface QuotaRow {
 	readonly label: string;
+	/** Account-level pooled allowance, never averaged across credentials. */
+	readonly allowance?: UsageLimit;
 	/** Short window tag (`5h`, `7d`, `mo`), kept only when sibling rows share the label. */
 	readonly windowTag?: string;
 	/** Mean used fraction (0..1, above 1 = overage); undefined when no account reports one. */
@@ -299,7 +301,9 @@ function dashboardLabels(
 	options: UsageDashboardDisplayOptions,
 ): DashboardLabels {
 	const enabled = options.maskAccountLabels ?? false;
-	const labels = sections.flatMap(section => (section.label ? [section.label] : section.missing.map(formatUnavailableAccountLabel)));
+	const labels = sections.flatMap(section =>
+		section.label ? [section.label] : section.missing.map(formatUnavailableAccountLabel),
+	);
 	const account = createAccountMasker(labels, enabled, options.maskOrganizationNames);
 	const text = createUsageTextMasker(
 		reports,
@@ -311,12 +315,12 @@ function dashboardLabels(
 			organizations: labels.flatMap(label =>
 				label.organizationName
 					? [
-						{
-							name: label.organizationName,
-							id: label.organizationId,
-							provider: label.provider === "openai-codex" ? undefined : label.provider,
-						},
-					]
+							{
+								name: label.organizationName,
+								id: label.organizationId,
+								provider: label.provider === "openai-codex" ? undefined : label.provider,
+							},
+						]
 					: [],
 			),
 		},
@@ -364,9 +368,16 @@ function buildProviderCards(
 		const qualifier = section.label && formatAccountQualifier(section.label, options.maskOrganizationNames);
 		const missing = section.missing.map(account => mask.account(formatUnavailableAccountLabel(account)));
 		const buckets = new Map<string, { label: string; limits: UsageLimit[] }>();
-		for (const report of bindExhaustedUsageWindows(providerReports)) {
+		for (const [index, report] of bindExhaustedUsageWindows(providerReports).entries()) {
 			for (const limit of report.limits) {
 				const source = formatLimitTitle(limit);
+				if (provider === "google-ai-ultra") {
+					buckets.set(String(index), {
+						label: `${mask.text(source)} · ${mask.account(accountLabel(report, index, limit.scope))}`,
+						limits: [limit],
+					});
+					continue;
+				}
 				const key = bucketKey(source, limit);
 				let bucket = buckets.get(key);
 				if (!bucket) buckets.set(key, (bucket = { label: mask.text(source), limits: [] }));
@@ -383,9 +394,13 @@ function buildProviderCards(
 			const resetsAt = fullest.window?.resetsAt;
 			return {
 				label,
-				tag: fullest.window && mask.text(fullest.window.id) === fullest.window.id ? windowTag(fullest.window) : undefined,
+				tag:
+					fullest.window && mask.text(fullest.window.id) === fullest.window.id
+						? windowTag(fullest.window)
+						: undefined,
 				fraction,
 				status: aggregateStatus(limits),
+				allowance: provider === "google-ai-ultra" ? fullest : undefined,
 				resetMs: resetsAt !== undefined && resetsAt > nowMs ? resetsAt - nowMs : undefined,
 				amount: fraction === undefined ? absoluteAmount(limits) : undefined,
 			};
@@ -411,6 +426,7 @@ function buildProviderCards(
 			unlimited: windows.length === 0 && missing.length === 0,
 			notes: [...new Set(providerReports.flatMap(report => (report.notes ?? []).map(mask.text)))],
 			idle:
+				provider !== "google-ai-ultra" &&
 				missing.length === 0 &&
 				!resetCredits &&
 				daybreak.length === 0 &&
@@ -421,7 +437,10 @@ function buildProviderCards(
 			},
 			...(daybreak.length > 0 ? { daybreakAccounts: daybreak } : {}),
 		};
-		cards.push({ card, fullest: Math.max(-1, ...windows.map(window => window.fraction ?? -1)) });
+		cards.push({
+			card,
+			fullest: Math.max(-1, ...windows.map(window => window.fraction ?? -1)),
+		});
 	}
 	cards.sort((a, b) => (a.fullest !== b.fullest ? b.fullest - a.fullest : a.card.name.localeCompare(b.card.name)));
 	return cards.map(entry => entry.card);
@@ -533,7 +552,11 @@ export function activityFigures(points: readonly DailyActivityPoint[], calendar:
 	for (let back = MONTH_DAYS - 1; back >= 0; back--) {
 		const date = addDays(calendar.today, -back);
 		const point = byDay.get(localIso(date));
-		month.push({ date, cost: point?.cost ?? 0, requests: point?.requests ?? 0 });
+		month.push({
+			date,
+			cost: point?.cost ?? 0,
+			requests: point?.requests ?? 0,
+		});
 	}
 	let busiest: ActivityDay | undefined;
 	let activeDays = 0;
@@ -561,8 +584,13 @@ export function activityFigures(points: readonly DailyActivityPoint[], calendar:
 	};
 }
 
-const WHOLE_DOLLARS = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
-export const COMPACT_COUNT = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 });
+const WHOLE_DOLLARS = new Intl.NumberFormat("en-US", {
+	maximumFractionDigits: 0,
+});
+export const COMPACT_COUNT = new Intl.NumberFormat("en-US", {
+	notation: "compact",
+	maximumFractionDigits: 1,
+});
 
 /** `$1,234 · 5.6K requests`. */
 export function activityTotals(calendar: Calendar): string {
@@ -701,7 +729,9 @@ export class UsageDashboardModel {
 		const { merged, split } = providerSections(reports, unavailableAccounts ?? []);
 		const labels = dashboardLabels(reports, split, this.display);
 		const detailCards = buildProviderCards(merged, this.nowMs, labels, this.display);
-		const cards = this.display.mergeAccounts ? detailCards : buildProviderCards(split, this.nowMs, labels, this.display);
+		const cards = this.display.mergeAccounts
+			? detailCards
+			: buildProviderCards(split, this.nowMs, labels, this.display);
 		return { labels, cards, detailCards };
 	}
 

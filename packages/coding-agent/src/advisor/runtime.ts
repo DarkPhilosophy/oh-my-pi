@@ -1,5 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, UserContentBlock } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
 import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-source";
@@ -13,18 +13,14 @@ import {
 } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { SecretValueSet } from "../secrets/placeholder";
+import { secretToolIOTransform } from "../secrets/tool-io-transform";
 import {
 	buildToolResultPairing,
 	formatExecutionSourcePreview,
 	formatSessionHistoryMarkdown,
 	PRIMARY_CONTEXT_CUSTOM_TYPES,
 } from "../session/session-history-format";
-import {
-	ADVISOR_RENDER_OPTIONS,
-	advisorToolIOTransform,
-	renderAdvisorDeltaChunks,
-	renderAdvisorDeltaChunksSliced,
-} from "./delta-split";
+import { ADVISOR_RENDER_OPTIONS, renderAdvisorDeltaChunks, renderAdvisorDeltaChunksSliced } from "./delta-split";
 import { fingerprintMessage } from "./message-fingerprint";
 
 /** Upper bound for one advisor retry sleep, including a provider `Retry-After` hint. */
@@ -658,7 +654,7 @@ export class AdvisorRuntime {
 			this.#superseded = true;
 			try {
 				this.agent.abort("advisor review superseded");
-			} catch { }
+			} catch {}
 		}
 		this.#notifyWaiters();
 		return true;
@@ -710,16 +706,16 @@ export class AdvisorRuntime {
 			parts.length === 1
 				? last
 				: {
-					text: parts.map(part => part.text).join("\n\n"),
-					rawMessages: parts.flatMap(part => part.rawMessages),
-					// The merged review covers everything from the first held part, so the cursor it
-					// started at is the earliest one.
-					cursorBefore: parts[0]!.cursorBefore,
-					// Revisions only grow; the oldest part decides whether the drain re-renders.
-					renderRevision: Math.min(...parts.map(part => part.renderRevision)),
-					turns: 1,
-					wip: last.wip,
-				},
+						text: parts.map(part => part.text).join("\n\n"),
+						rawMessages: parts.flatMap(part => part.rawMessages),
+						// The merged review covers everything from the first held part, so the cursor it
+						// started at is the earliest one.
+						cursorBefore: parts[0]!.cursorBefore,
+						// Revisions only grow; the oldest part decides whether the drain re-renders.
+						renderRevision: Math.min(...parts.map(part => part.renderRevision)),
+						turns: 1,
+						wip: last.wip,
+					},
 		);
 		this.#backlog++;
 		if (!wasReviewing && this.reviewing) {
@@ -755,20 +751,7 @@ export class AdvisorRuntime {
 		options?: { waitThroughRecovery?: boolean },
 	): Promise<boolean> {
 		const waitThroughRecovery = options?.waitThroughRecovery === true;
-		if (
-			this.disposed ||
-			signal?.aborted ||
-			this.#backlog < threshold ||
-			this.#quotaExhausted ||
-			this.#halted ||
-			// A paused runtime cannot drain until the transition resumes; release
-			// every waiter, as `pauseForSessionTransition` does for existing ones.
-			this.#sessionTransitionPaused ||
-			// An advisor mid-failure/retry must NEVER gate the primary agent:
-			// its backlog cannot drain until the retry cycle resolves, and the
-			// primary would otherwise park for the full catch-up budget.
-			(this.#failing && !waitThroughRecovery)
-		)
+		if (!this.#parksCatchup(threshold, signal, waitThroughRecovery))
 			return Promise.resolve(this.#backlog < threshold);
 		const { promise, resolve } = Promise.withResolvers<boolean>();
 		const finish = (caughtUp: boolean): void => {
@@ -792,6 +775,28 @@ export class AdvisorRuntime {
 		return promise;
 	}
 
+	/** Whether {@link waitForCatchup} with these arguments would park its caller instead of returning at once. */
+	parksCatchup(threshold: number, signal?: AbortSignal): boolean {
+		return this.#parksCatchup(threshold, signal, false);
+	}
+
+	#parksCatchup(threshold: number, signal: AbortSignal | undefined, waitThroughRecovery: boolean): boolean {
+		return !(
+			this.disposed ||
+			signal?.aborted ||
+			this.#backlog < threshold ||
+			this.#quotaExhausted ||
+			this.#halted ||
+			// A paused runtime cannot drain until the transition resumes; release
+			// every waiter, as `pauseForSessionTransition` does for existing ones.
+			this.#sessionTransitionPaused ||
+			// An advisor mid-failure/retry must NEVER gate the primary agent:
+			// its backlog cannot drain until the retry cycle resolves, and the
+			// primary would otherwise park for the full catch-up budget.
+			(this.#failing && !waitThroughRecovery)
+		);
+	}
+
 	dispose(): void {
 		this.#iterationAbort?.abort("advisor disposed");
 		this.disposed = true;
@@ -806,7 +811,7 @@ export class AdvisorRuntime {
 		this.#wakeAllWaiters();
 		try {
 			this.agent.abort("advisor disposed");
-		} catch { }
+		} catch {}
 	}
 
 	/**
@@ -842,10 +847,10 @@ export class AdvisorRuntime {
 		this.#clearSeenContext();
 		try {
 			this.agent.reset();
-		} catch { }
+		} catch {}
 		try {
 			this.agent.abort("advisor reset");
-		} catch { }
+		} catch {}
 	}
 
 	#resetAdvisorContext(clearBacklog: boolean, wakeWaiters: boolean, reason?: string): void {
@@ -899,12 +904,12 @@ export class AdvisorRuntime {
 			this.#iterationAbort?.abort("advisor session transition");
 			try {
 				this.agent.abort("advisor session transition");
-			} catch { }
+			} catch {}
 		}
 		return (
 			this.#promptInFlight?.then(
-				() => { },
-				() => { },
+				() => {},
+				() => {},
 			) ?? Promise.resolve()
 		);
 	}
@@ -1269,7 +1274,7 @@ export class AdvisorRuntime {
 			md = formatSessionHistoryMarkdown(this.#obfuscatePrimaryContextMessages(obfuscator, delta), {
 				...ADVISOR_RENDER_OPTIONS,
 				includeThinking,
-				transformExpandedToolIO: advisorToolIOTransform(obfuscator, this.#advisorRegexSecretValues),
+				transformExpandedToolIO: secretToolIOTransform(obfuscator, this.#advisorRegexSecretValues),
 			});
 			md = obfuscator.obfuscate(md, this.#advisorRegexSecretValues);
 		}
@@ -1513,10 +1518,10 @@ export class AdvisorRuntime {
 					const newMsg: Record<string, unknown> = current as unknown as Record<string, unknown>;
 					const differingFields: string[] = [];
 					for (const key of new Set([...Object.keys(oldMsg), ...Object.keys(newMsg)])) {
-						if (JSON.stringify(oldMsg[key]) !== JSON.stringify(newMsg[key])) differingFields.push(key);
+						if (!Bun.deepEquals(oldMsg[key], newMsg[key])) differingFields.push(key);
 					}
 					logger.debug("advisor delivered prefix changed", { index: i, role: newMsg.role, differingFields });
-				} catch { }
+				} catch {}
 				break;
 			}
 			delivered.message = current;
@@ -2413,7 +2418,7 @@ function getAdvisorTurnError(messages: readonly AgentMessage[]): Error | undefin
 	return new Error("Advisor turn ended without an assistant response");
 }
 
-type TextualContent = string | readonly (TextContent | ImageContent)[];
+type TextualContent = string | readonly UserContentBlock[];
 
 function obfuscateTextualContent(
 	obfuscator: SecretObfuscator,
@@ -2524,7 +2529,7 @@ function obfuscateAdvisorMessage(
 			const msg = message as AgentMessage & { command: string };
 			const command = formatExecutionSourcePreview(
 				msg.command,
-				advisorToolIOTransform(obfuscator, sharedRegexSecretValues),
+				secretToolIOTransform(obfuscator, sharedRegexSecretValues),
 			);
 			return command === msg.command ? message : ({ ...(message as object), command } as AgentMessage);
 		}
@@ -2532,7 +2537,7 @@ function obfuscateAdvisorMessage(
 			const msg = message as AgentMessage & { code: string };
 			const code = formatExecutionSourcePreview(
 				msg.code,
-				advisorToolIOTransform(obfuscator, sharedRegexSecretValues),
+				secretToolIOTransform(obfuscator, sharedRegexSecretValues),
 			);
 			return code === msg.code ? message : ({ ...(message as object), code } as AgentMessage);
 		}
@@ -2586,9 +2591,9 @@ function scrubAdvisorHistory(
 		const message = messages[index]!;
 		const replay =
 			message.role === "user" ||
-				message.role === "developer" ||
-				message.role === "assistant" ||
-				message.role === "compactionSummary"
+			message.role === "developer" ||
+			message.role === "assistant" ||
+			message.role === "compactionSummary"
 				? obfuscateNativeReplay(obfuscator, message, sharedRegexSecretValues)
 				: message;
 		const next = obfuscateAdvisorMessage(obfuscator, replay, sharedRegexSecretValues);

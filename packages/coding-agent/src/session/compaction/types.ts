@@ -7,9 +7,8 @@
  * without creating circular dependencies.
  */
 
-import type { CompactionResult, SessionEntry } from "@oh-my-pi/pi-agent-core/compaction";
-import type { Model } from "@oh-my-pi/pi-ai";
-import type { CompactionSettings } from "../context-settings";
+/** Persisted sparse shake journal discriminator shared by replay and display. */
+export const SHAKE_DELTA_TYPE = "shake-delta-v1";
 
 /** Every selectable compaction method across `compaction.methodOrder`, `compaction.idleMethodOrder`, and `/compact <mode>`. */
 export type CompactionMethod = "remote" | "snapcompact" | "handoff" | "soft" | "spotlight" | "shake" | "smolscan";
@@ -74,48 +73,29 @@ export interface ParsedCompactArgs {
 /** Runtime session facts that determine whether capability-gated methods (such as Spotlight) can run. */
 export interface CompactionAvailabilityContext {
 	/**
-	 * Whether Spotlight is allowed by policy, has a Stencil credential, and is
-	 * not currently under a 403 `waitlisted`/`forbidden` denial.
-	 * Omitted defaults to `true` (pure static checks).
+	 * Whether Spotlight may serve the session: its access is not `unavailable`
+	 * ({@link spotlightSessionAccess}). Omitted defaults to `true` (pure static checks).
 	 */
 	spotlightAvailable?: boolean;
 }
 
-/** Availability check inputs for a compaction driver. */
-export interface CompactionDriverAvailabilityInput extends CompactionAvailabilityContext {
-	reason: AutoCompactionReason | "manual";
-	model: Model | undefined;
-	settings: CompactionSettings;
-	excludeMedia?: boolean;
-}
+/** Reason a deferred pre-prompt idle compaction will fire on the next user turn. */
+export type PendingIdleCompactionReason = "expired" | "refresh-missed" | "idle-timeout" | "model-switch";
 
-/**
- * Unified contract implemented by every compaction method driver under
- * `session/compaction/`.
- *
- * Each driver declares its method identity, prefix requirement, and
- * availability predicate alongside its method-specific execution helpers.
- */
-export interface CompactionDriver {
+/** Deferred prefix-free compaction queued for the next user turn (cold resume or model switch). */
+export interface PendingColdCompaction {
+	/** First eligible method that will run (e.g. `"spotlight"` or `"shake"`). */
 	readonly method: CompactionMethod;
-	/** Mirrors {@link CompactionMethodDef.requiresWarmPrefix}. */
-	readonly requiresWarmPrefix: boolean;
-	/** Whether this driver can run for `input` (model capabilities, reason, media exclusions). */
-	canRun(input: CompactionDriverAvailabilityInput): boolean;
-}
-
-/** Outcome of an in-place rewrite compaction (`shake`, `spotlight`) vs summary-entry compaction (`remote`, `soft`, `handoff`, `snapcompact`, `smolscan`). */
-export type CompactionDriverOutcome =
-	| { kind: "summary"; result: CompactionResult }
-	| { kind: "in-place"; shake: ShakeResult; tokensBefore: number; firstKeptEntryId: string }
-	| { kind: "noop"; reason: string };
-
-/** Inputs shared by query-aware non-prefix compaction drivers (`spotlight`, `smolscan`). */
-export interface QueryCompactionInputs {
-	entries: SessionEntry[];
-	query?: string;
-	targetTokens?: number;
-	signal?: AbortSignal;
+	/** Ordered fallback methods evaluated by the idle gate. */
+	readonly methods: readonly CompactionMethod[];
+	/** Why the gate will run on the next user turn. */
+	readonly reason: PendingIdleCompactionReason;
+	/** Target token budget when the method trims to a target (`spotlight`, `shake`, `smolscan`). */
+	readonly targetTokens?: number;
+	/** Current context tokens, at or over `thresholdTokens`. */
+	readonly contextTokens: number;
+	/** Token count this pass runs from: the idle threshold, or after a switch the model's lower compaction trigger. */
+	readonly thresholdTokens: number;
 }
 
 /** Mode selector for `AgentSession.shake`. */
@@ -138,7 +118,7 @@ export interface ShakeResult {
 	proseCompacted?: number;
 	/** Image blocks removed (images mode only). */
 	imagesDropped?: number;
-	/** Thinking blocks dropped (thinking mode only). */
+	/** Thinking blocks dropped. */
 	thinkingBlocksDropped?: number;
 	/** Separate interrupted-thinking continuity notes cleared (thinking mode only). */
 	interruptedThinkingNotesDropped?: number;
@@ -173,19 +153,19 @@ export function countShakenItems(result: ShakeResult): number {
 	);
 }
 
-/** One-line operator summary of a {@link ShakeResult} (shared by TUI + ACP). */
-export function formatShakeSummary(result: ShakeResult): string {
+/** Use a display heading for human output; the unadorned summary is also persisted in session results. */
+export function formatShakeSummary(result: ShakeResult, doneLabel?: string): string {
 	if (result.mode === "images") {
 		const n = result.imagesDropped ?? 0;
 		return n === 0
-			? "No images found in this session."
-			: `Dropped ${n} image${n === 1 ? "" : "s"} from this session.`;
+			? "No images in the model context."
+			: `${doneLabel ? `${doneLabel}: dropped` : "Dropped"} ${n} image${n === 1 ? "" : "s"} from the model context.`;
 	}
 	if (result.mode === "thinking") {
 		const dropped = result.thinkingBlocksDropped ?? 0;
 		const kept = result.thinkingBlocksKept ?? 0;
 		const notes = result.interruptedThinkingNotesDropped ?? 0;
-		if (dropped === 0 && kept === 0 && notes === 0) return "No thinking blocks found in this session.";
+		if (dropped === 0 && kept === 0 && notes === 0) return "No thinking blocks in the model context.";
 		const keptText = `${kept} thinking block${kept === 1 ? "" : "s"} ${kept === 1 ? "was" : "were"} kept because removing ${
 			kept === 1 ? "it" : "them"
 		} would not change what the model receives`;
@@ -193,7 +173,7 @@ export function formatShakeSummary(result: ShakeResult): string {
 		const parts = [];
 		if (dropped > 0) parts.push(`${dropped} thinking block${dropped === 1 ? "" : "s"}`);
 		if (notes > 0) parts.push(`${notes} interrupted-thinking note${notes === 1 ? "" : "s"}`);
-		const droppedText = `Dropped ${parts.join(" and ")} from this session${result.tokensFreed > 0 ? ` (~${result.tokensFreed} tokens freed)` : ""}`;
+		const droppedText = `${doneLabel ? `${doneLabel}: dropped` : "Dropped"} ${parts.join(" and ")} from the model context${result.tokensFreed > 0 ? ` (~${result.tokensFreed} tokens freed)` : ""}`;
 		return kept === 0 ? `${droppedText}.` : `${droppedText}; ${keptText}.`;
 	}
 	const parts: string[] = [];
@@ -209,9 +189,13 @@ export function formatShakeSummary(result: ShakeResult): string {
 	if (prose > 0) {
 		parts.push(`${prose} prose block${prose === 1 ? "" : "s"}`);
 	}
+	const thinking = result.thinkingBlocksDropped ?? 0;
+	if (thinking > 0) {
+		parts.push(`${thinking} thinking block${thinking === 1 ? "" : "s"}`);
+	}
 	if (parts.length === 0) return "Nothing to shake.";
 	const compacted = (result.toolResultsCompacted ?? 0) + (result.blocksCompacted ?? 0) + (result.proseCompacted ?? 0);
 	const detail = compacted > 0 ? ` (${compacted} compacted)` : "";
-	const prefix = result.usedSpotlight ? "Spotlight-compacted" : "Shook";
+	const prefix = doneLabel ? `${doneLabel}:` : result.usedSpotlight ? "Spotlight-compacted" : "Shook";
 	return `${prefix} ${parts.join(" + ")}${detail} (~${result.tokensFreed} tokens freed).`;
 }

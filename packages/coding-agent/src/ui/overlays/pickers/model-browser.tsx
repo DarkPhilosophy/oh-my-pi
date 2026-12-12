@@ -117,7 +117,7 @@ function detailChildren(browser: ModelBrowserState): JSXNode[] {
 	const description = flatDescription(model.description);
 	if (description) children.push(<text spans={[{ s: "dim", t: description }]} wrap="word" lines={2} />);
 	if (browser.isOverContext(selected)) {
-		const warning = `${glyph("status.disabled")} context ${tokenCount(browser.contextTokens)} exceeds ${tokenCount(model.contextWindow ?? 0)} limit · compacts with current model, then switches`;
+		const warning = `${glyph("status.disabled")} context ${tokenCount(browser.contextTokens)} exceeds ${tokenCount(model.contextWindow ?? 0)} limit · compacts before the next turn`;
 		children.push(<text spans={[{ s: "warning", t: warning }]} wrap="word" />);
 	} else {
 		const chips = roleChipSpans(selected.selector === browser.currentSelector, browser.roleChips(model));
@@ -208,13 +208,12 @@ export function modelPreview(
 	const model = item.model;
 	const ctx = model.contextWindow ?? 0;
 	const out = model.maxTokens ?? 0;
-	const free = isFreeModel(model);
 	const warning = browser.isOverContext(item) ? (
 		<text
 			spans={[
 				{
 					s: "warning",
-					t: `Context ${tokenCount(browser.contextTokens)} exceeds the ${tokenCount(ctx)} limit · compacts with the current model, then switches`,
+					t: `Context ${tokenCount(browser.contextTokens)} exceeds the ${tokenCount(ctx)} limit · compacts before the next turn`,
 				},
 			]}
 			wrap="word"
@@ -225,7 +224,7 @@ export function modelPreview(
 		const facts: { k: TspText; v: TspText }[] = [];
 		if (ctx > 0) facts.push({ k: "ctx", v: tokenCount(ctx) });
 		if (out > 0) facts.push({ k: "out", v: tokenCount(out) });
-		facts.push({ k: "price", v: free ? "free" : formatCostDetail(model) });
+		facts.push({ k: "price", v: isFreeModel(model) ? "free" : formatCostDetail(model) });
 		const credits = nextCreditRateNote(model);
 		if (credits) facts.push({ k: "then", v: credits });
 		facts.push({ k: "reasoning", v: model.reasoning ? "yes" : "no" });
@@ -278,7 +277,7 @@ export function modelPreview(
 		});
 	}
 	fact("Max output", out > 0 ? out.toLocaleString("en-US") : undefined);
-	fact("Price", free ? "free" : `${previewPrice(model)} per M`);
+	fact("Price", previewPrice(model));
 	fact("Speed", speed.length > 0 ? speed.join(" · ") : undefined);
 	fact("Intelligence", intelligenceOf(model) === undefined ? undefined : String(intelligenceOf(model)));
 	fact("Input", model.input.join(" · "));

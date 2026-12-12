@@ -10,7 +10,15 @@ import { cfgUsageMaskAccountLabels, cfgUsageMaskOrganizationNames } from "../../
 import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { type AiuTotals, formatAiuCredits } from "../../session/aiu-billing";
-import { collapseSharedUsageReports, shownWindowLabel, summarizeUsageResetCredits } from "../../session/usage-display";
+import {
+	collapseSharedUsageReports,
+	formatAllowance,
+	formatLimitTitle,
+	formatModelShares,
+	shownWindowLabel,
+	summarizeUsageResetCredits,
+	usageUnavailable,
+} from "../../session/usage-display";
 import type { SlashCommandRuntime } from "../types";
 import {
 	type ActiveAccountIdentity,
@@ -148,12 +156,14 @@ function renderUsageReports(
 				: undefined,
 	});
 	const accountMasker = createAccountMasker(
-		Array.from(grouped.values()).flatMap(peers =>
-			peers.flatMap((report, index) => [
-				formatUsageReportAccount(report, undefined, index, peers),
-				...report.limits.map(limit => formatUsageReportAccount(report, limit, index, peers)),
-			]),
-		).map(normalize),
+		Array.from(grouped.values())
+			.flatMap(peers =>
+				peers.flatMap((report, index) => [
+					formatUsageReportAccount(report, undefined, index, peers),
+					...report.limits.map(limit => formatUsageReportAccount(report, limit, index, peers)),
+				]),
+			)
+			.map(normalize),
 		maskAccountLabels,
 		maskOrganizationNames,
 	);
@@ -181,21 +191,20 @@ function renderUsageReports(
 			}
 			for (const limit of report.limits) {
 				const window = limit.window?.label ?? limit.scope.windowId;
-				const tier =
-					limit.scope.tier && !limit.label.toLowerCase().includes(limit.scope.tier.toLowerCase())
-						? ` (${limit.scope.tier})`
-						: "";
+				const allowance = formatAllowance(limit);
+				const title = formatLimitTitle(limit);
 				lines.push(
-					`- ${oneLineNote(limit.label + tier + formatWindowSuffix(limit.label, window))}`,
-					`  ${displayAccount(formatUsageReportAccount(report, limit, index, providerReports))}: ${formatUsageAmount(limit)}${limitMatchesActiveAccount(report, limit, activeAccount) ? "  ← in use by this session" : ""}`,
-					`  ${renderAsciiBar(limit.amount.usedFraction)}`,
+					`- ${oneLineNote(title + formatWindowSuffix(title, window))}`,
+					`  ${displayAccount(formatUsageReportAccount(report, limit, index, providerReports))}: ${allowance ?? formatUsageAmount(limit)}${limitMatchesActiveAccount(report, limit, activeAccount) ? "  ← in use by this session" : ""}`,
+					`  ${renderAsciiBar(limit.amount.usedFraction, { showPercent: !allowance })}`,
 				);
 				if (limit.window?.resetsAt && limit.window.resetsAt > nowMs) {
 					lines.push(
 						`  ${oneLineNote(limit.window.resetLabel ?? "resets")} in ${formatCoarseDuration(limit.window.resetsAt - nowMs)}`,
 					);
 				}
-				if (limit.notes?.length) lines.push(`  ${limit.notes.map(oneLineNote).join(" • ")}`);
+				for (const line of formatModelShares(limit)) lines.push(`  ${line}`);
+				if (limit.notes && limit.notes.length > 0) lines.push(`  ${limit.notes.map(oneLineNote).join(" • ")}`);
 			}
 		}
 	}
@@ -219,10 +228,18 @@ export async function buildUsageReportText(runtime: SlashCommandRuntime): Promis
 			modelRegistry: runtime.session.modelRegistry,
 			fetchUsageReports: provider.fetchUsageReports.bind(provider),
 		});
+		const currentProvider = runtime.session.model?.provider;
+		const unavailable =
+			currentProvider === "google-ai-ultra" && !reports?.some(report => report.provider === currentProvider)
+				? `${formatProviderName(currentProvider)}: ${usageUnavailable(currentProvider)}`
+				: undefined;
 		if (reports && reports.length > 0) {
-			const currentProvider = runtime.session.model?.provider;
 			const activeAccount = currentProvider
-				? sessionActiveAccount(runtime.session.modelRegistry.authStorage, currentProvider, runtime.session.sessionId)
+				? sessionActiveAccount(
+						runtime.session.modelRegistry.authStorage,
+						currentProvider,
+						runtime.session.sessionId,
+					)
 				: undefined;
 			const usageModelSelectors = provider.getUsageReportingModelSelectors?.(reports) ?? [];
 			const report = renderUsageReports(
@@ -233,8 +250,10 @@ export async function buildUsageReportText(runtime: SlashCommandRuntime): Promis
 				cfgUsageMaskAccountLabels.get(runtime.settings),
 				cfgUsageMaskOrganizationNames.get(runtime.settings),
 			);
-			return sessionAiuLines.length > 0 ? `${report}\n\nSession spend\n${sessionAiuLines.join("\n")}` : report;
+			const text = unavailable ? `${report}\n\n${unavailable}` : report;
+			return sessionAiuLines.length > 0 ? `${text}\n\nSession spend\n${sessionAiuLines.join("\n")}` : text;
 		}
+		if (unavailable) return unavailable;
 	}
 
 	const stats = runtime.session.sessionManager.getUsageStatistics();

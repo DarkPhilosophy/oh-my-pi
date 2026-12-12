@@ -11,6 +11,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import * as autoBackground from "@oh-my-pi/pi-coding-agent/async/auto-background";
 import type { AsyncJob } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { LineJournal, runJobOutputs } from "@oh-my-pi/pi-coding-agent/async/job-output";
 import { collectElapsedTails, tailCursors } from "@oh-my-pi/pi-coding-agent/async/wait-output";
@@ -276,7 +277,7 @@ describe("AgentSession owner-routed async delivery", () => {
 			agentId: "FlakyRetryTest",
 			request: "fix the flaky retry test",
 		});
-		await manager.waitForOwnerJobs(MAIN_AGENT_ID, { excludeSuppressed: true });
+		await manager.waitForOwnerJobs(MAIN_AGENT_ID);
 		await manager.drainDeliveries({ filter: { ownerId: MAIN_AGENT_ID } });
 
 		// The tangent was the user's work: finishing it starts no turn and leaves nothing to wake the owner.
@@ -528,8 +529,10 @@ describe("AgentSession owner-routed async delivery", () => {
 		);
 		// ~109 KB: well past the sink's inline budget, so its body elides the middle.
 		const expected = `${Array.from({ length: 20_000 }, (_, index) => index + 1).join("\n")}\n`;
+		// Promote at once without the 1s floor timeout, which would also be the run's whole deadline.
+		const promote = vi.spyOn(autoBackground, "resolveAutoBackgroundWaitMs").mockReturnValue(0);
 		try {
-			const started = await bash.execute("raw-followup", { command: "seq 1 20000; exit 3", timeout: 1 });
+			const started = await bash.execute("raw-followup", { command: "seq 1 20000; exit 3", timeout: 60 });
 			const jobId = started.details?.async?.jobId;
 			if (!jobId) throw new Error("Expected background job");
 			await settleOwnedJobs(manager);
@@ -545,6 +548,7 @@ describe("AgentSession owner-routed async delivery", () => {
 			if (!linkedPath) throw new Error("Expected linked artifact on disk");
 			expect(await Bun.file(linkedPath).text()).toBe(expected);
 		} finally {
+			promote.mockRestore();
 			await session.dispose();
 			await store.close();
 		}
@@ -846,6 +850,11 @@ describe("async result batch messages", () => {
 		for (const text of excludes) expect(message?.content).not.toContain(text);
 	});
 
+	it("marks only a passive job's delivery as not holding the run", () => {
+		expect(deliver(makeJob({ type: "bash", holdsRun: false }))?.details?.jobs[0]?.holdsRun).toBe(false);
+		expect(deliver(makeJob({ type: "bash", holdsRun: true }))?.details?.jobs[0]).not.toHaveProperty("holdsRun");
+	});
+
 	it("advertises the agent:// URL using the task's agent id, not a disambiguated job id", () => {
 		// Regression (PR #10625 review): the manager suffixes a colliding job id, but the
 		// task's artifacts are written under its unsuffixed agent id.
@@ -982,9 +991,14 @@ describe("async result batch messages", () => {
 		expect(record.content).toContain("Output: agent://Tan-1, history://Tan-1");
 		expect(record.content).not.toContain("Design: A");
 		expect(breadcrumb.excludeFromContext).toBe(true);
+		// The user's card shows the report in full (a failed tan's: why it failed); the model's record carries none.
+		expect(breadcrumb.details?.report).toBe("Design: A");
+		expect(record.details?.report).toBeUndefined();
 
 		// A failed tan published no output, so `agent://` would not answer with its turn.
-		const failedRecord = buildTanResultMessages(failedId, failed, request).record.content;
+		const failedMessages = buildTanResultMessages(failedId, failed, request);
+		expect(failedMessages.breadcrumb.details?.report).toBe("provider error");
+		const failedRecord = failedMessages.record.content;
 		expect(failedRecord).toContain("`Tan-2` failed");
 		expect(failedRecord).toContain("Output: history://Tan-2");
 		expect(failedRecord).not.toContain("agent://Tan-2");

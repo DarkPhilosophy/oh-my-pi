@@ -12,7 +12,7 @@ export const cfgBrowserEnabled = register({
 		tab: "tools",
 		group: "Available Tools",
 		label: "Browser",
-		description: "Enable the browser eval prelude for scripted browser automation",
+		description: "Enable the browser eval prelude and the headless browser fallback for URL reads",
 	},
 });
 
@@ -42,20 +42,6 @@ export const cfgBrowserRelay = register({
 	},
 });
 
-export const cfgBrowserRelayBrowser = register({
-	id: "browser.relayBrowser",
-	type: "enum",
-	values: ["chromium", "firefox"] as const,
-	default: "chromium",
-	ui: {
-		tab: "tools",
-		group: "Grep & Browser",
-		label: "Browser Relay Browser",
-		description:
-			"Browser controlled by relay mode. Chromium uses the extension relay; Firefox connects to an existing local WebDriver BiDi endpoint.",
-	},
-});
-
 export const cfgBrowserRelayUrl = register({
 	id: "browser.relayUrl",
 	type: "string",
@@ -66,6 +52,48 @@ export const cfgBrowserRelayUrl = register({
 		label: "Browser Relay Endpoint",
 		description:
 			"Relay endpoint: Chromium HTTP endpoint (otherwise discovered locally) or Firefox WebDriver BiDi WebSocket URL (default ws://127.0.0.1:9222/session).",
+	},
+});
+
+/** Chromium browsers `omp browser-relay` can install into and restart, as `browser.relayBrowser` names them. */
+export const RELAY_BROWSER_IDS = [
+	"chrome",
+	"chrome-beta",
+	"chrome-dev",
+	"chrome-canary",
+	"chromium",
+	"brave",
+	"helium",
+] as const;
+
+/** A browser `browser.relayBrowser` names. */
+export type RelayBrowserId = (typeof RELAY_BROWSER_IDS)[number];
+
+/** `browser.relayBrowser`: one browser, or `auto`. */
+export type RelayBrowserPreference = "auto" | RelayBrowserId;
+
+export const cfgBrowserRelayBrowser = register({
+	id: "browser.relayBrowser",
+	type: "enum",
+	values: ["auto", ...RELAY_BROWSER_IDS, "firefox"] as const,
+	default: "auto",
+	ui: {
+		tab: "tools",
+		group: "Grep & Browser",
+		label: "Browser Relay Browser",
+		description:
+			"Firefox connects through WebDriver BiDi. Chromium browsers use the relay extension. Auto picks Google Chrome when installed, else the first supported Chromium browser found.",
+		options: [
+			{ value: "auto", label: "Auto", description: "Google Chrome when installed, else the first browser found" },
+			{ value: "chrome", label: "Google Chrome" },
+			{ value: "chrome-beta", label: "Google Chrome Beta" },
+			{ value: "chrome-dev", label: "Google Chrome Dev" },
+			{ value: "chrome-canary", label: "Google Chrome Canary" },
+			{ value: "chromium", label: "Chromium" },
+			{ value: "brave", label: "Brave" },
+			{ value: "helium", label: "Helium" },
+			{ value: "firefox", label: "Firefox (WebDriver BiDi)" },
+		],
 	},
 });
 

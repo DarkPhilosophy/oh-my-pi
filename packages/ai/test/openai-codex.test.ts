@@ -13,6 +13,7 @@ import { CodexApiError, parseCodexError } from "@oh-my-pi/pi-ai/providers/openai
 import { convertOpenAICodexResponsesTools } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import type { Tool } from "@oh-my-pi/pi-ai/types";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { OPENAI_HEADER_VALUES } from "@oh-my-pi/pi-catalog/wire/codex";
 import { createCodexModel } from "./helpers";
 
@@ -176,6 +177,7 @@ describe("openai-codex orphan tool-call repair", () => {
 describe("openai-codex reasoning effort", () => {
 	it.each([
 		["gpt-5.1", "xhigh", /Supported efforts: minimal, low, medium, high/],
+		["gpt-5.1", "persistent", /Thinking effort persistent is not supported/],
 		// Codex mini rejects instead of clamping.
 		["gpt-5.1-codex-mini", "low", /Supported efforts: medium, high/],
 		["gpt-5.1-codex-mini", "xhigh", /Supported efforts: medium, high/],
@@ -201,6 +203,18 @@ describe("openai-codex reasoning effort", () => {
 			const transformed = await transformRequestBody({ model: model.id }, model, options);
 			expect(transformed.reasoning?.effort).toBe("low");
 		}
+	});
+
+	it("maps persistent to disabled while keeping reasoning summaries enabled", async () => {
+		const model = createCodexModel("gpt-6.3-astra", {
+			thinking: {
+				mode: "effort",
+				efforts: [Effort.High, Effort.Persistent],
+				effortMap: { persistent: "disabled" },
+			},
+		});
+		const body = await transformRequestBody({ model: model.id }, model, { reasoningEffort: "persistent" });
+		expect(body.reasoning).toMatchObject({ effort: "disabled", summary: "auto" });
 	});
 });
 

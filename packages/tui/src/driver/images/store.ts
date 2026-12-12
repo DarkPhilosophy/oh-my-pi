@@ -34,7 +34,7 @@ import type { Screen, TerminalCapabilities } from "../contract";
 import { type Accessor, batch, getOwner, nextRetainedOrder, onCleanup, type Signal, signal } from "../../reactive";
 import { truncate, visibleWidth } from "../../text/width";
 import { anchoredRows, PENDING_SIXEL_ROW, RESERVED_ROW, reservedRows } from "./anchor";
-import { DEFAULT_CELL, fitImage, type ImageBounds, type ImageBox } from "./fit";
+import { DEFAULT_CELL, fitImage, type ImageBounds, type ImageBox, layoutCell } from "./fit";
 import { itermImage } from "./iterm";
 import {
 	KITTY_MAX_ID,
@@ -224,13 +224,14 @@ export class TerminalImages {
 		const underlay = request.underlay;
 		const labelFallback = (): ImageRows => ({ rows: [label], columns: visibleWidth(label), state: "fallback" });
 		if (protocol === null && (!underlay || request.cells)) return labelFallback();
-		const cell = caps.cell ?? DEFAULT_CELL;
-		let box = fitImage(source.widthPx, source.heightPx, request, cell);
+		const raster = caps.cell ?? DEFAULT_CELL;
+		const cell = layoutCell(raster, caps.cellAspect);
+		let box = fitImage(source.widthPx, source.heightPx, request, cell, raster);
 		if (protocol === "sixel" || protocol === "iterm") {
 			// The final row draws from the first; that anchor must fit on this screen.
 			const screenRows = this.#screenRows();
 			if (box.rows > screenRows) {
-				box = fitImage(source.widthPx, source.heightPx, { ...request, maxRows: screenRows }, cell);
+				box = fitImage(source.widthPx, source.heightPx, { ...request, maxRows: screenRows }, cell, raster);
 			}
 		}
 		const placeholders =
@@ -472,7 +473,12 @@ export class TerminalImages {
 			entry.png = undefined;
 		}
 		entry.source = source;
-		const use = (entry.uses[screen] ??= { order: order ?? nextRetainedOrder(), refs: 0, overlayRefs: 0, live: signal(true) });
+		const use = (entry.uses[screen] ??= {
+			order: order ?? nextRetainedOrder(),
+			refs: 0,
+			overlayRefs: 0,
+			live: signal(true),
+		});
 		// Shared pixels retain the age of their first occurrence even if it is painted after a newer twin.
 		if (order !== undefined && order < use.order) use.order = order;
 		use.refs++;

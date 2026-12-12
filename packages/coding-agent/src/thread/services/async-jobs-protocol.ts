@@ -151,6 +151,8 @@ export type WireDeliverySink = (jobId: string, text: string, job?: AsyncJobWire)
 export type AsyncJobManagerProtocol = {
 	hasWidgets: RpcMethod<[], boolean>;
 	atCapacity: RpcMethod<[], boolean>;
+	freezeProjectJobs: RpcMethod<[ownerId?: string], void>;
+	thawProjectJobs: RpcMethod<[ownerId?: string], void>;
 	availableSlots: RpcMethod<[], number>;
 	latestGeneration: RpcMethod<[], number>;
 	retireShellJob: RpcMethod<[id: string, generation: number], boolean>;
@@ -164,6 +166,7 @@ export type AsyncJobManagerProtocol = {
 	setResultTail: RpcMethod<[id: string, generation: number, tail: JobResultTail | undefined], void>;
 	setEndTime: RpcMethod<[id: string, generation: number, time: number | undefined], void>;
 	onJobSettled: RpcMethod<[listener: WireCallback<[]>], WireUnsubscribe>;
+	onDeliverySettled: RpcMethod<[listener: WireCallback<[]>], WireUnsubscribe>;
 	onJobsChanged: RpcMethod<[listener: WireCallback<[]>, ids: readonly string[] | undefined], WireUnsubscribe>;
 	register: RpcMethod<
 		[type: AsyncJobType, label: string, run: WireJobRun, options: WireRegisterOptions | undefined],

@@ -43,6 +43,8 @@ import {
 	HookWidgetsModel,
 	HudPills,
 	HudPillsModel,
+	JobLines,
+	JobLinesModel,
 	ModelCycleModel,
 	ModelCycleTrack,
 	PendingShellRuns,
@@ -54,6 +56,8 @@ import {
 	StatusHudModel,
 	SubagentHud,
 	SubagentHudModel,
+	Tangents,
+	TangentsModel,
 	TodoHud,
 	TodoHudModel,
 	Tray,
@@ -131,6 +135,7 @@ export interface AppFrameOptions {
 /** What the live session adds to the bar ({@link AppFrame.setStatusLine}): its controls' routes and its own inputs. */
 interface LiveBar {
 	readonly actions: ComposerBarRoutes;
+	readonly effortLevels?: Accessor<readonly string[]>;
 	readonly rate?: Accessor<number | undefined>;
 	/** `composer.providerIcon`: lead the model name with the provider's configured icon. */
 	readonly providerIcon?: Accessor<boolean>;
@@ -253,6 +258,9 @@ export class AppFrame {
 		const status = new StatusHudModel(todo);
 		this.hud = {
 			status,
+			jobs: new JobLinesModel(() =>
+				status.current()?.kind === "working" ? "working" : status.occupied() ? "other" : "none",
+			),
 			todo,
 			subagents: new SubagentHudModel(),
 			queue: new QueueModel(),
@@ -262,6 +270,7 @@ export class AppFrame {
 			deferred: new DeferredCommandModel(() => deferredMaxRows(this.shell.size().rows)),
 			pills: new HudPillsModel(),
 			tray: new TrayModel(),
+			tangents: new TangentsModel(),
 		};
 		this.#mountDock();
 		if (!options.quiet) this.showWelcome();
@@ -355,6 +364,7 @@ export class AppFrame {
 		const facts = composerFacts({ settings: view.settings, facts: view.facts });
 		const effortGlyph = () => !nativeRendering() || nativeSupports("effort");
 		const compactEffort = () => view.settings().compactThinkingLevel && effortGlyph();
+		const effortLevels = computed(() => this.#barLive()?.effortLevels?.());
 		// Facts change every token; the chip rebuilds only when the mark itself does.
 		const providerIcon = computed(
 			(): { provider: string; icon?: string; blob?: string } | undefined => {
@@ -396,6 +406,7 @@ export class AppFrame {
 							<effort
 								key="effort"
 								level={level}
+								levels={effortLevels()}
 								role="omp.composer.model.effort"
 								title={keyedTitle(`Thinking effort: ${level}`, "app.thinking.cycle")}
 								actions={{ click: "thinking.cycle" }}
@@ -435,15 +446,15 @@ export class AppFrame {
 						role="omp.composer.effort"
 						align="center"
 						gap="xs"
-						title={keyedTitle("Thinking effort", "app.thinking.cycle")}
+						title={keyedTitle(`Thinking effort: ${level}`, "app.thinking.cycle")}
 						actions={{ click: "thinking.cycle" }}
 					>
 						{effortGlyph() ? (
-							<effort key="glyph" level={level} />
+							<effort key="glyph" level={level} levels={effortLevels()} />
 						) : nativeSupports("meter") ? (
 							<meter key="meter" value={steps === undefined ? null : steps / 4} style="blocks" steps={4} />
 						) : null}
-						<text key="level" text={level} wrap="none" />
+						{level !== "persistent" && <text key="level" text={level} wrap="none" />}
 					</row>
 				);
 			},
@@ -480,22 +491,22 @@ export class AppFrame {
 							[
 								<icon key="icon" name={state === "recording" ? "stop" : "mic"} />,
 								state === "recording" &&
-								(nativeRendering() ? (
-									// Natively the voice as a wave and the time recorded say "recording".
-									[
-										<meter
-											key="wave"
-											role="omp.composer.dictation.wave"
-											value={() => this.dictationLevel()}
-											style="wave"
-											size="sm"
-											tone="error"
-										/>,
-										<elapsed key="time" age={0} format="clock" />,
-									]
-								) : (
-									<text key="label" text="Recording · Stop" wrap="none" />
-								)),
+									(nativeRendering() ? (
+										// Natively the voice as a wave and the time recorded say "recording".
+										[
+											<meter
+												key="wave"
+												role="omp.composer.dictation.wave"
+												value={() => this.dictationLevel()}
+												style="wave"
+												size="sm"
+												tone="error"
+											/>,
+											<elapsed key="time" age={0} format="clock" />,
+										]
+									) : (
+										<text key="label" text="Recording · Stop" wrap="none" />
+									)),
 							]
 						)}
 					</row>
@@ -631,17 +642,22 @@ export class AppFrame {
 			const daemon = this.welcome.daemon();
 			if (!daemon || daemon.state === "direct" || daemon.state === "connected") return undefined;
 			return (
-				<text text={() => formatDaemonWelcomeStatus(daemon, this.shell.size().columns)[0]} wrap="none" truncate="end" />
+				<text
+					text={() => formatDaemonWelcomeStatus(daemon, this.shell.size().columns)[0]}
+					wrap="none"
+					truncate="end"
+				/>
 			);
 		});
 		dock.slot("status").set(() => <StatusHud model={hud.status} />);
+		dock.slot("jobs").set(() => <JobLines model={hud.jobs} />);
 		dock.slot("attachments").set(() => <ComposerChips composer={this.composer} />);
 		dock
 			.slot("editorGap")
 			.set(() => (
 				<EditorGap
 					widgets={hud.widgets}
-					statusOccupied={hud.status.occupied}
+					statusOccupied={() => hud.status.occupied() || hud.jobs.visible().length > 0}
 					band={() => composerShape(this.#shape()).id === "band"}
 				/>
 			));
@@ -657,6 +673,7 @@ export class AppFrame {
 		dock.slot("statusBar").set(() => this.#statusPanel);
 		dock.slot("pills").set(() => <HudPills model={hud.pills} />);
 		dock.slot("tray").set(() => <Tray model={hud.tray} />);
+		dock.slot("tangents").set(() => <Tangents model={hud.tangents} />);
 	}
 }
 

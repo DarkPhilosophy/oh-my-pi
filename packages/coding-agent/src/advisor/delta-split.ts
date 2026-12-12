@@ -19,11 +19,8 @@
 // (candidate 3) so a wip/final flip never changes the stable prefix.
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { TextContent } from "@oh-my-pi/pi-ai";
-import {
-	buildToolResultPairing,
-	formatSessionHistoryMarkdown,
-	type ToolIOTransform,
-} from "../session/session-history-format";
+import { secretToolIOTransform } from "../secrets/tool-io-transform";
+import { buildToolResultPairing, formatSessionHistoryMarkdown } from "../session/session-history-format";
 
 /**
  * Obfuscation surface the split renderer needs: a text redaction pass, plus
@@ -35,19 +32,6 @@ import {
 export interface AdvisorObfuscator {
 	obfuscate(text: string, sharedRegexSecretValues?: ReadonlySet<string>): string;
 	redactionPrefixEnd?(text: string, limit: number, sharedRegexSecretValues?: ReadonlySet<string>): number;
-}
-
-/** The advisor's tool-I/O redaction, sharing one batch's regex secret values. */
-export function advisorToolIOTransform(
-	obfuscator: AdvisorObfuscator,
-	sharedRegexSecretValues: ReadonlySet<string>,
-): ToolIOTransform {
-	const transform: ToolIOTransform = text => obfuscator.obfuscate(text, sharedRegexSecretValues);
-	if (obfuscator.redactionPrefixEnd) {
-		transform.redactionPrefixEnd = (text, limit) =>
-			obfuscator.redactionPrefixEnd!(text, limit, sharedRegexSecretValues);
-	}
-	return transform;
 }
 
 /** Render options shared by the advisor single-block and multi-message paths. */
@@ -122,7 +106,7 @@ function createChunkRenderState(delta: AgentMessage[], opts: RenderAdvisorDeltaC
 			toolResultPairing: pairing,
 			watchedRoleState,
 			transformExpandedToolIO: opts.obfuscator
-				? advisorToolIOTransform(opts.obfuscator, opts.advisorRegexSecretValues)
+				? secretToolIOTransform(opts.obfuscator, opts.advisorRegexSecretValues)
 				: undefined,
 		});
 	return { renderChunk };

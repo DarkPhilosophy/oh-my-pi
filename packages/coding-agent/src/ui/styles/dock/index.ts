@@ -3,6 +3,7 @@ import "./covering";
 import "./working";
 import "./deferred";
 import "./status";
+import "./jobs";
 import "./todo";
 import "./subagents";
 import "./queue";

@@ -9,7 +9,7 @@
  * (`styles/panels/usage-dashboard.ts`): provider cards in columns, a
  * width-fitted calendar, the classic report under Details.
  */
-import { resolveUsedFraction, type UsageReport } from "@oh-my-pi/pi-ai";
+import { resolveUsedFraction, type UsageModelShare } from "@oh-my-pi/pi-ai";
 import { type JSXNode, nativeRendering, nativeSupports, untrack } from "@oh-my-pi/pi-tui";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspTableColumn, TspText, TspTone } from "@oh-my-pi/pi-wire";
@@ -18,9 +18,13 @@ import { formatAiuCredits } from "../../../session/aiu-billing";
 import {
 	bindExhaustedUsageWindows,
 	collapseSharedUsageReports,
+	formatAllowance,
 	formatLimitTitle,
+	formatModelShare,
+	isCriticalAllowance,
 	shownWindowLabel,
 	summarizeUsageResetCredits,
+	usageUnavailable,
 } from "../../../session/usage-display";
 import "../../styles/panels/usage-dashboard";
 import { rowsRole } from "../sheet";
@@ -211,7 +215,11 @@ function Stats(props: {
 			<StatTile
 				id="quota"
 				label="Tightest quota"
-				value={leftSpans(tightest.fraction, tightest.row.status)}
+				value={
+					tightest.row.allowance
+						? allowanceSpans(tightest.row.allowance)
+						: leftSpans(tightest.fraction, tightest.row.status)
+				}
 				sub={dim(where)}
 				title={reset ? `${where} · ${reset.title}` : where}
 			/>
@@ -289,12 +297,42 @@ function Stats(props: {
 	);
 }
 
+function allowanceSpans(limit: NonNullable<QuotaRow["allowance"]>): TspSpan[] {
+	const color = isCriticalAllowance(limit) ? "error" : (pressureTone(limit.status) ?? "success");
+	return [{ s: color, t: formatAllowance(limit)! }];
+}
+
+const SHARE_COLORS = ["accent", "info", "success", "user", "muted"];
+
+/** The track spans usage so far, not the monthly cap. */
+function ModelShares(props: { readonly shares: readonly UsageModelShare[] }): JSXNode {
+	const total = props.shares.reduce((sum, share) => sum + share.usedPercentage, 0);
+	if (!total) return null;
+	const parts = props.shares.map((share, index) => ({
+		value: share.usedPercentage / total,
+		token: SHARE_COLORS[index % SHARE_COLORS.length],
+		label: formatModelShare(share),
+	}));
+	return (
+		<col gap="xs">
+			<text spans={dim("Share of monthly usage by model")} />
+			<meter value={1} parts={parts} style="bar" size="sm" aria="Share of monthly usage by model" />
+			<row gap="sm" wrap>
+				{parts.map(part => (
+					<text spans={[{ s: part.token, t: "● " }, { t: part.label }]} wrap="word" />
+				))}
+			</row>
+		</col>
+	);
+}
+
 function QuotaWindow(props: { readonly model: UsageDashboardModel; readonly row: QuotaRow; readonly index: number }) {
 	const { row } = props;
+	const critical = row.allowance && isCriticalAllowance(row.allowance);
 	const label: TspSpan[] = [{ t: sanitizeDisplayLine(row.label) }];
 	if (row.windowTag) label.push({ s: "dim", t: ` ${sanitizeDisplayLine(row.windowTag)}` });
 	const reset = row.resetMs === undefined ? undefined : resetLabel(props.model.nowMs, row.resetMs);
-	const embedded = props.model.display.labelPlacement !== "right";
+	const embedded = !row.allowance && props.model.display.labelPlacement !== "right";
 	const pct = row.fraction === undefined ? undefined : leftSpans(row.fraction, row.status);
 	const value = Math.min(Math.max(row.fraction ?? 0, 0), 1);
 	const barLabel = embedded && pct ? [{ t: pct.map(span => span.t).join("") }] : undefined;
@@ -304,7 +342,12 @@ function QuotaWindow(props: { readonly model: UsageDashboardModel; readonly row:
 			{row.fraction === undefined ? (
 				<text
 					role="omp.usage.amount"
-					spans={[{ s: pressureTone(row.status) ?? "muted", t: amountText(row.amount, row.status, true) }]}
+					spans={[
+						{
+							s: pressureTone(row.status) ?? "muted",
+							t: amountText(row.amount, row.status, true),
+						},
+					]}
 					truncate="end"
 				/>
 			) : (
@@ -312,9 +355,19 @@ function QuotaWindow(props: { readonly model: UsageDashboardModel; readonly row:
 					!drawsNativeKind("meter") ? (
 						<progress value={value} label={barLabel} />
 					) : (
-						<meter value={value} style="bar" size="md" tone={meterTone(row.status)} label={barLabel} />
+						<meter
+							value={value}
+							style="bar"
+							size="md"
+							tone={critical ? "error" : meterTone(row.status)}
+							label={barLabel}
+						/>
 					),
-					!embedded && <text role="omp.usage.pct" spans={pct} />,
+					row.allowance ? (
+						<text spans={allowanceSpans(row.allowance)} />
+					) : (
+						!embedded && <text role="omp.usage.pct" spans={pct} />
+					),
 					reset && <text role="omp.usage.reset" spans={dim(reset.text)} title={reset.title} />,
 				]
 			)}
@@ -355,7 +408,7 @@ function Provider(props: { readonly model: UsageDashboardModel; readonly card: P
 		);
 	}
 	for (const account of card.unavailableAccounts) {
-		const line = `${sanitizeDisplayLine(account)}: no usage data`;
+		const line = `${sanitizeDisplayLine(account)}: ${usageUnavailable(card.provider)}`;
 		who.push(
 			<text role="omp.usage.provider.meta" spans={[{ s: "warning", t: line }]} truncate="middle" title={line} />,
 		);
@@ -366,7 +419,12 @@ function Provider(props: { readonly model: UsageDashboardModel; readonly card: P
 			<col key="who" role="omp.usage.provider.head" gap="xs">
 				<row key="name" gap="sm" align="center">
 					<StatusDot status={cardStatus(card)} />
-					<text role="omp.usage.provider.name" spans={[{ t: card.name }]} truncate={card.qualifier ? "middle" : "end"} title={card.name} />
+					<text
+						role="omp.usage.provider.name"
+						spans={[{ t: card.name }]}
+						truncate={card.qualifier ? "middle" : "end"}
+						title={card.name}
+					/>
 				</row>
 				{who}
 			</col>
@@ -402,13 +460,20 @@ function Heatmap(props: {
 		const weeks = calendar.monthLabels.length;
 		const cols: TspTableColumn[] = [
 			{ id: "day", priority: weeks },
-			...calendar.monthLabels.map((_, week): TspTableColumn => ({ id: `w${week}`, align: "center", priority: week })),
+			...calendar.monthLabels.map((_, week): TspTableColumn => ({
+				id: `w${week}`,
+				align: "center",
+				priority: week,
+			})),
 		];
 		const rows = calendar.cells.map((days, day) => {
 			const cells: Record<string, TspText> = { day: dim(CALENDAR_DAYS[day]!) };
 			for (const [week, level] of days.entries()) {
 				if (level === null) continue;
-				cells[`w${week}`] = level === 0 ? dim("·") : [{ t: "■", s: level <= 2 ? "muted" : level === 3 ? "accent" : "strong accent" }];
+				cells[`w${week}`] =
+					level === 0
+						? dim("·")
+						: [{ t: "■", s: level <= 2 ? "muted" : level === 3 ? "accent" : "strong accent" }];
 			}
 			return { id: `d${day}`, cells };
 		});
@@ -674,6 +739,7 @@ function DetailReport(props: { readonly model: UsageDashboardModel; readonly car
 	const buckets = new Map<string, { label: string; window?: string; rows: Record<string, TspText>[] }>();
 	const limitNotes = new Set<string>();
 	for (const [index, report] of reports.entries()) {
+		if (card.provider === "google-ai-ultra") continue;
 		for (const limit of report.limits) {
 			const source = formatLimitTitle(limit);
 			const label = sanitizeDisplayLine(model.displayText(source));
@@ -695,17 +761,17 @@ function DetailReport(props: { readonly model: UsageDashboardModel; readonly car
 				left:
 					fraction === undefined
 						? [
-							{
-								s: pressureTone(limit.status) ?? "muted",
-								t: amountText(absoluteAmount([limit]), limit.status, true),
-							},
-						]
+								{
+									s: pressureTone(limit.status) ?? "muted",
+									t: amountText(absoluteAmount([limit]), limit.status, true),
+								},
+							]
 						: leftSpans(fraction, limit.status),
 				reset:
 					resetsAt !== undefined && resetsAt > nowMs
 						? dim(
-							`${model.displayText(limit.window?.resetLabel ?? "resets")} in ${formatDuration(resetsAt - nowMs)}`,
-						)
+								`${model.displayText(limit.window?.resetLabel ?? "resets")} in ${formatDuration(resetsAt - nowMs)}`,
+							)
 						: "",
 			});
 			for (const note of limit.notes ?? []) limitNotes.add(sanitizeDisplayLine(model.displayText(note)));
@@ -727,15 +793,30 @@ function DetailReport(props: { readonly model: UsageDashboardModel; readonly car
 				{card.accounts > 1 && <text role="omp.usage.provider.meta" spans={dim(`${card.accounts} accounts`)} />}
 			</row>
 			{unavailable.map(label => (
-				<text spans={[{ s: "muted", t: `${sanitizeDisplayLine(label)}: no usage data` }]} wrap="word" />
+				<text
+					spans={[
+						{
+							s: "muted",
+							t: `${sanitizeDisplayLine(label)}: ${usageUnavailable(card.provider)}`,
+						},
+					]}
+					wrap="word"
+				/>
 			))}
 			{facts.length > 0 && <kv key="facts" items={facts} layout="grid" role="omp.usage.facts" />}
-			{buckets.size > 0
-				? [
-					<table key="limits" cols={LIMIT_COLUMNS} rows={rows} role="omp.usage.limits" />,
-					[...limitNotes].map(note => <text spans={[{ s: "muted", t: note }]} wrap="word" />),
-				]
-				: unavailable.length === 0 && <text spans={[{ s: "muted", t: "No quotas reported" }]} truncate="end" />}
+			{card.provider === "google-ai-ultra"
+				? card.windows.map((row, index) => (
+						<col key={`account${index}`}>
+							<QuotaWindow model={model} row={row} index={index} />
+							{row.allowance?.modelUsages && <ModelShares shares={row.allowance.modelUsages} />}
+						</col>
+					))
+				: buckets.size > 0
+					? [
+							<table key="limits" cols={LIMIT_COLUMNS} rows={rows} role="omp.usage.limits" />,
+							[...limitNotes].map(note => <text spans={[{ s: "muted", t: note }]} wrap="word" />),
+						]
+					: unavailable.length === 0 && <text spans={[{ s: "muted", t: "No quotas reported" }]} truncate="end" />}
 		</col>
 	);
 }

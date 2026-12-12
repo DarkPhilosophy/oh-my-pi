@@ -77,13 +77,13 @@ async function openComposer(options: {
 		modelMentions: options.modelMentions,
 		keybindings: options.keybindings ?? KeybindingsManager.inMemory(),
 		unifiedMentions: options.unifiedMentions,
-		copyCurrentLine: () => { },
-		copyPrompt: () => { },
-		undo: () => { },
-		moveCursorToMessageEnd: () => { },
-		moveCursorToMessageStart: () => { },
-		moveCursorToLineStart: () => { },
-		moveCursorToLineEnd: () => { },
+		copyCurrentLine: () => {},
+		copyPrompt: () => {},
+		undo: () => {},
+		moveCursorToMessageEnd: () => {},
+		moveCursorToMessageStart: () => {},
+		moveCursorToLineStart: () => {},
+		moveCursorToLineEnd: () => {},
 	});
 	composer.setAutocomplete(options.wrapAutocomplete?.(provider) ?? provider);
 	await terminal.start();
@@ -150,7 +150,8 @@ it.each([true, false])("places legacy file, model and emoji suggestions with ove
 		commandPopups: false,
 		suggestions: floating,
 		basePath: directory.path(),
-		modelMentions: query => selector.includes(query) ? [{ model, selector, id: model.id, provider: model.provider }] : [],
+		modelMentions: query =>
+			selector.includes(query) ? [{ model, selector, id: model.id, provider: model.provider }] : [],
 	});
 	for (const { token, label, inserted } of [
 		{ token: "@abo", label: filename, inserted: `@${filename} ` },
@@ -180,7 +181,7 @@ it.each([true, false])("places all unified mention scopes with overlay=%s", asyn
 		["models", "Models", "^fix", "Fixture model", "^test/fixture"],
 		["models", "Models", "@m:fix", "Fixture model", "^test/fixture"],
 		["chat", "Chat", "@chat:fix", "Fixture chat", "@chat:fixture"],
-		["mcp", "MCP", "@mcp:fix", "Fixture MCP resource", "@mcp:fixture"],
+		["integrations", "Integrations", "@int:fix", "Fixture MCP resource", "mcp://fixture"],
 		["ssh", "SSH", "@ssh:fix", "Fixture SSH host", "@ssh:fixture"],
 	] as const;
 	const { terminal, editor } = await openComposer({
@@ -194,22 +195,24 @@ it.each([true, false])("places all unified mention scopes with overlay=%s", asyn
 			getBasePath,
 			sources: [
 				new FilesMentionSource({ getBasePath }),
-				...fixtures.filter(([, , token]) => !token.startsWith("@m:")).map(([category, label, , detail, value]) => {
-					const item: MentionItem = {
-						category,
-						tier: MATCH_TIER.Exact,
-						value,
-						insertText: value,
-						label: detail,
-						appendSpace: true,
-						pickerItem: { id: value, label: detail },
-					};
-					return {
-						id: category,
-						label,
-						querySync: () => ({ category, items: [item], bestTier: item.tier, total: 1, available: true }),
-					};
-				}),
+				...fixtures
+					.filter(([, , token]) => !token.startsWith("@m:"))
+					.map(([category, label, , detail, value]) => {
+						const item: MentionItem = {
+							category,
+							tier: MATCH_TIER.Exact,
+							value,
+							insertText: value,
+							label: detail,
+							appendSpace: true,
+							pickerItem: { id: value, label: detail },
+						};
+						return {
+							id: category,
+							label,
+							querySync: () => ({ category, items: [item], bestTier: item.tier, total: 1, available: true }),
+						};
+					}),
 			],
 		}),
 	});
@@ -230,7 +233,7 @@ it.each([true, false])("places all unified mention scopes with overlay=%s", asyn
 		// Bare @ and an empty Git scope use Tab to switch scopes; choosing a row makes it a completion.
 		terminal.press("down");
 		terminal.press("tab");
-		expect(editor.text().trimEnd()).toBe(`draft ${inserted}`);
+		expect(editor.expandedText().trimEnd()).toBe(`draft ${inserted}`);
 		editor.clearDraft({ recall: false });
 		await terminal.waitFor(rows => locate(rows, label) === undefined);
 	}
@@ -801,9 +804,9 @@ it("still accepts the option chosen with Left/Right by Tab in the compact card",
 	terminal.press("tab");
 	await paint();
 
-	// Tab inserts the reference for the highlighted option, so the typed token is replaced by the issue URL form.
+	// The draft shows a chip; the model must receive the selected issue, not the PR.
 	expect(editor.text()).not.toBe("see #12");
-	expect(editor.text()).toContain("issue");
+	expect(editor.expandedText().trimEnd()).toBe("see issue://12");
 });
 
 it("keeps Right as accept in the stacked card, where the options are vertical", async () => {
@@ -870,5 +873,5 @@ it("keeps the reference number and choice current while a delayed provider refre
 	await terminal.waitFor(rows => rows.some(row => /PR #123 \| ❯ Issue #123/.test(row)));
 	await terminal.settle();
 	terminal.press("tab");
-	expect(editor.text()).toBe("see issue://123 ");
+	expect(editor.expandedText()).toBe("see issue://123 ");
 });

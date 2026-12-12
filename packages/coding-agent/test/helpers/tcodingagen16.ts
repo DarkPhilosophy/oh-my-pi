@@ -12,6 +12,7 @@ import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { DequeuedMessage } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
 import type { KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
 import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
 import type { RichTextPart } from "@oh-my-pi/pi-wire";
@@ -50,7 +51,7 @@ export function nextCall<Args extends unknown[], R>(mock: {
 }): Promise<void> {
 	const called = Promise.withResolvers<void>();
 	const current = mock.getMockImplementation();
-	mock.mockImplementation(function(this: unknown, ...args: Args) {
+	mock.mockImplementation(function (this: unknown, ...args: Args) {
 		called.resolve();
 		return current?.apply(this, args) as R;
 	});
@@ -107,6 +108,7 @@ function stubSession() {
 		steer: vi.fn(async (_text: string, _images?: ImageContent[]) => {}),
 		abort: vi.fn(async (_options?: unknown) => {}),
 		retry: vi.fn(async () => true),
+		requests: new RequestMonitor(),
 		abortBash: vi.fn(),
 		abortEval: vi.fn(),
 		abortCompaction: vi.fn(),
@@ -154,14 +156,14 @@ export function createInputContext<C extends object = object, S extends object =
 			overlays: { open: () => overlayVisible },
 			interceptInput: input.context.interceptInput,
 			paste: vi.fn((_text: string) => true),
-			host: { replayHistory: vi.fn(), driver: { writeRaw: vi.fn((_data: string) => { }) } },
+			host: { replayHistory: vi.fn(), driver: { writeRaw: vi.fn((_data: string) => {}) } },
 		},
 		working: undefined as string | undefined,
 		session,
 		viewSession: session,
 		eventController: {
 			isAwaitingAsyncWork: vi.fn(() => false),
-			stopAwaitingAsyncWork: vi.fn(async () => { }),
+			stopAwaitingAsyncWork: vi.fn(async () => {}),
 		},
 		sessionManager: {
 			getSessionName: () => "existing session",
@@ -199,6 +201,7 @@ export function createInputContext<C extends object = object, S extends object =
 			fn.working = "turn";
 		}),
 		cancelPendingSubmission: vi.fn(() => false),
+		restoreUnstartedTurn: vi.fn(() => false),
 		finishPendingSubmission: vi.fn(),
 		markPendingSubmissionStarted: vi.fn(() => true),
 		flushPendingExecRuns: vi.fn(),
@@ -218,11 +221,11 @@ export function createInputContext<C extends object = object, S extends object =
 		syncIdleMaintenanceView: vi.fn(),
 		resetDisplayAfterAppearanceRefresh: vi.fn(),
 		clearEditor: vi.fn(),
-		shutdown: vi.fn(async () => { }),
-		showStatus: vi.fn((_message: string) => { }),
-		showCommandReport: vi.fn((_options: { title: string; body: () => unknown }) => { }),
-		showError: vi.fn((_message: string) => { }),
-		showWarning: vi.fn((_message: string) => { }),
+		shutdown: vi.fn(async () => {}),
+		showStatus: vi.fn((_message: string) => {}),
+		showCommandReport: vi.fn((_options: { title: string; body: () => unknown }) => {}),
+		showError: vi.fn((_message: string) => {}),
+		showWarning: vi.fn((_message: string) => {}),
 		showModelSelector: vi.fn(),
 		showDebugSelector: vi.fn(),
 		showHistorySearch: vi.fn(),
@@ -230,8 +233,8 @@ export function createInputContext<C extends object = object, S extends object =
 		showUserMessageSelector: vi.fn(),
 		showSessionSelector: vi.fn(),
 		showAgentHub: vi.fn(),
-		unfocusSession: vi.fn(async () => { }),
-		focusParentSession: vi.fn(async () => { }),
+		unfocusSession: vi.fn(async () => {}),
+		focusParentSession: vi.fn(async () => {}),
 		toggleTodoExpansion: vi.fn(),
 		toggleThinkingBlockVisibility: vi.fn(),
 		handleHotkeysCommand: vi.fn(),
@@ -242,6 +245,7 @@ export function createInputContext<C extends object = object, S extends object =
 		dictationSpaceHold: vi.fn(),
 		hasActiveBtw: vi.fn(() => false),
 		handleBtwEscape: vi.fn(() => true),
+		handleTangentEscape: vi.fn(() => false),
 		handleBtwCommand: vi.fn(async (_text: string, _images?: ImageContent[], _display?: string) => true),
 		handlesBtwBranchKey: vi.fn(() => false),
 		handleBtwBranchKey: vi.fn(async () => true),
