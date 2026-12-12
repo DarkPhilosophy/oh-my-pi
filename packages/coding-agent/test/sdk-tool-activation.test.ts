@@ -39,8 +39,16 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { VIBE_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/vibe";
 import { resetYieldTurnState } from "@oh-my-pi/pi-coding-agent/tools/yield";
-import { __saveDirsForTests, logger, removeSyncWithRetries, setAgentDir, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
+import {
+	__saveDirsForTests,
+	logger,
+	removeSyncWithRetries,
+	setAgentDir,
+	Snowflake,
+	untilAborted,
+} from "@oh-my-pi/pi-utils";
 import { bareSessionOptions } from "./helpers/sdk-bare-session";
+import { toolText } from "./helpers/tool-text";
 
 type ToolOpts = Partial<
 	Pick<
@@ -68,19 +76,19 @@ const mcpDef = (name: string, server: string, tool: string, opts: ToolOpts = {})
 /** Registers the given tools when the extension loads. */
 const staticExt =
 	(...tools: ToolDefinition[]): ExtensionFactory =>
-		pi => {
-			for (const tool of tools) pi.registerTool(tool);
-		};
+	pi => {
+		for (const tool of tools) pi.registerTool(tool);
+	};
 
 /** Registers the given tools asynchronously during `session_start`. */
 const lateExt =
 	(...tools: ToolDefinition[]): ExtensionFactory =>
-		pi => {
-			pi.on("session_start", async () => {
-				await Promise.resolve();
-				for (const tool of tools) pi.registerTool(tool);
-			});
-		};
+	pi => {
+		pi.on("session_start", async () => {
+			await Promise.resolve();
+			for (const tool of tools) pi.registerTool(tool);
+		});
+	};
 
 const toolActivationExtension = staticExt(
 	def("default_inactive_tool", { defaultInactive: true }),
@@ -250,6 +258,192 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		);
 	};
 
+	it("runs isolated Code Mode against only enabled tools and returns just the selected data", async () => {
+		grantAuth("openai");
+		const dir = makeTempDir();
+		await Bun.write(path.join(dir, "source.txt"), "never echo this\nneedle\n");
+		const session = await open(
+			{
+				sessionManager: SessionManager.inMemory(dir),
+				settings: Settings.isolated({ "tools.codeMode": "only" }),
+				extensions: [staticExt(def("disabled", { defaultInactive: true }), def("__agent__"))],
+				customTools: [def("private-tool", { hidden: true })],
+			},
+			dir,
+		);
+		expect(session.getActiveToolNames()).toContain("codemode");
+		expect(session.getActiveToolNames()).not.toContain("glob");
+		expect(session.getEnabledToolNames()).toContain("glob");
+		expect(session.getEnabledToolNames()).not.toContain("disabled");
+		await session.reconcileBuiltinTools();
+		expect(session.getActiveToolNames()).not.toContain("glob");
+		const result = await runToolCall(session, "codemode", {
+			code: `const { paths } = await tools.glob({path: "*.txt"});
+				const [grep, read] = await Promise.all([
+					tools.grep({path: paths[0], pattern: "needle"}),
+					tools.read({path: paths[0] + ":raw"})
+				]);
+				const blocked = ["eval","codemode","task","yield","__agent__","disabled","private-tool"];
+				for (const name of blocked) {
+					try { await callTool(name, {}); return "unexpected dispatch: " + name } catch {}
+				}
+				return [paths, grep.matches[0].line, read.text.includes("needle"),
+					ALL_TOOLS.filter(t => blocked.includes(t.name)),
+					[typeof Bun,typeof process,typeof fetch,typeof require]]`,
+		});
+		if (!result) throw new Error("Missing Code Mode result");
+		expect(result.isError, toolResultText(result)).not.toBe(true);
+		expect(JSON.parse(toolResultText(result))).toEqual([
+			["source.txt"],
+			2,
+			true,
+			[],
+			["undefined", "undefined", "undefined", "undefined"],
+		]);
+		expect(JSON.stringify(result.details)).not.toContain("never echo this");
+		const card = toolText({ name: "codemode", args: {}, result });
+		expect(card).toContain("*.txt");
+		expect(card).toContain("source.txt:raw");
+		expect(card).toContain("needle");
+		expect(card).toContain("1 match");
+		expect(card).toContain("never echo this");
+		const replay = toolText({ name: "codemode", args: {}, result: JSON.parse(JSON.stringify(result)) });
+		expect(replay).toContain("source.txt:raw");
+		expect(replay).toContain("1 match");
+		expect(replay).not.toContain("never echo this");
+		expect(result.details).toMatchObject({
+			toolCommands: [
+				{ tool: "glob", exitCode: 0 },
+				{ tool: "grep", exitCode: 0 },
+				{ tool: "read", exitCode: 0 },
+			],
+		});
+	});
+
+	it("shows the running Code Mode command and its output without sending the output or env back", async () => {
+		const session = await open({ settings: Settings.isolated({ "tools.codeMode": "only" }) });
+		const code = `await tools.bash({command: "echo visible", env: {EXAMPLE: "not-shown"}}); return 42`;
+		const frames: string[] = [];
+		const result = await session.getToolByName("codemode")!.execute("shell", { code }, undefined, partial => {
+			frames.push(toolText({ name: "codemode", args: { code }, result: partial, partial: true }));
+		});
+		expect(toolResultText(result)).toBe("42");
+		expect(frames[0]).toContain("echo visible");
+		expect(frames.join("")).not.toContain("not-shown");
+		const card = toolText({ name: "codemode", args: { code }, result });
+		expect(card).toContain("echo visible");
+		expect(card.match(/visible/g)).toHaveLength(2);
+		expect(card).toContain("42");
+		expect(JSON.stringify(result)).not.toContain("not-shown");
+	});
+
+	it("keeps direct Code Mode exceptions top-level even when Bash commands are enabled", async () => {
+		const session = await open({
+			settings: Settings.isolated({
+				"tools.commands": true,
+				"tools.codeMode": "only",
+				"tools.codeModeDirectTools": ["bash", "lookup", "disabled"],
+			}),
+			extensions: [
+				staticExt(def("lookup", { loadMode: "discoverable" }), def("disabled", { defaultInactive: true })),
+			],
+		});
+		expect(session.getActiveToolNames()).toEqual(expect.arrayContaining(["bash", "lookup"]));
+		await session.reconcileBuiltinTools();
+		expect(session.getActiveToolNames()).toContain("lookup");
+		expect(session.getEnabledToolNames()).not.toContain("disabled");
+	});
+
+	it("reconciles Code Mode on model changes without widening or losing grants", async () => {
+		grantAuth("openai", "anthropic", "openai-codex");
+		const session = await open({
+			settings: Settings.isolated({ "tools.codeMode": "auto", "tools.codeModeDirectTools": ["read"] }),
+		});
+		expect(session.getActiveToolNames()).not.toContain("codemode");
+		await session.setModel(getBundledModel("anthropic", "claude-opus-5-5"));
+		expect(session.getActiveToolNames()).toEqual(expect.arrayContaining(["codemode", "bash", "read"]));
+		await session.setModel({ ...getBundledModel("openai-codex", "gpt-6.3-astra"), toolMode: "code_mode_only" });
+		expect(session.getActiveToolNames()).toEqual(expect.arrayContaining(["codemode", "read", "task"]));
+		expect(session.getActiveToolNames()).not.toContain("bash");
+		expect(session.getEnabledToolNames()).toContain("bash");
+		await session.setModel(getBundledModel("openai", "gpt-4o-mini"));
+		expect(session.getActiveToolNames()).not.toContain("codemode");
+		expect(session.getActiveToolNames()).toContain("bash");
+	});
+
+	it("retains completed writes and cancels outstanding calls when Code Mode is interrupted", async () => {
+		const dir = makeTempDir();
+		const started = Promise.withResolvers<void>();
+		const cancelled = Promise.withResolvers<void>();
+		const session = await open(
+			{
+				sessionManager: SessionManager.inMemory(dir),
+				settings: Settings.isolated({ "tools.codeMode": "only" }),
+				extensions: [
+					staticExt({
+						...def("block"),
+						async execute(_id, _args, signal) {
+							started.resolve();
+							signal?.addEventListener("abort", () => cancelled.resolve(), { once: true });
+							await cancelled.promise;
+							return { content: [{ type: "text", text: "late" }] };
+						},
+					}),
+				],
+			},
+			dir,
+		);
+		const controller = new AbortController();
+		const run = session.getToolByName("codemode")!.execute(
+			"outer",
+			{
+				code: `await tools.write({path:"saved.txt", content:"saved"}); return await tools.block({})`,
+			},
+			controller.signal,
+		);
+		await Promise.race([
+			started.promise,
+			run.then(result => {
+				throw new Error(toolResultText(result));
+			}),
+		]);
+		controller.abort();
+		const result = await run;
+		await cancelled.promise;
+		expect(await Bun.file(path.join(dir, "saved.txt")).text()).toBe("saved");
+		expect(result.isError).toBe(true);
+		expect(result.details).toMatchObject({
+			toolCommands: [
+				{ tool: "write", tier: "write", status: "ok" },
+				{ tool: "block", status: "cancelled" },
+			],
+			changes: [{ tool: "write" }],
+		});
+		expect(toolResultText(result)).not.toContain("late");
+	});
+
+	it("preserves explicit restrictions and never promotes a denied nested tool", async () => {
+		grantAuth("openai");
+		const settings = Settings.isolated({ "tools.codeMode": "hybrid", "tools.approval": { write: "deny" } });
+		const dir = makeTempDir();
+		const session = await open(
+			{
+				sessionManager: SessionManager.inMemory(dir),
+				settings,
+				toolNames: ["codemode", "write", "read"],
+				restrictToolNames: true,
+			},
+			dir,
+		);
+		expect(session.getActiveToolNames()).not.toContain("bash");
+		const result = await runToolCall(session, "codemode", {
+			code: `if ("bash" in tools) return "unexpected bash";
+				try { await tools.write({path:"denied.txt",content:"no"}); return "wrote" } catch { return "denied" }`,
+		});
+		expect(result && toolResultText(result)).toBe("denied");
+		expect(await Bun.file(path.join(dir, "denied.txt")).exists()).toBe(false);
+	});
+
 	it("excludes defaultInactive extension tools from the initial active set unless explicitly requested", async () => {
 		const session = await open({ extensions: [toolActivationExtension] });
 		expect(session.getAllToolNames()).toEqual(
@@ -407,25 +601,25 @@ describe("createAgentSession defaultInactive tool activation", () => {
 				requestTexts.push(await request.text());
 				return requestTexts.length === 1
 					? sse(
-						{ type: "response.output_item.added", output_index: 0, item: { ...call, arguments: "" } },
-						{
-							type: "response.function_call_arguments.done",
-							output_index: 0,
-							item_id: call.id,
-							arguments: args,
-						},
-						{ type: "response.output_item.done", output_index: 0, item: call },
-						completed("resp_think"),
-					)
+							{ type: "response.output_item.added", output_index: 0, item: { ...call, arguments: "" } },
+							{
+								type: "response.function_call_arguments.done",
+								output_index: 0,
+								item_id: call.id,
+								arguments: args,
+							},
+							{ type: "response.output_item.done", output_index: 0, item: call },
+							completed("resp_think"),
+						)
 					: sse(
-						{ type: "response.output_text.delta", output_index: 0, delta: "Done." },
-						{
-							type: "response.output_item.done",
-							output_index: 0,
-							item: { ...message, content: [{ type: "output_text", text: "Done." }] },
-						},
-						completed("resp_done"),
-					);
+							{ type: "response.output_text.delta", output_index: 0, delta: "Done." },
+							{
+								type: "response.output_item.done",
+								output_index: 0,
+								item: { ...message, content: [{ type: "output_text", text: "Done." }] },
+							},
+							completed("resp_done"),
+						);
 			},
 		});
 		cleanups.push(() => server.stop(true));
@@ -543,7 +737,7 @@ describe("createAgentSession defaultInactive tool activation", () => {
 	});
 
 	it("keeps the stable MCP tool-name collision winner during late registration", async () => {
-		const warn = vi.spyOn(logger, "warn").mockImplementation(() => { });
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const name = "mcp__foo_bar_lookup";
 		const session = await open({
 			extensions: [
@@ -568,7 +762,7 @@ describe("createAgentSession defaultInactive tool activation", () => {
 	});
 
 	it("keeps the stable MCP tool-name collision winner during SDK startup and warns", async () => {
-		const warn = vi.spyOn(logger, "warn").mockImplementation(() => { });
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const name = "mcp__foo_bar_lookup";
 		const session = await open({
 			customTools: [

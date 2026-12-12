@@ -51,6 +51,7 @@ import { scanPrepaintArgv } from "./cli/prepaint";
 import { attachRestartSupervisor, superviseRestarts } from "./cli/restart-supervisor";
 import {
 	AUTO_UPDATE_WORKER_ARG,
+	CODE_MODE_WORKER_ARG,
 	COMPUTER_WORKER_ARG,
 	PARENT_WATCHDOG_WORKER_ARG,
 	MNEMOPI_STORE_WORKER_ARG,
@@ -210,6 +211,8 @@ async function runSmokeTest(): Promise<void> {
 		await smokeTestTinyTitleWorker();
 		await smokeTestSttWorker();
 		await smokeTestJsEvalWorker();
+		const { smokeTestCodeMode } = require("./code-mode/runtime");
+		await smokeTestCodeMode();
 		const { smokeTestComputerWorker } = await import("./tools/computer/supervisor");
 		await smokeTestComputerWorker();
 		await smokeTestTtsWorker();
@@ -329,6 +332,11 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		if (parentPort) installWorkerInbox(parentPort);
 		const { startComputerWorker } = await import("./tools/computer/worker-entry");
 		startComputerWorker();
+		return true;
+	}
+	if (arg === CODE_MODE_WORKER_ARG) {
+		// VM input is workerData, not an initial postMessage; the package owns its port.
+		require("./code-mode/worker-entry");
 		return true;
 	}
 	if (arg === JS_EVAL_WORKER_ARG) {

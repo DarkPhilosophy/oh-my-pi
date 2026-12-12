@@ -362,6 +362,7 @@ import { BashTool } from "./tools/bash";
 import { releaseComputerSessionsForOwner } from "./tools/computer/owner-state";
 import { defaultLoadModeForToolName } from "./tools/essential-tools";
 import { EvalTool } from "./tools/eval";
+import { codeModeBoundTools } from "./code-mode/policy";
 import { GlobTool } from "./tools/glob";
 import { GrepTool } from "./tools/grep";
 import { ReadTool } from "./tools/read";
@@ -3006,6 +3007,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getToolByName: name => session?.getToolByName(name),
 			hasBuiltInTool: name => session?.hasBuiltInTool(name) ?? false,
 			getToolForEvalBridge: name => session?.getToolForEvalBridge(name),
+			getEnabledToolNames: () => session?.getEnabledToolNames() ?? [],
 			getAdvertisedEvalToolNames: () => session?.getAdvertisedEvalToolNames() ?? [],
 			agentRegistry,
 			// The global lifecycle releases through AgentRegistry.global(); wiring it
@@ -5188,9 +5190,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// constructed and attached. Startup failure therefore leaves it revivable.
 		hasRegistered = options.expectedAgentRef === undefined || options.expectedAgentRef === null;
 
+		const codeBound = codeModeBoundTools(
+			settings,
+			toolSession.getActiveModel?.(),
+			initialToolNames,
+			builtInRegistryToolNames,
+		);
+		if (codeBound) initialToolNames = initialToolNames.filter(name => !codeBound.has(name));
+
 		// `mcp.evalNamespaces`: with `eval` top-level, MCP tools present only as eval
 		// namespace methods (same rule as `SessionTools` applies on every later change).
-		if (bindsMcpToEval() && initialToolNames.includes("eval")) {
+		if (!codeBound && bindsMcpToEval() && initialToolNames.includes("eval")) {
 			initialEvalBoundToolNames = initialToolNames.filter(name => isEvalNamespaceTool(toolRegistry.get(name)));
 			const evalBound = new Set(initialEvalBoundToolNames);
 			initialToolNames = initialToolNames.filter(name => !evalBound.has(name));
@@ -5206,7 +5216,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const mountedNames: string[] = [];
 			for (const name of initialToolNames) {
 				const tool = toolRegistry.get(name);
-				const explicitlyRequested = presentationPinnedToolNames?.has(name) === true;
+				const explicitlyRequested = codeBound !== undefined || presentationPinnedToolNames?.has(name) === true;
 				if (tool && commandTransportActive && !explicitlyRequested && isMountableAsToolCommand(tool))
 					mountedNames.push(name);
 				else topLevelToolNames.push(name);
@@ -6115,6 +6125,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			presentationPinnedToolNames,
 			bindsMcpToEval,
 			evalBoundToolNames: initialEvalBoundToolNames,
+			codeModeBoundToolNames: codeBound,
 			setActiveToolNames: setSessionActiveToolNames,
 			ensureGoalRegistered,
 			reconcileSettingsGatedTools,

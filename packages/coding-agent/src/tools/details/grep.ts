@@ -13,6 +13,8 @@ export interface GrepToolDetails {
 	fileCount?: number;
 	files?: string[];
 	fileMatches?: Array<{ path: string; count: number }>;
+	/** Structured rows for programmatic consumers, before display decoration. */
+	matches?: Array<{ path: string; line: number; text: string }>;
 	truncated?: boolean;
 	error?: string;
 	/** Pre-formatted text for the user-visible TUI render. Mirrors the model-facing

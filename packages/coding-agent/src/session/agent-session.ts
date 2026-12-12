@@ -791,6 +791,7 @@ import {
 	cfgTodoEnabled,
 	NATIVE_TODO_BACKEND,
 	cfgToolsApproval,
+	cfgCodeMode,
 } from "../tools/settings";
 import { cfgTtsrJudge } from "../export/ttsr-settings";
 
@@ -3408,6 +3409,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			getMcpServerInstructions: config.getMcpServerInstructions,
 			bindsMcpToEval: config.bindsMcpToEval,
 			evalBoundToolNames: config.evalBoundToolNames,
+			codeModeBoundToolNames: config.codeModeBoundToolNames,
 			toolCommands: config.toolCommands,
 			setActiveToolNames: config.setActiveToolNames,
 			baseSystemPrompt: this.agent.state.systemPrompt,
@@ -16304,6 +16306,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #reconcileModelDependentState(model: Model): Promise<void> {
 		// Re-evaluate append-only context mode — provider or setting may have changed
 		this.#syncAppendOnlyContext(model);
+		if (cfgCodeMode.get(this.settings) === "auto") await this.#tools.reconcileBuiltinTools();
 
 		try {
 			await this.#maintenance.renderArchiveForModel();

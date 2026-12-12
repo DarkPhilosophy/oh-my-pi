@@ -110,6 +110,10 @@ const OP_ICONS: Readonly<Record<string, string>> = {
 	eval: "tool.eval",
 };
 
+export function operationIcon(op: string): string {
+	return Object.hasOwn(OP_ICONS, op) ? OP_ICONS[op]! : op.startsWith("mcp__") ? "mcp" : "icon.extensionTool";
+}
+
 /** Fields a face reads or never shows; the rest of an unknown op's scalars become facts. */
 const CONSUMED: Readonly<Record<string, true>> = {
 	op: true,
@@ -281,7 +285,7 @@ export function statusFace(event: EvalStatusEvent): StatusFace {
 	const { op } = event;
 	const error = failure(event);
 	const face: StatusFace = {
-		icon: OP_ICONS[op] ?? (op.startsWith("mcp__") ? "mcp" : "icon.extensionTool"),
+		icon: operationIcon(op),
 		verb: op,
 		target: [],
 		facts: [],

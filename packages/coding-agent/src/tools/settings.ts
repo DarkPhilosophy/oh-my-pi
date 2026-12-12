@@ -1449,6 +1449,38 @@ export const cfgWaitIdleTimeout = register({
 /** {@link cfgWaitIdleTimeout} parsed; `validate` rejects malformed values before they reach it. */
 export const waitIdleTimeout = cfgWaitIdleTimeout.map(value => parseWaitIdleTimeout(value) ?? "ladder");
 
+export const cfgCodeMode = register({
+	id: "tools.codeMode",
+	type: "enum",
+	values: ["off", "auto", "hybrid", "only"] as const,
+	default: "off",
+	ui: {
+		tab: "tools",
+		group: "Discovery & MCP",
+		label: "Code Mode",
+		description:
+			"Orchestrate enabled tools in isolated JavaScript. Auto follows model capabilities. Hybrid adds a script tool; Only keeps session controls and selected exceptions direct.",
+		options: [
+			{ value: "off", label: "Off" },
+			{ value: "auto", label: "Auto" },
+			{ value: "hybrid", label: "Hybrid" },
+			{ value: "only", label: "Code Mode Only" },
+		],
+	},
+});
+
+export const cfgCodeModeDirectTools = register({
+	id: "tools.codeModeDirectTools",
+	type: "array",
+	default: EMPTY_STRING_ARRAY,
+	ui: {
+		tab: "tools",
+		group: "Discovery & MCP",
+		label: "Code Mode Direct Tools",
+		description: "Enabled tools to keep directly callable in Code Mode Only. Never grants additional tools.",
+	},
+});
+
 export const cfgToolsCommands = register({
 	id: "tools.commands",
 	type: "boolean",
@@ -1572,6 +1604,8 @@ export const cfgBuiltinToolGates = combine({
 	autolearn: cfgAutolearnEnabled,
 	bash: cfgBashEnabled,
 	checkpoint: cfgCheckpointEnabled,
+	codeMode: cfgCodeMode,
+	codeModeDirectTools: cfgCodeModeDirectTools,
 	contextManagement: cfgCompactionExperimentalContextManagement,
 	debug: cfgDebugEnabled,
 	editMode: cfgEditMode,

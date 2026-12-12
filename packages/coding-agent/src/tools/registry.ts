@@ -62,6 +62,8 @@ import { type CheckpointState, CheckpointTool, type CompletedRewindState, Rewind
 import { ContextNotesTool, NewContextTool } from "./context-notes";
 import { DebugTool } from "./debug";
 import { EvalTool } from "./eval";
+import { CodeModeTool } from "./codemode";
+import { resolveCodeMode } from "../code-mode/policy";
 import { resolveEvalBackends } from "./eval-backends";
 import { GithubTool } from "./gh";
 import { GitlabTool } from "./gl";
@@ -406,6 +408,8 @@ export interface ToolSession {
 	hasBuiltInTool?: (name: string) => boolean;
 	/** Look up an enabled tool through the eval bridge's normal permission pipeline. */
 	getToolForEvalBridge?: (name: string) => AgentTool | undefined;
+	/** Enabled canonical names, including tools reachable only from code. */
+	getEnabledToolNames?: () => readonly string[];
 	/** Current session context for eval-bridged tool execution. */
 	getToolContext?: () => AgentToolContext | undefined;
 	/** Tool names the eval description advertises as callable from cells; frozen with the cached prompt prefix. */
@@ -651,6 +655,7 @@ export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = {
 	ask: AskTool.createIf,
 	debug: DebugTool.createIf,
 	eval: s => new EvalTool(s),
+	codemode: s => new CodeModeTool(s),
 	github: GithubTool.createIf,
 	gitlab: GitlabTool.createIf,
 	glob: s => new GlobTool(s, { rootPathAlias: true }),
@@ -863,6 +868,7 @@ async function buildBuiltinToolPlan(
 		if (name === "edit") return !editDisabled;
 		if (name === "bash") return editDisabled || cfgBashEnabled.get(session.settings);
 		if (name === "eval") return allowEval;
+		if (name === "codemode") return resolveCodeMode(session.settings, session.getActiveModel?.()) !== "off";
 		if (name === "debug") return cfgDebugEnabled.get(session.settings);
 		if (name === "todo")
 			return session.prewalkOwnsTodo === true || (!includeYield && cfgTodoEnabled.get(session.settings));

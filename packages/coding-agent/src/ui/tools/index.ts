@@ -22,6 +22,7 @@ import "./todo";
 import "./write";
 import "./read";
 import "./eval";
+import "./codemode";
 import "./ast-grep";
 import "./ast-edit";
 import "./edit";

@@ -230,18 +230,21 @@ describe("AgentSession prewalk", () => {
 	/** Runs built-in slash commands against `created`; every command must be handled. */
 	function slash(created: { session: AgentSession; settings: Settings }) {
 		const showStatus = vi.fn();
+		const showWarning = vi.fn();
 		const ctx = {
 			session: created.session,
 			sessionManager: created.session.sessionManager,
 			settings: created.settings,
 			collabGuest: false,
 			showStatus,
+			showWarning,
 			composer: { clearDraft: vi.fn() },
 			refreshSlashCommandState: vi.fn(),
 		} as unknown as InteractiveModeContext;
 		const runtime = { ctx } satisfies TuiSlashCommandRuntime;
 		return {
 			showStatus,
+			showWarning,
 			run: async (command: string) => expect(await executeBuiltinSlashCommand(command, runtime)).toBe(true),
 		};
 	}
@@ -734,6 +737,24 @@ describe("AgentSession prewalk", () => {
 			steps: ["record", "bash"],
 			plan: "PPT",
 		},
+		...([0, 1] as const).map(exitCode => {
+			const codeMode: AgentTool = {
+				...stubTool("codemode", ""),
+				async execute() {
+					return {
+						content: [{ type: "text", text: "script finished" }],
+						details: { toolCommands: [{ tool: "write", mode: "execute", exitCode, tier: "write" }] },
+					};
+				},
+			};
+			return {
+				name: `hands off only after successful Code Mode writes (exit ${exitCode})`,
+				tools: [recordTool, codeMode],
+				registry: [recordTool, codeMode],
+				steps: ["record", "codemode", say("Done.")],
+				plan: exitCode === 0 ? "PPT" : "PPPP",
+			};
+		}),
 		{
 			// Regression: each tool-progress segment earns one continuation, so prose after the todo
 			// init cannot end the run before edit/write.
@@ -1011,6 +1032,7 @@ describe("AgentSession prewalk", () => {
 		const {
 			session: active,
 			showStatus,
+			showWarning,
 			run: command,
 		} = createSelectorFixture(primary, {
 			default: primary,
@@ -1035,11 +1057,11 @@ describe("AgentSession prewalk", () => {
 		expect(showStatus).toHaveBeenLastCalledWith(expect.stringContaining("Prewalk restarted"));
 
 		// Extra arguments are rejected without touching the session.
-		const calls = showStatus.mock.calls.length;
+		const calls = showWarning.mock.calls.length;
 		await command(`/prewalk restart ${from} ${into} extra`);
 		expect(active.getPrewalkState()?.target.id).toBe(target.id);
-		expect(showStatus.mock.calls.length).toBe(calls + 1);
-		expect(showStatus).toHaveBeenLastCalledWith(expect.stringContaining("Usage: /prewalk"));
+		expect(showWarning.mock.calls.length).toBe(calls + 1);
+		expect(showWarning).toHaveBeenLastCalledWith(expect.stringContaining("Usage: /prewalk"));
 	});
 
 	it("/prewalk accepts ^ model references for into and from", async () => {

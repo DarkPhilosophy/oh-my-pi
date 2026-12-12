@@ -1768,6 +1768,8 @@ export interface Model<TApi extends Api = Api> {
 	replaysCursorThinkingFromContent?: boolean;
 	/** Whether advertised tool schemas occupy every model request's context (false for deferred catalogs). */
 	toolSchemasInContext?: boolean;
+	/** Explicit tool presentation advertised by discovery, if any. */
+	toolMode?: "direct" | "code_mode" | "code_mode_only";
 	/** Whether this model requires tool-result images hoisted into sibling user content blocks. */
 	requiresToolResultImageHoisting?: boolean;
 	/**

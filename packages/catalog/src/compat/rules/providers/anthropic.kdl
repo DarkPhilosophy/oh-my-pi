@@ -5,6 +5,9 @@ provider "anthropic" {
 	env "ANTHROPIC_API_KEY"
 	discovery label="Anthropic"
 	web-search "anthropic"
+	on-api "anthropic-messages" {
+		code-mode "hybrid"
+	}
 
 	// Prompt-cache entry lifetimes per retention tier, in seconds; feeds the
 	// coding agent's cache warmer. 5m writes for pay-per-token keys, 1h for

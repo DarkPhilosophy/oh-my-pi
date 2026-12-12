@@ -69,6 +69,7 @@ const codexModelEntrySchema = type({
 	"priority?": "unknown",
 	"prefer_websockets?": "unknown",
 	"use_responses_lite?": "unknown",
+	"tool_mode?": "unknown",
 	"available_access_programs?": "unknown",
 	"service_tiers?": "unknown",
 });
@@ -316,6 +317,7 @@ interface ParsedCodexModelEntry {
 	input: ("text" | "image" | "audio")[];
 	preferWebsockets: boolean;
 	useResponsesLite: boolean;
+	toolMode?: ModelSpec["toolMode"];
 	priority: number;
 	/** Advertised tier ids; `undefined` when the entry has no `service_tiers` array. */
 	serviceTiers: string[] | undefined;
@@ -351,9 +353,11 @@ function parseCodexModelEntry(entry: unknown): ParsedCodexModelEntry | null {
 	// codex-rs `ModelServiceTier { id, name, description }`; only the id reaches the wire.
 	// An explicit empty array is kept: it means the model offers no optional tier.
 	const serviceTiers = parseServiceTierIds(payload.service_tiers);
+	const mode = payload.tool_mode;
 
 	return {
 		slug,
+		toolMode: mode === "direct" || mode === "code_mode" || mode === "code_mode_only" ? mode : undefined,
 		cyberPrograms,
 		name: toNonEmptyString(payload.display_name) ?? slug,
 		contextWindow: toPositiveInt(payload.context_window),
@@ -412,6 +416,7 @@ function buildNormalizedCodexModel(
 			name: referenceNames.get(slug) ?? parsed.name,
 			api: "openai-codex-responses",
 			provider: "openai-codex",
+			...(parsed.toolMode && { toolMode: parsed.toolMode }),
 			baseUrl,
 			...(accountId && accountId.trim().length > 0
 				? {

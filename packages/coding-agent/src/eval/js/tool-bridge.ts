@@ -1,5 +1,6 @@
 import {
 	type AgentTool,
+	type AgentToolContext,
 	type AgentToolResult,
 	type AgentToolUpdateCallback,
 	validateAgentToolArguments,
@@ -59,6 +60,10 @@ export interface ToolBridgeOptions {
 	signal?: AbortSignal;
 	/** The cell's `timeout` in ms, the budget of a prelude call that sets none (`EvalPreludeContext.cellTimeoutMs`). */
 	cellTimeoutMs?: number;
+	/** Host-only observer for programmatic calls that expose a nested operation ledger. */
+	onTier?: AgentToolContext["toolCommandTierResolved"];
+	/** Local progress snapshots; never append a child tool's output to the cell result. */
+	onToolUpdate?: AgentToolUpdateCallback;
 	emitStatus?: (event: JsStatusEvent) => void;
 	/**
 	 * Shows the user what a bridged call sent to a reply URL (`out://`): a `write`'s content, or the
@@ -87,12 +92,15 @@ type ToolValue =
 	| MCPNamespaceValue
 	| { items: EvalHandleSnapshot[] }
 	| { cancelled: boolean }
-	| {
-			text: string;
-			details?: unknown;
-			images?: Omit<ImageContent, "type">[];
-			hasError?: boolean;
-	  };
+	| ProgrammaticResult;
+
+interface ProgrammaticResult {
+	text: string;
+	details?: unknown;
+	images?: Omit<ImageContent, "type">[];
+	hasError?: boolean;
+}
+
 function toolResultHasError(result: AgentToolResult): boolean {
 	if (isRecord(result) && result.isError === true) return true;
 	return isRecord(result.details) && result.details.isError === true;
@@ -192,7 +200,7 @@ export function bridgeValueFromToolResult(
 	result: AgentToolResult,
 	emitStatus?: (event: JsStatusEvent) => void,
 	summarize: StatusSummarizer = summarizeToolResult,
-): ToolValue {
+): string | ProgrammaticResult {
 	const textBlocks = result.content.filter(
 		(content): content is { type: "text"; text: string } =>
 			content.type === "text" && typeof content.text === "string",
@@ -208,7 +216,7 @@ export function bridgeValueFromToolResult(
 		if (event) emitStatus(event);
 	}
 	if (result.details === undefined && imageBlocks.length === 0 && !hasError) return text;
-	const value: Exclude<ToolValue, string> = { text, details: result.details };
+	const value: ProgrammaticResult = { text, details: result.details };
 	if (imageBlocks.length > 0) {
 		value.images = imageBlocks.map(({ type: _type, ...image }) => image);
 	}
@@ -388,7 +396,7 @@ async function runEvalMcpCall(args: unknown, options: ToolBridgeOptions): Promis
  * would; reports failures as status events. Returns the canonical name and the
  * validated args with the result.
  */
-async function runSessionTool(
+export async function runSessionTool(
 	tool: AgentTool,
 	args: unknown,
 	options: ToolBridgeOptions,
@@ -435,9 +443,11 @@ async function runSessionTool(
 	let settled = false;
 	const isMcpTool = "mcpServerName" in tool && typeof tool.mcpServerName === "string";
 	const onUpdate: AgentToolUpdateCallback | undefined =
-		options.emitStatus && isMcpTool
+		options.onToolUpdate || (options.emitStatus && isMcpTool)
 			? partial => {
-					if (settled || !isRecord(partial.details)) return;
+					if (settled || options.signal?.aborted) return;
+					options.onToolUpdate?.(partial);
+					if (!isMcpTool || !options.emitStatus || !isRecord(partial.details)) return;
 					const progress = parseMCPProgress(partial.details.progress);
 					if (progress) options.emitStatus?.({ op: "mcp_progress", id: toolCallId, tool: name, ...progress });
 				}
@@ -451,12 +461,19 @@ async function runSessionTool(
 			try {
 				// The script parses the result, so it gets the whole result, not the model's display of it.
 				const context = options.session.getToolContext?.();
+				if (options.onTier && !context) throw new ToolError("Missing session tool context");
+				options.signal?.throwIfAborted();
 				return await tool.execute(
 					toolCallId,
 					validatedArgs,
 					options.signal,
 					onUpdate,
-					context && { ...context, programmatic: true, parentToolCallId: options.parentToolCallId },
+					context && {
+						...context,
+						programmatic: true,
+						parentToolCallId: options.parentToolCallId,
+						...(options.onTier && { toolCommandTierResolved: options.onTier }),
+					},
 				);
 			} finally {
 				settled = true;

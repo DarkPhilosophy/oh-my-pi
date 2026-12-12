@@ -122,6 +122,17 @@ describe("Codex model discovery", () => {
 		expect(byId.get("gpt-5.5")?.useResponsesLite).toBeUndefined();
 	});
 
+	it("keeps explicit Code Mode constraints through discovery without guessing unknown modes", async () => {
+		const byId = await discover([
+			{ slug: "gpt-5.6-terra", tool_mode: "code_mode_only" },
+			{ slug: "gpt-5.5", tool_mode: "direct" },
+			{ slug: "gpt-6.1-sol", tool_mode: "unknown" },
+		]);
+		expect(buildModel(byId.get("gpt-5.6-terra")!).toolMode).toBe("code_mode_only");
+		expect(buildModel(byId.get("gpt-5.5")!).toolMode).toBe("direct");
+		expect(buildModel(byId.get("gpt-6.1-sol")!).toolMode).toBeUndefined();
+	});
+
 	it("gates Ultrafast on the discovered service_tiers list", async () => {
 		const tier = (id: string) => ({ id, name: id, description: "" });
 		const byId = await discover([

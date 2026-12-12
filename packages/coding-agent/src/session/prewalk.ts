@@ -75,7 +75,11 @@ function prewalkImplementationTool(result: ToolResultMessage): string | undefine
 		return touchesNoFiles ? undefined : result.toolName;
 	}
 	return toolCommandDispatches(result.toolName, result).find(
-		dispatch => dispatch.mode === "execute" && dispatch.tier === "write" && dispatch.readOnlyHint !== true,
+		dispatch =>
+			dispatch.mode === "execute" &&
+			dispatch.tier === "write" &&
+			dispatch.readOnlyHint !== true &&
+			(result.toolName !== "codemode" || dispatch.exitCode === 0),
 	)?.tool;
 }
 
@@ -85,7 +89,10 @@ function prewalkImplementationTool(result: ToolResultMessage): string | undefine
  */
 export function canArmPrewalkHandoff(toolNames: readonly string[]): boolean {
 	return toolNames.some(
-		name => Object.hasOwn(PREWALK_ACTION_TOOLS, name) || Object.hasOwn(TOOL_COMMAND_TRANSPORT_TOOLS, name),
+		name =>
+			name === "codemode" ||
+			Object.hasOwn(PREWALK_ACTION_TOOLS, name) ||
+			Object.hasOwn(TOOL_COMMAND_TRANSPORT_TOOLS, name),
 	);
 }
 

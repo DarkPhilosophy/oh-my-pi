@@ -32,7 +32,7 @@ import { shellReservedCommandNames } from "@oh-my-pi/pi-natives";
 import { truncateHeadBytes } from "./streaming-output";
 import { ToolError } from "./tool-errors";
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
-import { isEvalBridgeToolCall, isEvalBridgeToolCallable } from "../eval/tool-bridge-policy";
+import { isBridgeCommandAllowed } from "../eval/tool-bridge-policy";
 import { renderToolHelp } from "../exec/tool-cli";
 import toolCommandCatalogPrompt from "../prompts/system/tool-command-catalog.md" with { type: "text" };
 import toolCommandDescriptionCutPrompt from "../prompts/system/tool-command-description-cut.md" with { type: "text" };
@@ -431,7 +431,7 @@ export async function dispatchToolCommand(
 	let dispatch: ToolCommandDispatch = { tool: name, mode: "execute", exitCode: 1 };
 	try {
 		const canonical = resolveRequiredToolCommand(state, name);
-		if (isEvalBridgeToolCall(state) && !isEvalBridgeToolCallable(canonical)) {
+		if (!isBridgeCommandAllowed(state, canonical)) {
 			throw new ToolError(
 				`\`${canonical.name}\` cannot run through the eval bridge; call the direct \`${canonical.name}\` tool.`,
 			);
@@ -513,9 +513,10 @@ function isToolCommandDispatch(value: unknown): value is ToolCommandDispatch {
 	);
 }
 
-/** Dispatch records on a completed `bash` execution result, in invocation order; `[]` otherwise. */
+/** Dispatch records on a completed Bash or Code Mode result, in invocation order. */
 export function toolCommandDispatches(toolName: string, result: unknown): ToolCommandDispatch[] {
-	if (!Object.hasOwn(TOOL_COMMAND_TRANSPORT_TOOLS, toolName) || !isRecord(result)) return [];
+	if ((!Object.hasOwn(TOOL_COMMAND_TRANSPORT_TOOLS, toolName) && toolName !== "codemode") || !isRecord(result))
+		return [];
 	const details = result.details;
 	if (!isRecord(details) || !Array.isArray(details.toolCommands)) return [];
 	return details.toolCommands.filter(isToolCommandDispatch);

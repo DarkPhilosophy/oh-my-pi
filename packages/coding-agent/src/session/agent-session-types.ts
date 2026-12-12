@@ -422,6 +422,7 @@ export interface AgentSessionConfig {
 	bindsMcpToEval?: () => boolean;
 	/** MCP tools of the initial slate presented as eval namespace methods. */
 	evalBoundToolNames?: Iterable<string>;
+	codeModeBoundToolNames?: Iterable<string>;
 	/** Accessor for live MCP server instructions. */
 	getMcpServerInstructions?: () => Map<string, string> | undefined;
 	/** Installs a host-owned MCP instructions source; see {@link AgentSession.setMcpServerInstructionsSource}. */

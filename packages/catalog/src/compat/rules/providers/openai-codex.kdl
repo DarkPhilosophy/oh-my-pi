@@ -13,6 +13,9 @@ provider "openai-codex" {
 		image "openai-codex-responses"
 	}
 	web-search "codex"
+	on-api "openai-codex-responses" {
+		code-mode "hybrid"
+	}
 	// Persistent is an opt-in mode, not a higher depth or the off setting.
 	// Only rows offering it keep this mapping in their resolved thinking policy.
 	thinking-effort-map {

@@ -73,3 +73,9 @@ declare module "axe-core/axe.min.js" {
 	const content: string;
 	export default content;
 }
+
+// Bun's file import points at the bundled QuickJS VM, not a loaded module.
+declare module "quickjs-wasi/quickjs.wasm" {
+	const path: string;
+	export default path;
+}

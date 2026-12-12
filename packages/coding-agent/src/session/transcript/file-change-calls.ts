@@ -8,7 +8,7 @@
 import { isRecord } from "@oh-my-pi/pi-utils";
 
 /** Tools whose results list the files they changed. */
-const REPORTERS: Readonly<Record<string, true>> = { bash: true, eval: true };
+const REPORTERS: Readonly<Record<string, true>> = { bash: true, eval: true, codemode: true };
 
 /** One changed file drawn as a call: the card's id, the tool, its args and its settled result. */
 export interface FileChangeCall {

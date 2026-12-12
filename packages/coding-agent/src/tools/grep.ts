@@ -1465,6 +1465,13 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					searchPath,
 					cwd: this.session.cwd,
 					matchCount: selectedMatches.length,
+					...(toolContext?.programmatic && {
+						matches: selectedMatches.map(match => ({
+							path: formatPath(match.path),
+							line: match.lineNumber,
+							text: match.line,
+						})),
+					}),
 					fileCount: fileList.length,
 					files: fileList,
 					fileMatches: fileList.map(path => ({

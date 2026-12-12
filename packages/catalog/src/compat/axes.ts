@@ -700,6 +700,8 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	/** The provider reports a distinct server-side AI-credit charge on usage (`usage.aiu`); a reply without it is unknown, not free. */
 	"reports-aiu": { key: "reportsAiu", set: "catalog", shape: "scalar", values: [true, false] },
 	"long-usage-limit-fallback": { key: "longUsageLimitFallback", set: "catalog", shape: "scalar" },
+	/** Local script orchestration preference when the user explicitly selects auto. */
+	"code-mode": { key: "codeMode", set: "catalog", shape: "scalar", values: ["hybrid", "only"] },
 	"reserve-route": { key: "reserveRoute", set: "catalog", shape: "object" },
 	"max-context-window": { key: "maxContextWindow", set: "catalog", shape: "scalar" },
 	/**

@@ -23,6 +23,7 @@ import type {
 } from "../extensibility/extensions";
 import { type EvalPreludeDefinition, evalPreludeSummary } from "../eval/preludes";
 import { isEvalBridgeToolCallable } from "../eval/tool-bridge-policy";
+import { codeModeBoundTools } from "../code-mode/policy";
 import { ExtensionToolWrapper } from "../extensibility/extensions/wrapper";
 import {
 	getActiveSkills,
@@ -241,6 +242,7 @@ interface SessionToolsOptions {
 	bindsMcpToEval?: () => boolean;
 	/** Eval-bound names of the construction slate ({@link SessionTools.getEvalBoundToolNames}). */
 	evalBoundToolNames?: Iterable<string>;
+	codeModeBoundToolNames?: Iterable<string>;
 	toolCommands?: ToolCommandState;
 	setActiveToolNames?: (names: Iterable<string>) => void;
 	baseSystemPrompt: string[];
@@ -755,6 +757,7 @@ export class SessionTools {
 		// no tools and the prompt rebuild without `read` empties the skill list.
 		for (const tool of host.agent.state.tools) this.#enabledToolNames.add(tool.name);
 		for (const name of this.#toolCommands?.mountedNames ?? []) this.#enabledToolNames.add(name);
+		for (const name of options.codeModeBoundToolNames ?? []) this.#enabledToolNames.add(name);
 		for (const name of options.evalBoundToolNames ?? []) {
 			this.#evalBoundNames.add(name);
 			this.#enabledToolNames.add(name);
@@ -1837,6 +1840,8 @@ export class SessionTools {
 		// Special tools are never selected: their presentation follows the command
 		// transport and whether each has something to act on.
 		toolNames = normalizeToolNames(toolNames).filter(name => !SPECIAL_TOOL_NAMES.has(name));
+		const codeBound = codeModeBoundTools(this.#host.settings, this.#host.model(), toolNames, this.#builtInToolNames);
+		if (codeBound) toolNames = toolNames.filter(name => !codeBound.has(name));
 		// Goal mode may have been enabled after session creation, leaving the
 		// registry without `goal`. Register it before resolving the selection so
 		// `#enterGoalMode`'s `[...tools, "goal"]` request is honored instead of
@@ -1857,11 +1862,12 @@ export class SessionTools {
 			toolCommandHostAvailable(this.#builtInToolNames, this.#hasNativeTool) &&
 			selectedTools.some(({ name }) => name === "bash");
 		const isPresentationPinned = (name: string): boolean =>
-			this.#presentationPinnedToolNames?.has(name) === true || this.#runtimeSelectedToolNames?.has(name) === true;
-		// The setting, not a pin, decides MCP presentation: eval namespaces replace
-		// both surfaces whenever `eval` (essential, so never mounted) is selected.
+			codeBound !== undefined ||
+			this.#presentationPinnedToolNames?.has(name) === true ||
+			this.#runtimeSelectedToolNames?.has(name) === true;
+		// In only mode the remaining names are explicit direct tools, not eval or Bash mounts.
 		const evalBound = new Set(
-			this.#bindsMcpToEval?.() === true && selectedTools.some(({ name }) => name === "eval")
+			!codeBound && this.#bindsMcpToEval?.() === true && selectedTools.some(({ name }) => name === "eval")
 				? selectedTools.filter(({ tool }) => isEvalNamespaceTool(tool)).map(({ name }) => name)
 				: [],
 		);
@@ -1897,6 +1903,9 @@ export class SessionTools {
 		const previousEvalBoundNames = this.#evalBoundNames;
 		const previousTransportDemotedNames = this.#transportDemotedNames;
 		this.#enabledToolNames = new Set([...validToolNames, ...mountNames, ...evalBound]);
+		for (const name of codeBound ?? []) {
+			if (this.#toolRegistry.has(name)) this.#enabledToolNames.add(name);
+		}
 		this.#evalBoundNames = evalBound;
 		this.#transportDemotedNames = transportDemotedNames;
 		this.#setMountedNames(mountNames);
@@ -2821,11 +2830,11 @@ export class SessionTools {
 		const removed = removedNames.map(name => ({ name }));
 		const docs = this.#toolCommands
 			? toolCommandDocsFor(
-				this.#toolCommands,
-				new Set(addedNames),
-				cfgToolsCommandDocs.get(this.#host.settings),
-				cfgToolsCommandInline.get(this.#host.settings),
-			)
+					this.#toolCommands,
+					new Set(addedNames),
+					cfgToolsCommandDocs.get(this.#host.settings),
+					cfgToolsCommandInline.get(this.#host.settings),
+				)
 			: "";
 		return {
 			notice: {

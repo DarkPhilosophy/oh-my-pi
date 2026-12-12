@@ -39,6 +39,7 @@
 		"dist/cli.js",
 		"dist/docs-index.generated.txt",
 		"dist/CHANGELOG-*.md",
+		"dist/quickjs-*.wasm",
 		"dist/*.node",
 		"dist/*.json-*.zst",
 		"scripts",
@@ -575,6 +576,7 @@
 	},
 	"dependencies": {
 		"@babel/parser": "catalog:",
+		"@earendil-works/pi-codemode": "1.8.0",
 		"@oh-my-pi/omp-stats": "catalog:",
 		"@oh-my-pi/omptype": "catalog:",
 		"@oh-my-pi/pi-agent-core": "catalog:",
@@ -597,6 +599,7 @@
 		"@opentelemetry/sdk-trace": "catalog:",
 		"axe-core": "4.14.1",
 		"puppeteer-core": "catalog:",
+		"quickjs-wasi": "3.6.2",
 		"yaml": "catalog:"
 	},
 	"devDependencies": {
