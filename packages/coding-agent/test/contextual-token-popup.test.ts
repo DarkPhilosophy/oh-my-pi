@@ -140,7 +140,7 @@ it("renders rebound prompt-action shortcuts above the editor with generic sugges
 });
 
 it.each([true, false])("places legacy file, model and emoji suggestions with overlay=%s", async floating => {
-	using directory = TempDir.createSync("@omp-composer-popup-");
+	using directory = TempDir.createSync("omp-composer-popup-");
 	const filename = "above-composer-file.txt";
 	await Bun.write(path.join(directory.path(), filename), "fixture");
 	const model = getTestModel("anthropic");
@@ -171,7 +171,7 @@ it.each([true, false])("places legacy file, model and emoji suggestions with ove
 });
 
 it.each([true, false])("places all unified mention scopes with overlay=%s", async floating => {
-	using directory = TempDir.createSync("@omp-mention-popup-");
+	using directory = TempDir.createSync("omp-mention-popup-");
 	const getBasePath = () => directory.path();
 	const filename = "mention-popup-fixture.txt";
 	await Bun.write(path.join(getBasePath(), filename), "fixture");
@@ -238,7 +238,7 @@ it.each([true, false])("places all unified mention scopes with overlay=%s", asyn
 });
 
 it("replaces a floating command menu with inline paths when the command takes no arguments", async () => {
-	using directory = TempDir.createSync("@omp-popup-provenance-");
+	using directory = TempDir.createSync("omp-popup-provenance-");
 	await Bun.write(path.join(directory.path(), "candidate.txt"), "");
 	const { terminal, editor } = await openComposer({
 		contextual: false,
@@ -269,7 +269,7 @@ it("replaces a floating command menu with inline paths when the command takes no
 });
 
 it("replaces a floating slash menu with an inline absolute path without moving the caret off the draft", async () => {
-	using directory = TempDir.createSync("@omp-popup-absolute-");
+	using directory = TempDir.createSync("omp-popup-absolute-");
 	await Bun.write(path.join(directory.path(), "file.txt"), "");
 	const { terminal } = await openComposer({
 		contextual: false,
@@ -345,7 +345,7 @@ it.each([
 	{ commandPopups: true, suggestions: true },
 	{ commandPopups: false, suggestions: true },
 ])("keeps a contextual card narrow beside retained text and generic bands wide (%j)", async options => {
-	using directory = TempDir.createSync("@omp-popup-coexist-");
+	using directory = TempDir.createSync("omp-popup-coexist-");
 	await Bun.write(path.join(directory.path(), "candidate.txt"), "");
 	const { terminal, editor } = await openComposer({ contextual: true, basePath: directory.path(), ...options });
 	const cases: [string, string][] = [

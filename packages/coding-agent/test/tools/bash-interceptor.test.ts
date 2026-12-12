@@ -1,7 +1,6 @@
 import * as path from "node:path";
 import { describe, expect, it, vi } from "bun:test";
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
-import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { BashInterceptorRule } from "@oh-my-pi/pi-coding-agent/exec/settings";
 import { DEFAULT_BASH_INTERCEPTOR_RULES } from "@oh-my-pi/pi-coding-agent/exec/settings";
@@ -16,9 +15,6 @@ function createBashTool(rules: BashInterceptorRule[]): BashTool {
 		settings: Settings.isolated({
 			"bashInterceptor.enabled": true,
 			"bashInterceptor.patterns": rules,
-			"async.enabled": false,
-			"bash.autoBackground.enabled": false,
-			"bash.autoBackground.thresholdMs": 60_000,
 		}),
 		getSessionFile: () => null,
 	} as unknown as ToolSession;
@@ -30,7 +26,6 @@ function createForwardingBashTool(options?: {
 	toolName?: string;
 	tool?: { name: string; execute: (...args: unknown[]) => Promise<unknown> };
 	hasBuiltInTool?: boolean;
-	asyncEnabled?: boolean;
 }): { tool: BashTool; forwardedInputs: Array<Record<string, unknown>> } {
 	const forwardedInputs: Array<Record<string, unknown>> = [];
 	const target =
@@ -48,9 +43,6 @@ function createForwardingBashTool(options?: {
 			"bashInterceptor.enabled": true,
 			"bashInterceptor.forwardSimpleCommands": true,
 			"bashInterceptor.patterns": DEFAULT_BASH_INTERCEPTOR_RULES,
-			"async.enabled": options?.asyncEnabled ?? true,
-			"bash.autoBackground.enabled": false,
-			"bash.autoBackground.thresholdMs": 60_000,
 		}),
 		getToolByName(name: string) {
 			return name === (options?.toolName ?? "grep") ? target : undefined;
@@ -77,7 +69,6 @@ async function expectNormalInterceptorBlock(input: BashToolInput): Promise<void>
 
 describe("BashTool simple-command forwarding", () => {
 	it.each([
-		["async", { command: "grep needle file.txt", async: true }],
 		["environment", { command: "grep needle file.txt", env: { NEEDLE: "value" } }],
 		["PTY", { command: "grep needle file.txt", pty: true }],
 		["internal URL", { command: "grep needle local://file.txt" }],
@@ -339,8 +330,6 @@ describe("default rules", () => {
 		["vite --host 0.0.0.0", "bash"],
 		["lldb ./app", "bash"],
 		["bun test --watch", "bash"],
-		["nohup server", "bash"],
-		["server &", "bash"],
 		["git diff -w", undefined],
 		["docker compose up -d", undefined],
 		["bun test", undefined],
@@ -396,22 +385,6 @@ describe("default Perl in-place rule", () => {
 	});
 });
 
-describe("BashTool argument validation", () => {
-	it("preserves async requests so disabled async mode returns the explicit error", async () => {
-		const tool = createBashTool([]);
-		const args = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "tool-call",
-			name: tool.name,
-			arguments: { command: "echo should-not-run", async: true },
-		});
-
-		await expect(tool.execute("tool-call", args as unknown as BashToolInput)).rejects.toThrow(
-			"Async bash execution is disabled",
-		);
-	});
-});
-
 describe("pre-approval refusal gate", () => {
 	const createSession = (settingsOverrides: Record<string, unknown> = {}, toolNames = ["read", "grep", "bash"]) =>
 		({
@@ -421,7 +394,6 @@ describe("pre-approval refusal gate", () => {
 			isToolActive: (name: string) => toolNames.includes(name),
 			getToolContext: () => ({ toolNames, hasUI: true, ui: {} }) as unknown as AgentToolContext,
 			settings: Settings.isolated({
-				"async.enabled": true,
 				"launch.enabled": true,
 				"bashInterceptor.enabled": true,
 				"bashInterceptor.patterns": DEFAULT_BASH_INTERCEPTOR_RULES,

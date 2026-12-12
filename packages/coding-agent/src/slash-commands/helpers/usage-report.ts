@@ -10,7 +10,7 @@ import { cfgUsageMaskAccountLabels, cfgUsageMaskOrganizationNames } from "../../
 import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { type AiuTotals, formatAiuCredits } from "../../session/aiu-billing";
-import { collapseSharedUsageReports, summarizeUsageResetCredits } from "../../session/usage-display";
+import { collapseSharedUsageReports, shownWindowLabel, summarizeUsageResetCredits } from "../../session/usage-display";
 import type { SlashCommandRuntime } from "../types";
 import {
 	type ActiveAccountIdentity,
@@ -38,11 +38,8 @@ export async function requestUsageReports(session: {
 }
 
 function formatWindowSuffix(label: string, windowLabel: string | undefined): string {
-	if (!windowLabel) return "";
-	const normalizedLabel = label.toLowerCase();
-	const normalizedWindow = windowLabel.toLowerCase();
-	if (normalizedWindow === "quota window" || normalizedLabel.includes(normalizedWindow)) return "";
-	return ` — ${windowLabel}`;
+	const shown = shownWindowLabel(label, windowLabel);
+	return shown ? ` — ${shown}` : "";
 }
 
 function formatUsageAmount(limit: UsageLimit): string {

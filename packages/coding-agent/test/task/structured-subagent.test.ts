@@ -705,7 +705,7 @@ describe("structured subagent artifacts and results", () => {
 	});
 
 	it("persists nested patch text in the recovery hint, or names why it could not", async () => {
-		using dir = TempDir.createSync("@omp-structured-subagent-");
+		using dir = TempDir.createSync("omp-structured-subagent-");
 		const nestedPatches = [{ relativePath: "sub/nested", patch: "diff --git a/file b/file\n" }];
 		const completed = {
 			...result(),
@@ -912,13 +912,13 @@ describe("session upstream routing inheritance", () => {
 		const ROUTED = "openrouter/z-ai/glm-4.7@cerebras";
 		const routedModel = parseModelPattern(ROUTED, [getBundledModel("openrouter", "z-ai/glm-4.7")!]).model;
 
-		using dir = TempDir.createSync("@omp-subagent-upstream-");
+		using dir = TempDir.createSync("omp-subagent-upstream-");
 		const authStorage = await AuthStorage.create(dir.join("auth.db"));
 		authStorage.keys.setRuntime("openrouter", "test-key");
 		const { session: parentSession } = await sdkModule.createAgentSession({
 			cwd: dir.path(),
 			authStorage,
-			settings: Settings.isolated({ "task.isolation.enabled": false, "async.enabled": false }),
+			settings: Settings.isolated({ "task.isolation.enabled": false }),
 			sessionManager: SessionManager.inMemory(dir.path()),
 			model: routedModel,
 			enableMCP: false,
@@ -934,6 +934,12 @@ describe("session upstream routing inheritance", () => {
 				tasks: [{ name: "Worker", solutionSpace: "single", steps: ["do work"] }],
 			});
 			expect(taskResult.isError).toBeFalsy();
+			const manager = parentSession.asyncJobManager;
+			const job = manager?.getJob("Worker");
+			if (!manager || !job) throw new Error("Worker was not scheduled");
+			manager.acknowledgeDeliveries([job.id]);
+			await job.promise;
+			expect(job.status, job.errorText).toBe("completed");
 			expect(dispatched).toHaveLength(1);
 			expect(dispatched[0]).toMatchObject({ modelOverride: [ROUTED], parentActiveModelPattern: ROUTED });
 		} finally {

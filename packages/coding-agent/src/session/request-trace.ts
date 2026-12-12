@@ -24,8 +24,6 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 
-/** Silence (ms) after which the connection line reports that no data is arriving. */
-export const SILENCE_NOTICE_MS = 10_000;
 /** Silence (ms) a settled reply keeps as `longestSilenceMs`. */
 export const SILENCE_RECORD_MS = 60_000;
 /** Seconds of frame-rate history a trace keeps. */
@@ -49,12 +47,49 @@ export type TracedStreamOptions = Pick<
 	"onResponse" | "onSseEvent" | "onProviderRetry" | "stallSignal"
 >;
 
+/** Identity of a request's trace: the model it goes to, and the id it is published under. */
+export interface RequestTraceIdentity {
+	readonly id: number;
+	readonly provider: string;
+	readonly model: string;
+	readonly host: string | undefined;
+}
+
+/**
+ * Plain-data copy of a {@link RequestTrace}, as sent from the thread the
+ * request runs on to a mirror of it (see {@link RequestMonitor.mirror}).
+ */
+export interface RequestTraceState extends RequestTraceIdentity {
+	readonly startedAt: number;
+	readonly retries: readonly ProviderRetry[];
+	readonly response: RequestResponse | undefined;
+	readonly firstFrameAt: number | undefined;
+	readonly lastFrameAt: number | undefined;
+	readonly lastPingAt: number | undefined;
+	readonly lastEvent: string | undefined;
+	readonly frames: number;
+	readonly pings: number;
+	readonly chars: number;
+	readonly longestGapMs: number;
+	readonly endedAt: number | undefined;
+	readonly restarting: boolean;
+	/** Frames per second over the last {@link RATE_WINDOW_S} seconds, oldest first. */
+	readonly rate: readonly number[];
+	/** Epoch second of the rate ring's newest bucket. */
+	readonly rateSecond: number;
+}
+
+/** Source of trace ids; a mirror carries the id its home thread published. */
+let traceSeq = 0;
+
 /**
  * One main-loop provider request, from the moment it is handed to the
  * provider to its reply's `message_end`. Attempt-scoped facts (response,
  * frame times) reset when the provider retries; counts span every attempt.
  */
 export class RequestTrace {
+	/** The trace's id, shared with the mirror a remote thread keeps of it. */
+	readonly id: number;
 	readonly provider: string;
 	readonly model: string;
 	/** Host of the model's base URL; undefined when it has none. */
@@ -73,6 +108,9 @@ export class RequestTrace {
 	#chars = 0;
 	#longestGapMs = 0;
 	#endedAt: number | undefined;
+	#restartPending = false;
+	/** Set on a mirror: asks the thread the request runs on to fail the attempt as a stall. */
+	#restartHome: (() => void) | undefined;
 	readonly #stall = new AbortController();
 	readonly #listeners = new Set<() => void>();
 	/** Data frames per epoch second, a ring indexed by `second % RATE_WINDOW_S`. */
@@ -80,12 +118,29 @@ export class RequestTrace {
 	/** Epoch second of the ring's newest bucket. */
 	#rateSecond: number;
 
-	constructor(model: Model, now = Date.now()) {
-		this.provider = model.provider;
-		this.model = model.id;
-		this.host = hostOf(model.baseUrl);
+	constructor(identity: RequestTraceIdentity, now = Date.now()) {
+		this.id = identity.id;
+		this.provider = identity.provider;
+		this.model = identity.model;
+		this.host = identity.host;
 		this.startedAt = now;
 		this.#rateSecond = Math.floor(now / 1000);
+	}
+
+	/** A trace of `model`, as {@link RequestMonitor.begin} starts one. */
+	static forModel(model: Model, now = Date.now()): RequestTrace {
+		return new RequestTrace(
+			{ id: ++traceSeq, provider: model.provider, model: model.id, host: hostOf(model.baseUrl) },
+			now,
+		);
+	}
+
+	/** A trace following one running on another thread, as {@link RequestMonitor.mirror} keeps one. */
+	static mirror(state: RequestTraceState, restartHome: () => void): RequestTrace {
+		const trace = new RequestTrace(state, state.startedAt);
+		trace.#restartHome = restartHome;
+		trace.sync(state);
+		return trace;
 	}
 
 	/** The current attempt's response headers, once they arrived. */
@@ -141,14 +196,24 @@ export class RequestTrace {
 
 	/** A restart was asked for and the reply has not ended yet. */
 	get restarting(): boolean {
-		return this.#stall.signal.aborted && this.#endedAt === undefined;
+		return this.#endedAt === undefined && (this.#restartPending || this.#stall.signal.aborted);
 	}
 
-	/** Longest silence between data frames up to `now`, the open one included. */
+	/** Longest silence between data frames up to `now`, the open one (since the last frame or the headers) included. */
 	longestSilence(now = Date.now()): number {
-		const end = this.#endedAt ?? now;
-		const open = this.#lastFrameAt === undefined ? 0 : end - this.#lastFrameAt;
+		const since = this.#silentSince;
+		const open = since === undefined ? 0 : (this.#endedAt ?? now) - since;
 		return Math.max(this.#longestGapMs, open);
+	}
+
+	/**
+	 * Since when the open stream has been silent: its latest data frame, or its
+	 * response headers when no frame followed them (a stream that answered and
+	 * then hung). The wait from headers to a first frame is the first-token time,
+	 * not silence.
+	 */
+	get #silentSince(): number | undefined {
+		return this.#lastFrameAt ?? this.#response?.at;
 	}
 
 	/** Data frames per second over the last `seconds` (at most 60) whole seconds up to `now`, oldest first. */
@@ -185,10 +250,17 @@ export class RequestTrace {
 	/**
 	 * Fail the current attempt as a stream stall: the provider ends it with its
 	 * retryable stall error and the session's automatic retry resends the request.
-	 * False once the reply ended or a restart is already pending.
+	 * False once the reply ended or a restart is already pending; on a mirror,
+	 * the request's own thread does it.
 	 */
 	restart(): boolean {
-		if (this.#endedAt !== undefined || this.#stall.signal.aborted) return false;
+		if (this.#endedAt !== undefined || this.restarting) return false;
+		if (this.#restartHome) {
+			this.#restartPending = true;
+			this.#notify();
+			this.#restartHome();
+			return true;
+		}
 		this.#stall.abort();
 		this.#notify();
 		return true;
@@ -206,6 +278,51 @@ export class RequestTrace {
 		this.#endedAt = now;
 		this.#notify();
 		this.#listeners.clear();
+	}
+
+	/** Plain-data copy of every fact, for a mirror of this trace on another thread. */
+	capture(): RequestTraceState {
+		return {
+			id: this.id,
+			provider: this.provider,
+			model: this.model,
+			host: this.host,
+			startedAt: this.startedAt,
+			retries: [...this.retries],
+			response: this.#response,
+			firstFrameAt: this.#firstFrameAt,
+			lastFrameAt: this.#lastFrameAt,
+			lastPingAt: this.#lastPingAt,
+			lastEvent: this.#lastEvent,
+			frames: this.#frames,
+			pings: this.#pings,
+			chars: this.#chars,
+			longestGapMs: this.#longestGapMs,
+			endedAt: this.#endedAt,
+			restarting: this.restarting,
+			rate: this.rate(RATE_WINDOW_S),
+			rateSecond: this.#rateSecond,
+		};
+	}
+
+	/** Replace every fact with a state captured on the request's own thread (mirrors only). */
+	sync(state: RequestTraceState): void {
+		this.#response = state.response;
+		this.#firstFrameAt = state.firstFrameAt;
+		this.#lastFrameAt = state.lastFrameAt;
+		this.#lastPingAt = state.lastPingAt;
+		this.#lastEvent = state.lastEvent;
+		this.#frames = state.frames;
+		this.#pings = state.pings;
+		this.#chars = state.chars;
+		this.#longestGapMs = state.longestGapMs;
+		this.#endedAt = state.endedAt;
+		this.#restartPending = state.restarting;
+		this.retries.length = 0;
+		this.retries.push(...state.retries);
+		for (let second = 0; second < RATE_WINDOW_S; second++) this.#rate[second] = state.rate[second] ?? 0;
+		this.#rateSecond = state.rateSecond;
+		this.#notify();
 	}
 
 	#recordResponse(response: ProviderResponseMetadata): void {
@@ -229,8 +346,8 @@ export class RequestTrace {
 		if (this.#endedAt !== undefined) return;
 		const now = Date.now();
 		this.#chars += event.data.length;
-		// Anthropic's `ping` events and bare SSE comments keep the socket warm without data.
-		if (event.event === "ping" || (event.event === null && event.data === "")) {
+		// Anthropic's `ping` events and SSE keep-alive comments hold the socket open without data.
+		if (event.event === "ping" || event.comment !== undefined) {
 			this.#pings++;
 			this.#lastPingAt = now;
 			return;
@@ -251,9 +368,8 @@ export class RequestTrace {
 	#recordRetry(retry: ProviderRetry): void {
 		if (this.#endedAt !== undefined) return;
 		// The failed attempt's last silence counts; the next attempt starts clean.
-		if (this.#lastFrameAt !== undefined) {
-			this.#longestGapMs = Math.max(this.#longestGapMs, retry.at - this.#lastFrameAt);
-		}
+		const since = this.#silentSince;
+		if (since !== undefined) this.#longestGapMs = Math.max(this.#longestGapMs, retry.at - since);
 		this.retries.push(retry);
 		this.#response = undefined;
 		this.#firstFrameAt = undefined;
@@ -292,6 +408,7 @@ export class RequestTrace {
  */
 export class RequestMonitor {
 	#live: RequestTrace | undefined;
+	#last: RequestTrace | undefined;
 	readonly #listeners = new Set<(trace: RequestTrace) => void>();
 
 	/** The request in flight, until its reply's `message_end`. */
@@ -299,11 +416,17 @@ export class RequestMonitor {
 		return this.#live;
 	}
 
+	/** The latest request, in flight or ended (`/debug request` shows it). */
+	get last(): RequestTrace | undefined {
+		return this.#last;
+	}
+
 	/** Start tracing a request the main loop is sending to `model`; ends a trace still open. */
 	begin(model: Model): RequestTrace {
 		this.#live?.end();
-		const trace = new RequestTrace(model);
+		const trace = RequestTrace.forModel(model);
 		this.#live = trace;
+		this.#last = trace;
 		for (const listener of this.#listeners) {
 			try {
 				listener(trace);
@@ -336,6 +459,35 @@ export class RequestMonitor {
 	}
 
 	/**
+	 * Follow a trace running on another thread: a state for a trace not yet
+	 * followed begins its mirror (`restartHome` asks that thread to fail the
+	 * attempt as a stall) and notifies subscribers, a state for the trace already
+	 * followed syncs it, and a state that has ended drops it out of `live`.
+	 * A trace that ended before the first state only lands in `last`.
+	 */
+	mirror(state: RequestTraceState, restartHome: () => void): void {
+		if (this.#last?.id === state.id) {
+			this.#last.sync(state);
+			if (this.#live === this.#last && state.endedAt !== undefined) this.#live = undefined;
+			return;
+		}
+		// The request before this one ended while the trace was unobserved: its mirror is gone.
+		this.#live?.end();
+		this.#live = undefined;
+		const trace = RequestTrace.mirror(state, restartHome);
+		this.#last = trace;
+		if (state.endedAt !== undefined) return;
+		this.#live = trace;
+		for (const listener of this.#listeners) {
+			try {
+				listener(trace);
+			} catch (error) {
+				logger.warn("Request monitor listener threw", { error: String(error) });
+			}
+		}
+	}
+
+	/**
 	 * End the live request without recording it: its loop ended before the
 	 * reply's `message_end` (a request that threw), so nothing is in flight.
 	 */
@@ -347,6 +499,7 @@ export class RequestMonitor {
 	/** Release the live request and drop every listener (session teardown). */
 	dispose(): void {
 		this.release();
+		this.#last = undefined;
 		this.#listeners.clear();
 	}
 }

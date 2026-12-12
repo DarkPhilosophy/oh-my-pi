@@ -85,7 +85,7 @@ describe("reactive status path", () => {
 	});
 
 	it("classifies a symlink by its target and refreshes the alias after changing cwd", async () => {
-		await using temp = await TempDir.create("@status-path-alias-");
+		await using temp = await TempDir.create("status-path-alias-");
 		const first = temp.join("repo", "nested");
 		const second = temp.join("another");
 		const alias = temp.join("workspace-link");

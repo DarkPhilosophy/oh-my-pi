@@ -23,7 +23,7 @@ describe("LocalProtocolHandler", () => {
 
 	beforeEach(() => {
 		reset();
-		tmp = TempDir.createSync("@local-protocol-");
+		tmp = TempDir.createSync("local-protocol-");
 		router = InternalUrlRouter.instance();
 	});
 

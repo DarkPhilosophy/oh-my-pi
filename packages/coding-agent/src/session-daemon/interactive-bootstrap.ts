@@ -8,7 +8,8 @@ import { applyStartupCwd } from "../cli/startup-cwd";
 import { Settings } from "../config/settings";
 import { initTheme, stopThemeWatcher } from "../ui/theme/service";
 import { RemoteSessionHandle, type SessionHandleCommand } from "../session/session-handle";
-import { isSessionFileArg, resolveResumableSession, resolveSessionFileArg } from "../session/session-listing";
+import { resolveResumableSession, resolveSessionFileArg } from "../session/session-listing";
+import { isSessionPathArg } from "../cli/flag-tables";
 import { SessionManager } from "../session/session-manager";
 import { resolveWorkerSpawnCmd, workerEnvFromParent } from "../subprocess/worker-client";
 import { daemonBuildStamp } from "./build-stamp";
@@ -101,7 +102,7 @@ export async function resolveDaemonInteractiveResume(
 		// Resume the exact session the user selected. A cross-project match must
 		// adopt the transcript's recorded cwd instead of forking a new session
 		// into the launch directory.
-		if (isSessionFileArg(parsed.resume)) return options;
+		if (isSessionPathArg(parsed.resume)) return options;
 		const match = await resolveResumableSession(parsed.resume, cwd, parsed.sessionDir);
 		if (!match) return options;
 		return {
@@ -613,7 +614,7 @@ export async function bootstrapDaemonInteractive(
 	const resumeSession =
 		resumeArg === undefined
 			? undefined
-			: isSessionFileArg(resumeArg)
+			: isSessionPathArg(resumeArg)
 				? await resolveSessionFileArg(resumeArg)
 				: (await resolveResumableSession(resumeArg, cwd, parsed.sessionDir))?.session;
 	const resumeSessionId = resumeSession?.id;

@@ -29,7 +29,7 @@ describe("advisor account-policy rotation", () => {
 	const authStorages: AuthStorage[] = [];
 
 	beforeAll(() => {
-		tempDir = TempDir.createSync("@pi-advisor-rotate-");
+		tempDir = TempDir.createSync("pi-advisor-rotate-");
 	});
 
 	afterEach(async () => {

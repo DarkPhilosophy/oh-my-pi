@@ -67,8 +67,6 @@ describe("createAgentSession cwd after resume", () => {
 				agentDir: tempDir,
 				sessionManager: sourceManager,
 				settings: Settings.isolated({
-					"async.enabled": false,
-					"bash.autoBackground.enabled": false,
 					"bashInterceptor.enabled": false,
 				}),
 				model: getBundledModel("openai", "gpt-4o-mini"),

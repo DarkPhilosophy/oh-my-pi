@@ -309,7 +309,8 @@ async function createShutdownHost() {
 				get isRunActive() {
 					return state.runActive;
 				},
-				async waitForIdle() { },
+				async waitForIdle() {},
+				onBeforeSessionSwitchHooks: () => () => {},
 				waitForAdmittedSubmissions() {
 					if (state.admitted === 0) return Promise.resolve();
 					const settled = Promise.withResolvers<void>();

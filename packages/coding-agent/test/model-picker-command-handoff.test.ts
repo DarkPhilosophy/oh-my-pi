@@ -1,7 +1,7 @@
 import { expect, it } from "bun:test";
 import { interactiveFixture } from "./helpers/ucodingagen25";
 
-const fixture = interactiveFixture("@omp-model-picker-command-", { columns: 100, rows: 30 });
+const fixture = interactiveFixture("omp-model-picker-command-", { columns: 100, rows: 30 });
 
 it("typing / in the session-model picker closes it and opens the command menu in the prompt", async () => {
 	const { mode, term } = fixture;

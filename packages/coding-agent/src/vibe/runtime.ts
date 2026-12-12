@@ -1359,6 +1359,8 @@ export class VibeSessionRegistry {
 			settings: session.settings,
 			advisorScope: session.getAdvisorScope?.(),
 			asyncJobManager: session.asyncJobManager,
+			backgroundLifecycle: session.backgroundLifecycle,
+			timedPromotion: session.timedPromotion,
 			inheritedSessionAgents: session.getSessionAgents?.(),
 			mcpManager: session.mcpManager ?? MCPManager.instance(),
 			mcpToolScope: session.mcpToolScope,

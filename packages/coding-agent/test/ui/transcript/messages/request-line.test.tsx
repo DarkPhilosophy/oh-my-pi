@@ -46,7 +46,7 @@ function reply(content: AssistantMessage["content"], extra: Partial<AssistantMes
 /** A trace begun at `T`; `at(ms)` moves the clock to `T + ms`. */
 function trace() {
 	setSystemTime(new Date(T));
-	const traced = new RequestTrace(model);
+	const traced = RequestTrace.forModel(model);
 	traces.push(traced);
 	return { trace: traced, hooks: traced.instrument({}), at: (ms: number) => setSystemTime(new Date(T + ms)) };
 }
@@ -61,18 +61,21 @@ function rows(model: AssistantMessageModel): string {
 }
 
 describe("the live connection line", () => {
-	test("a request the provider is retrying shows the failure and the retry countdown before any reply", () => {
+	test("a pending retry shows its failure and remaining countdown at twenty seconds", () => {
 		const { trace: request, hooks, at } = trace();
-		at(4_000);
-		hooks.onProviderRetry?.({ at: T + 4_000, attempt: 2, maxAttempts: 11, status: 529, delayMs: 20_000 });
-		at(5_000);
+		at(8_000);
+		hooks.onProviderRetry?.({ at: T + 8_000, attempt: 2, maxAttempts: 11, status: 529, delayMs: 20_000 });
+		at(19_999);
+		const early = rows({ message: signal(undefined), request: signal(request) });
+		expect(early).not.toContain("retry 2/10");
+		at(20_000);
 
-		expect(rows({ message: signal(undefined), request: signal(request) })).toContain("529 · retry 2/10 in 19s");
+		expect(rows({ message: signal(undefined), request: signal(request) })).toContain("529 · retry 2/10 in 8s");
 	});
 
-	test("a fast request shows nothing, and a request silent mid-reply reports how long, with its last ping", () => {
+	test("a fast reply shows no line; a silent stream reports the gap and its last ping", () => {
 		const { trace: request, hooks, at } = trace();
-		at(500);
+		at(9_500);
 		const fast = rows({ message: signal(undefined), request: signal(request) });
 		expect(fast).not.toContain("waiting for a response");
 
@@ -104,6 +107,23 @@ describe("the live connection line", () => {
 		expect(painted).toContain("request req_011CV8x");
 		expect(painted).toContain("headers +2.0s (200)");
 		expect(painted).toContain("retry 1/10 · 529 · waited 2.0s");
+	});
+
+	test("an expanded line still leaves once data resumes and the reply shows thinking", () => {
+		const { trace: request, hooks, at } = trace();
+		at(1_000);
+		hooks.onSseEvent?.({ event: "response.reasoning_summary_part.added", data: "{}", raw: [] });
+		const thinking = reply([
+			{ type: "thinking", thinking: "**Diagnosing ETW create counts**", thinkingSignature: "x" },
+		]);
+		const open = { message: signal(thinking), request: signal(request), requestExpanded: true };
+		at(20_999);
+		expect(rows(open)).not.toContain(model.id);
+		at(21_000);
+		expect(rows(open)).toContain("no data 20s");
+		hooks.onSseEvent?.({ event: "response.reasoning_summary_text.delta", data: "{}", raw: [] });
+		at(22_000);
+		expect(rows(open)).not.toContain(model.id);
 	});
 
 	test("a settled reply drops the line even while its trace is open", () => {

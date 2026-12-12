@@ -3,7 +3,7 @@ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { cfgDisplaySmoothStreaming } from "../src/modes/settings";
 import { interactiveFixture } from "./helpers/ucodingagen25";
 
-const fixture = interactiveFixture("@omp-stream-scrollback-", { columns: 60, rows: 16 });
+const fixture = interactiveFixture("omp-stream-scrollback-", { columns: 60, rows: 16 });
 
 function reply(text: string): AssistantMessage {
 	return {

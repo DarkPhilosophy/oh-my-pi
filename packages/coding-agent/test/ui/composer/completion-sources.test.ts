@@ -776,7 +776,7 @@ describe("composer completion sources", () => {
 		{ input: "\t", value: "fixture-dir/" },
 		{ input: "./", value: "./fixture-dir/" },
 	])("places the file list for $input in the suggestions overlay", async ({ input, value }) => {
-		using directory = TempDir.createSync("@omp-file-overlay-");
+		using directory = TempDir.createSync("omp-file-overlay-");
 		await Bun.write(directory.join("fixture-dir", "sample.txt"), "file");
 		const { composer } = commandComposer([], directory.path());
 		type(composer, input);
@@ -816,7 +816,7 @@ describe("composer completion sources", () => {
 	});
 
 	test("inserts an absolute path without submitting, both at the start and after command or prose", async () => {
-		using directory = TempDir.createSync("@omp-composer-absolute-");
+		using directory = TempDir.createSync("omp-composer-absolute-");
 		const target = path.join(directory.path(), "sample.txt").replaceAll("\\", "/");
 		const subdir = path.join(directory.path(), "subdir").replaceAll("\\", "/");
 		await Bun.write(target, "file");
@@ -841,7 +841,7 @@ describe("composer completion sources", () => {
 	});
 
 	test.each(["\t", "\r"])("continues into the child rows of an @ directory on %j", async accept => {
-		using directory = TempDir.createSync("@omp-composer-at-directory-");
+		using directory = TempDir.createSync("omp-composer-at-directory-");
 		await Bun.write(directory.join("packages", "nested.txt"), "file");
 		const { composer, submitted } = commandComposer([], directory.path());
 		composer.setText("@pack");
@@ -882,7 +882,7 @@ describe("composer completion sources", () => {
 	});
 
 	test("submits remaining prose when Enter follows removal of a forced file prefix", async () => {
-		using directory = TempDir.createSync("@omp-composer-cut-file-");
+		using directory = TempDir.createSync("omp-composer-cut-file-");
 		await Bun.write(directory.join("temp-file.txt"), "file");
 		const { composer, submitted } = commandComposer([], directory.path());
 		type(composer, "hello temp\t");

@@ -11,6 +11,7 @@
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { jsonRows } from "@oh-my-pi/pi-tui/term/painters/json";
 import { renderMarkdown } from "@oh-my-pi/pi-tui/text/markdown/index";
 import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -30,6 +31,8 @@ import { type CodeCell, paintCodeCell } from "./code-cell";
 import { resultPictures, withoutDrawnPlaceholders } from "./file-common";
 import {
 	bracketed,
+	COLLAPSED_JSON,
+	EXPANDED_JSON,
 	formatEarlierLines,
 	frameInner,
 	PREVIEW_WINDOW_ROWS,
@@ -37,7 +40,6 @@ import {
 	viewportPreviewRows,
 	type StageWidths,
 } from "./frame";
-import { COLLAPSED_TREE, EXPANDED_TREE, jsonTreeRows } from "./json-tree";
 import { defineToolLook, isExpanded, toolProps } from "./look";
 
 /** Status lines a collapsed cell shows. */
@@ -294,9 +296,9 @@ function cellOutputRows(
 			}
 			const view = part.view;
 			if (view.kind === "json") {
-				const tree = jsonTreeRows(theme, view.value, expanded ? EXPANDED_TREE : COLLAPSED_TREE);
+				const tree = jsonRows(theme, view.value, expanded ? EXPANDED_JSON : COLLAPSED_JSON);
 				lines.push(...tree.rows);
-				if (tree.truncated) lines.push(theme.fg("dim", "…"));
+				if (tree.cut) lines.push(theme.fg("dim", "…"));
 			} else if (view.kind === "markdown") lines.push(...renderMarkdown(view.text, inner, { theme }));
 		}
 	} else for (const line of output.split("\n")) lines.push(style(line));

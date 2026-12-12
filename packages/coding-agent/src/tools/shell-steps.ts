@@ -46,7 +46,7 @@ export interface ShellStream {
 
 /** A stream's id among its run's sources: `pipe:<n>`, or `file:<n>` for a redirected file. */
 export function shellStreamId(info: PipeStreamInfo): string {
-	return `${info.file ? "file" : "pipe"}:${info.id}`;
+	return `${info.kind}:${info.id}`;
 }
 
 function streamTail(streams: PipeStreams, id: number, total: number): string | undefined {
@@ -60,17 +60,23 @@ function streamTail(streams: PipeStreams, id: number, total: number): string | u
 
 /** A run's tapped pipes and redirected files as {@link ShellStream}s, oldest first. */
 export function nativeShellStreams(streams: PipeStreams): ShellStream[] {
-	return streams.list().map(info => ({
-		id: shellStreamId(info),
-		kind: info.file ? "file" : "pipe",
-		producer: info.producer,
-		consumer: info.consumer,
-		...(info.node !== undefined ? { node: info.node } : {}),
-		bytes: info.total,
-		open: info.open,
-		modified: info.modified,
-		tail: () => streamTail(streams, info.id, info.total),
-	}));
+	return streams.list().flatMap(info =>
+		info.kind === "output"
+			? []
+			: [
+					{
+						id: shellStreamId(info),
+						kind: info.kind,
+						producer: info.producer,
+						consumer: info.consumer,
+						...(info.node !== undefined ? { node: info.node } : {}),
+						bytes: info.total,
+						open: info.open,
+						modified: info.modified,
+						tail: () => streamTail(streams, info.id, info.total),
+					},
+				],
+	);
 }
 
 /** What a run offers a {@link ShellSteps} view, read anew every frame. */

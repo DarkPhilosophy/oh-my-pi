@@ -34,7 +34,7 @@ export function obscuraReadyEndpoint(record: unknown, pid: number): string {
 /** Run the standard engine in its own process and private, ephemeral working directory. */
 export async function launchObscuraHost(executable: string, signal?: AbortSignal): Promise<ObscuraHost> {
 	if (signal?.aborted) throw new ToolAbortError("Obscura open aborted");
-	const directory = await TempDir.create("@omp-obscura-");
+	const directory = await TempDir.create("omp-obscura-");
 	const readyFile = directory.join("ready.json");
 	let child: Subprocess | undefined;
 	let closing: Promise<void> | undefined;

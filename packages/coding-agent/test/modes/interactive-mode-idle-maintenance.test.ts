@@ -76,7 +76,7 @@ describe("InteractiveMode idle recap", () => {
 
 	beforeEach(async () => {
 		settingsState = beginSettingsTest();
-		dir = TempDir.createSync("@pi-idle-mode-");
+		dir = TempDir.createSync("pi-idle-mode-");
 		// Recaps are journaled in the process-wide history.db under the agent dir.
 		setAgentDir(path.join(dir.path(), "agent"));
 		closeSessionIndex();

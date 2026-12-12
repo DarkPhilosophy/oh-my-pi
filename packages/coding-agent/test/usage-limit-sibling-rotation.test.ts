@@ -33,7 +33,7 @@ describe("usage-limit sibling rotation", () => {
 	let session: AgentSession | undefined;
 
 	beforeEach(() => {
-		tempDir = TempDir.createSync("@pi-usage-sibling-");
+		tempDir = TempDir.createSync("pi-usage-sibling-");
 	});
 
 	afterEach(async () => {

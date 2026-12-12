@@ -459,7 +459,7 @@ function paintEdit(node: UiNode, cx: PaintContext, edit: EditTerm, room = Infini
 	const state: PaintState = {
 		cx,
 		expanded,
-		spinning: props.term?.spinning === true,
+		spinning: props.term?.spinning === true && props.status !== "cancelled",
 		streamBudget: expanded ? (edit.previewSettled ? Infinity : available) : Math.min(STREAM_ROWS, available),
 		resultBudget: Math.max(COLLAPSED_LINES, viewportBodyRows(cx)),
 	};

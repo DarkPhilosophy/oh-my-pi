@@ -147,6 +147,7 @@ export function createSessionStub(
 		isCompacting: false,
 		isAborting: false,
 		isRetrying: false,
+		isRetryRequestInFlight: false,
 		hasPostPromptWork: false,
 		queuedMessageCount: 0,
 		isTtsrAbortPending: false,
@@ -187,7 +188,11 @@ export function createSessionStub(
 		wakeSources: undefined,
 		waitForRunEnd: async () => { },
 		getAsyncJobSnapshot: () => null,
-		subscribe: vi.fn(() => () => { }),
+		subscribe: vi.fn(() => () => {}),
+		// No request in flight: the pending-reply line mounts nothing.
+		requests: { live: undefined, subscribe: vi.fn(() => () => {}) },
+		subscribeRunState: vi.fn(() => () => {}),
+		onBeforeSessionSwitchHooks: vi.fn(() => () => {}),
 	} satisfies SessionOverrides;
 	if (overrides) layer(stub, overrides);
 	return stub as unknown as AgentSession;

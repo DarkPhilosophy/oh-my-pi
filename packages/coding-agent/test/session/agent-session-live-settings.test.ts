@@ -13,7 +13,7 @@ import { __saveDirsForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 const TREE_MARKER = "live-settings-tree-marker/";
 
 it("applies code-driven settings to the running agent and rebuilds the prompt once per batch", async () => {
-	using dir = TempDir.createSync("@pi-live-settings-");
+	using dir = TempDir.createSync("pi-live-settings-");
 	using restoreDirs = { [Symbol.dispose]: __saveDirsForTests() };
 	setAgentDir(dir.path());
 	const modelRegistry = new ModelRegistry(await discoverAuthStorage(dir.path()));

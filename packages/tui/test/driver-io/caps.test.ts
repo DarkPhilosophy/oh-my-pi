@@ -138,7 +138,7 @@ describe("terminal identity", () => {
 	});
 
 	it.skipIf(process.platform === "win32")("keeps the real tmux client profile when the reply takes over 500 ms", async () => {
-		await using temp = await TempDir.create("@tui-tmux-client-");
+		await using temp = await TempDir.create("tui-tmux-client-");
 		const exe = temp.join("tmux");
 		await Bun.write(
 			exe,

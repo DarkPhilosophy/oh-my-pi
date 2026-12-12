@@ -26,7 +26,7 @@ describe("AgentSession.switchSession guard", () => {
 	const sessions: AgentSession[] = [];
 
 	beforeAll(async () => {
-		sharedDir = TempDir.createSync("@pi-switch-guard-shared-");
+		sharedDir = TempDir.createSync("pi-switch-guard-shared-");
 		authStorage = await AuthStorage.create(path.join(sharedDir.path(), "testauth.db"));
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		modelRegistry = new ModelRegistry(authStorage);
@@ -84,7 +84,7 @@ describe("AgentSession.switchSession guard", () => {
 	}
 
 	test("commits the reservation after a successful switch", async () => {
-		const tempDir = TempDir.createSync("@pi-switch-guard-commit-");
+		const tempDir = TempDir.createSync("pi-switch-guard-commit-");
 		tempDirs.push(tempDir);
 		const target = await makeTranscript(tempDir);
 		const { session } = buildSession(tempDir);
@@ -105,7 +105,7 @@ describe("AgentSession.switchSession guard", () => {
 	});
 
 	test("rejects the switch when the guard refuses the target", async () => {
-		const tempDir = TempDir.createSync("@pi-switch-guard-reject-");
+		const tempDir = TempDir.createSync("pi-switch-guard-reject-");
 		tempDirs.push(tempDir);
 		const target = await makeTranscript(tempDir);
 		const { session, sessionManager } = buildSession(tempDir);
@@ -119,7 +119,7 @@ describe("AgentSession.switchSession guard", () => {
 	});
 
 	test("rolls the reservation back when the switch fails after claiming", async () => {
-		const tempDir = TempDir.createSync("@pi-switch-guard-rollback-");
+		const tempDir = TempDir.createSync("pi-switch-guard-rollback-");
 		tempDirs.push(tempDir);
 		const target = await makeTranscript(tempDir);
 		const { session, sessionManager } = buildSession(tempDir);
@@ -140,7 +140,7 @@ describe("AgentSession.switchSession guard", () => {
 	});
 
 	test("a missing guard switches without any reservation", async () => {
-		const tempDir = TempDir.createSync("@pi-switch-guard-none-");
+		const tempDir = TempDir.createSync("pi-switch-guard-none-");
 		tempDirs.push(tempDir);
 		const target = await makeTranscript(tempDir);
 		const { session } = buildSession(tempDir);

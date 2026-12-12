@@ -88,13 +88,21 @@ import { extractReadableFromHtml, type ReadableFormat } from "./readable";
 import {
 	type ExtractOptions,
 	extractArgs,
+	filterObservation,
+	type ObserveOptions,
 	pressArgs,
 	optionalSelectorArgs,
 	type PendingElement,
 	pendingElement,
 	scrollDeltas,
 } from "./tab-arguments";
-import { selectorWaitOptions, type SelectorWaitOptions, waitForDetached, waitForSelectorHandle } from "./selector-wait";
+import {
+	formatSelectorMatchHint,
+	selectorWaitOptions,
+	type SelectorWaitOptions,
+	waitForDetached,
+	waitForSelectorHandle,
+} from "./selector-wait";
 import {
 	type BrowserCookie,
 	type ClearCookiesOptions,
@@ -446,12 +454,7 @@ interface TabApi {
 		url: string,
 		opts?: { waitUntil?: "load" | "domcontentloaded" | "networkidle0" | "networkidle2" },
 	): Promise<void>;
-	observe(opts?: {
-		includeAll?: boolean;
-		viewportOnly?: boolean;
-		selector?: string;
-		compact?: boolean;
-	}): Promise<Observation>;
+	observe(opts?: ObserveOptions): Promise<Observation>;
 	ariaSnapshot(
 		selector?: string | AriaSnapshotOptions,
 		opts?: AriaSnapshotOptions,
@@ -2379,17 +2382,6 @@ export async function collectBiDiObservationEntries(
 		});
 	}
 	return entries;
-}
-
-/**
- * Hint appended to a selector op's fail-fast timeout, given the selector's current
- * match count: a missing element (consent wall, wrong page) reads differently from
- * a present-but-unactionable one.
- */
-export function formatSelectorMatchHint(count: number): string {
-	return count === 0
-		? "; selector currently matches no elements — run tab.observe() or tab.ariaSnapshot() to inspect the page"
-		: `; selector currently matches ${count} element(s) but the action never became possible — the element may be hidden or covered (try tab.scrollIntoView() or a more specific selector)`;
 }
 
 /** Chromium's `querySelectorAll` SyntaxError for selector text it cannot parse. */
@@ -4776,13 +4768,7 @@ export class WorkerCore {
 		}
 	}
 
-	async #collectObservation(options: {
-		includeAll?: boolean;
-		viewportOnly?: boolean;
-		selector?: string;
-		compact?: boolean;
-		signal?: AbortSignal;
-	}): Promise<Observation> {
+	async #collectObservation(options: ObserveOptions & { signal?: AbortSignal }): Promise<Observation> {
 		const page = this.#requirePage();
 		this.#clearElementCache();
 		const includeAll = options.includeAll ?? false;
@@ -4862,13 +4848,16 @@ export class WorkerCore {
 				};
 			}),
 		)) as Observation["scroll"];
-		return {
-			url: page.url(),
-			title: (await untilAborted(options.signal, () => page.title())) as string,
-			viewport: await this.#viewport(options.signal),
-			scroll,
-			elements: entries,
-		};
+		return filterObservation(
+			{
+				url: page.url(),
+				title: (await untilAborted(options.signal, () => page.title())) as string,
+				viewport: await this.#viewport(options.signal),
+				scroll,
+				elements: entries,
+			},
+			options.filter,
+		);
 	}
 
 	/**
