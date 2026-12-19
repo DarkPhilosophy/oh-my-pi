@@ -166,6 +166,7 @@ export class Shell {
 				dock: () => (this.#native() ? nativeDock : terminalDock),
 				layer: this.overlays.nodes,
 				coverInline: this.transcript.parked,
+				holdDock: () => this.dock.held(),
 			};
 		});
 		this.#terminalSurface = { ...this.surface, main: this.transcript.nodes, dock: terminalDock };
@@ -261,6 +262,8 @@ export class Shell {
 			surfaceTitle: "omp",
 			...(options.role ? { role: options.role } : {}),
 			...(options.version ? { version: options.version } : {}),
+			// `/live` can hand its microphone and speaker to a remote Tern viewer (`src/live/remote-audio.ts`).
+			features: ["live-audio"],
 			onKey: key => (options.onKey?.(key) ?? false) || this.#globalKeys.toReversed().some(handler => handler(key)),
 			intercept: event => this.#intercept(event, this.#interceptors.length - 1),
 			...(options.native === undefined ? {} : { native: options.native }),
@@ -442,12 +445,13 @@ export class Shell {
 	/** The node holding keyboard focus (reactive). */
 	readonly focused: Accessor<UiNode | null> = () => this.surface.focused();
 
-	/** Move keyboard focus, deferring it under a fullscreen overlay; `null` targets the home node. */
+	/** Move keyboard focus, held while an overlay hides the target ({@link Overlays.focus}); `null` targets the home node. */
 	focus(node: UiNode | null): void {
 		const target = node ?? this.#home;
-		if (!this.#native()) return this.overlays.focusTerminal(target);
-		const owner = this.overlays.keyboardOwner();
-		if (!owner || (target && (target === owner || within(target, owner)))) this.surface.focus(target);
+		// Natively, an overlay that owns the keyboard keeps it: only a node inside it may take focus.
+		const owner = this.#native() ? this.overlays.keyboardOwner() : undefined;
+		if (owner && !(target && (target === owner || within(target, owner)))) return;
+		this.overlays.focus(target);
 	}
 
 	/** Where focus rests when nothing else holds it (the composer's editor). */

@@ -14,7 +14,7 @@ import { replaceTabs } from "../../utils/text-width";
 import { providerDisplayText } from "../transcript/provider-text";
 import type { ToolPresenter, ToolViewState } from "./contract";
 import { resultText } from "./default";
-import { operationIcon } from "./eval-status";
+import { opIcon } from "./eval-status";
 import { registerToolPresenter } from "./registry";
 
 function clean(text: string): string {
@@ -85,7 +85,7 @@ function steps(calls: CodeModeCall[], state: ToolViewState, output: string) {
 		if (state.expanded && status !== "running") spans.push({ t: ` · ${formatDuration(call.durationMs)}`, s: "dim" });
 		rows.push(
 			<text
-				role={`omp.tool.codemode.step.${operationIcon(call.tool)}`}
+				role={`omp.tool.codemode.step.${opIcon(call.tool)}`}
 				key={`step-${index}`}
 				spans={spans}
 				wrap="word"

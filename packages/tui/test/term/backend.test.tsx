@@ -223,8 +223,16 @@ it("only fits panels in contiguous eligible rows, and reports a modal hiding the
 	}));
 	const surface = createSurface(() => ({
 		main: <rows lines={["opening", "message", "end"]} />,
-		dock: [<rows key="draft" role="test.panel.draft" lines={draft} />, <rows key="widget-area" lines={["", "", "", ""]} />],
-		layer: () => (modal() ? <overlay modal><text text="SHEET" /></overlay> : null),
+		dock: [
+			<rows key="draft" role="test.panel.draft" lines={draft} />,
+			<rows key="widget-area" lines={["", "", "", ""]} />,
+		],
+		layer: () =>
+			modal() ? (
+				<overlay modal>
+					<text text="SHEET" />
+				</overlay>
+			) : null,
 	}));
 	const backend = new TermBackend({
 		surface,
@@ -481,13 +489,50 @@ describe("TermBackend main surface", () => {
 
 	it("keeps the inline prompt adjacent to a collapsed tool in compact dock mode", () => {
 		const tool = signal(lines("output", 8));
-		const { driver, render } = mount(() => ({
-			main: <rows key="tool" lines={tool} />,
-			dock: <rows key="prompt" lines={["prompt"]} />,
-		}), { compactInlineDock: true });
+		const { driver, render } = mount(
+			() => ({
+				main: <rows key="tool" lines={tool} />,
+				dock: <rows key="prompt" lines={["prompt"]} />,
+			}),
+			{ compactInlineDock: true },
+		);
 		expect(driver.viewport.at(-2)).toBe("output7");
 		tool.set(["finished"]);
 		expect(render()).toEqual(["finished", "prompt"]);
+	});
+
+	it("lets a dock the surface stops holding rise under the transcript", () => {
+		const driver = new FakeDriver();
+		driver.rows = 6;
+		const vt = new Vt({ columns: driver.columns, rows: driver.rows });
+		driver.present = frame => vt.present(frame);
+		const panel = signal(lines("p", 3));
+		const hold = signal(true);
+		const surface = createSurface(() => ({
+			main: [<rows key="a" lines={lines("a", 8)} />],
+			dock: [<rows key="panel" lines={panel} />, <rows key="dock" lines={["dock"]} />],
+			holdDock: hold,
+		}));
+		const backend = new TermBackend({ surface, driver, theme: () => PLAIN_THEME, separator: () => 0 });
+		backend.start();
+		started.push({ backend, surface });
+		settle(surface.main()[0]!);
+		backend.renderNow();
+		expect(vt.screen()).toEqual(["a6", "a7", "p0", "p1", "p2", "dock"]);
+
+		// Held (a turn runs): the panel's rows stay blank over the dock.
+		panel.set([]);
+		backend.renderNow();
+		expect(vt.screen()).toEqual(["a6", "a7", "", "", "", "dock"]);
+		// Released: the dock rises under the transcript, the rows it left blank below it.
+		hold.set(false);
+		backend.renderNow();
+		expect(vt.screen()).toEqual(["a6", "a7", "dock", "", "", ""]);
+		// Growing back takes those rows first: the transcript does not scroll.
+		panel.set(lines("p", 2));
+		backend.renderNow();
+		expect(vt.screen()).toEqual(["a6", "a7", "p0", "p1", "dock", ""]);
+		expect(vt.transcript()).toEqual([...lines("a", 8), "p0", "p1", "dock"]);
 	});
 
 	it("keeps the dock at the bottom once the viewport filled the screen", () => {

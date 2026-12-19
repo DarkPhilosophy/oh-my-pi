@@ -20,7 +20,7 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspPickerLevel, TspPickerScope } from "@oh-my-pi/pi-wire";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import { connectedProviderName } from "../../../modes/view-model/chrome/format";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { ScopedModelItem } from "../../../modes/view-model/overlays/model-hub";
 import {
 	buildSessionModelScope,
@@ -147,7 +147,7 @@ export async function prewarmModelPicker(prewarm: ModelPickerPrewarm): Promise<v
 	let scope: SessionModelScope | undefined;
 	await runSlicedWork(
 		untilAborted(
-			(function*() {
+			(function* () {
 				scope = yield* sessionModelScopeWork(source, registry, prewarm.scopedModels);
 			})(),
 			signal,
@@ -247,7 +247,7 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 			.sort((a, b) => a.localeCompare(b))
 			.map(provider => ({
 				id: `${PROVIDER_SCOPE}${provider}`,
-				label: connectedProviderName(provider),
+				label: providerDisplayName(provider),
 				mark: providerMark(provider),
 				count: counts.get(provider),
 			}));
@@ -499,10 +499,10 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 					: { text: roleMode() ? QUICK_ROLE_HINT : STATUS_HINT, tone: "muted" },
 			...(shown
 				? {
-					thinking: shown.disabled
-						? ("frozen" as const)
-						: { label: STEP_LABELS[shown.value] ?? shown.value, color: levelColor(theme, shown.value) },
-				}
+						thinking: shown.disabled
+							? ("frozen" as const)
+							: { label: STEP_LABELS[shown.value] ?? shown.value, color: levelColor(theme, shown.value) },
+					}
 				: {}),
 			footer: footer(),
 		};
@@ -543,12 +543,12 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 			actions={() =>
 				taskKey !== undefined && mode() !== "role"
 					? [
-						pickerAction("task", "Task / Main", taskKey.split("+"), {
-							on: mode() === "task",
-							head: true,
-							icon: "users",
-						}),
-					]
+							pickerAction("task", "Task / Main", taskKey.split("+"), {
+								on: mode() === "task",
+								head: true,
+								icon: "users",
+							}),
+						]
 					: []
 			}
 			term={term}

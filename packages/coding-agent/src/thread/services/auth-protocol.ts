@@ -418,8 +418,8 @@ export type WorkerFetch = (request: WireFetchRequest) => Promise<WireFetchRespon
 export type WireMirrorChange =
 	| Exclude<ModelRegistryMirrorChange, { kind: "register" }>
 	| (Omit<Extract<ModelRegistryMirrorChange, { kind: "register" }>, "config"> & {
-		readonly config: WireProviderConfig;
-	});
+			readonly config: WireProviderConfig;
+	  });
 
 /** A `ModelRegistryMirrorBatch` on the wire. */
 export interface WireMirrorBatch extends Omit<ModelRegistryMirrorBatch, "changes"> {
@@ -483,4 +483,6 @@ export type SlowModeLaneProtocol = {
 		[failure: AnthropicSlowModeFailure, options: WireSlowModeHookOptions],
 		AnthropicSlowModeRetry | undefined
 	>;
+	/** Returns a sync unsubscribe (`rpcSync`). */
+	onStatusChange: RpcMethod<[listener: () => void], () => void>;
 };

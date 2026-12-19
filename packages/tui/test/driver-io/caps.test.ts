@@ -14,7 +14,6 @@ import {
 	synchronizedOutputDefault,
 	synchronizedOutputOverride,
 } from "../../src/driver/caps/env";
-import { detectTerminal } from "../../src/driver/caps/detect";
 import {
 	detectTerminalId,
 	emojiSupportFor,
@@ -23,7 +22,6 @@ import {
 	type TerminalId,
 } from "../../src/driver/caps/identity";
 import { kittyPlaceholdersSupported } from "../../src/driver/images/kitty";
-import { classifyMultiplexer, hasMultiplexerSession, insideMultiplexer } from "../../src/driver/mux/detect";
 import {
 	tmuxAllowsPassthrough,
 	tmuxClientNamesFromReport,
@@ -131,29 +129,33 @@ describe("terminal identity", () => {
 
 	it("uses the attached tmux client's identity when the pane says tmux", () => {
 		const env = { TMUX: "/tmp/t,1,0", TERM_PROGRAM: "tmux", COLORTERM: "truecolor" };
-		expect(detectTerminalId(env, ["WezTerm", "tmux-256color"])).toBe("wezterm");
-		expect(detectTerminalId(env, tmuxClientNamesFromReport("tmux 3.4\txterm-kitty"))).toBe("kitty");
-		expect(detectTerminalId(env, tmuxClientNamesFromReport("tmux 3.4\txterm-rex"))).toBe("rex");
-		expect(detectTerminalId(env, [])).toBe("trueColor");
+		const id = (tmuxClientNames: readonly string[]) => detectTerminalId(env, { tmuxClientNames });
+		expect(id(["WezTerm", "tmux-256color"])).toBe("wezterm");
+		expect(id(tmuxClientNamesFromReport("tmux 3.4\txterm-kitty"))).toBe("kitty");
+		expect(id(tmuxClientNamesFromReport("tmux 3.4\txterm-rex"))).toBe("rex");
+		expect(id([])).toBe("trueColor");
 	});
 
-	it.skipIf(process.platform === "win32")("keeps the real tmux client profile when the reply takes over 500 ms", async () => {
-		await using temp = await TempDir.create("tui-tmux-client-");
-		const exe = temp.join("tmux");
-		await Bun.write(
-			exe,
-			`#!${process.execPath}\nif (Bun.argv[2] === "display-message") {\n` +
-			`await Bun.sleep(600);\nconsole.log("WezTerm 2026\\ttmux-256color");\n} else console.log("on");\n`,
-		);
-		await fs.chmod(exe, 0o700);
-		const result = detectTerminal(
-			{ PATH: temp.path(), TMUX: "fake,0,0", TERM_PROGRAM: "tmux", TERM: "tmux-256color" },
-			{ platform: process.platform },
-		);
-		expect(result.identity).toMatchObject({ id: "wezterm", notify: "osc9" });
-		// Passthrough alone is insufficient: this client lacks pane-anchored Kitty placeholders.
-		expect(result.capabilities.images).toBeNull();
-	});
+	it.skipIf(process.platform === "win32")(
+		"keeps the real tmux client profile when the reply takes over 500 ms",
+		async () => {
+			await using temp = await TempDir.create("tui-tmux-client-");
+			const exe = temp.join("tmux");
+			await Bun.write(
+				exe,
+				`#!${process.execPath}\nif (Bun.argv[2] === "display-message") {\n` +
+					`await Bun.sleep(600);\nconsole.log("WezTerm 2026\\ttmux-256color");\n} else console.log("on");\n`,
+			);
+			await fs.chmod(exe, 0o700);
+			const result = detectTerminal(
+				{ PATH: temp.path(), TMUX: "fake,0,0", TERM_PROGRAM: "tmux", TERM: "tmux-256color" },
+				{ platform: process.platform },
+			);
+			expect(result.identity).toMatchObject({ id: "wezterm", notify: "osc9" });
+			// Passthrough alone is insufficient: this client lacks pane-anchored Kitty placeholders.
+			expect(result.capabilities.images).toBeNull();
+		},
+	);
 
 	it("matches Paradev's two-cell xterm.js jamo width even though Paradev drops TERM_PROGRAM", () => {
 		const paradev = { TERM: "xterm-256color", COLORTERM: "truecolor", SUPERSET_TERMINAL_ID: "term-1" };

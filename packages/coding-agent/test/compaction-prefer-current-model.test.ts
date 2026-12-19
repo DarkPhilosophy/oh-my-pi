@@ -15,6 +15,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgRetryBaseDelayMs, cfgRetryEnabled, cfgRetryMaxRetries } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { completeSimpleSideStream } from "./helpers/complete-simple-side-stream";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { getTestModel } from "./helpers/model-fixtures";
 import { assistantMsg, userMsg } from "./utilities";
@@ -59,6 +60,8 @@ async function createSession(
 		sessionManager: SessionManager.inMemory(),
 		settings,
 		modelRegistry,
+		// Compaction requests go through the session's side transport; recovery tests stub `completeSimple`.
+		sideStreamFn: completeSimpleSideStream,
 	});
 	session = created;
 	created.subscribe(() => {});
@@ -185,12 +188,23 @@ describe("compaction prefers the current session model over modelRoles.default",
 		const current = bundled("anthropic", "claude-sonnet-4-5");
 		const primary = bundled("opencode-go", "deepseek-v4.1-flash");
 		const fallback = bundled("openai", "gpt-5");
-		await createSession(current, makeSettings({
-			"retry.fallbackChains": { compaction: [key(fallback)] },
-			"retry.fallbackOn": "usage-limit",
-		}, { compaction: primary }), { anthropic: "test", "opencode-go": "test", openai: "test" });
+		await createSession(
+			current,
+			makeSettings(
+				{
+					"retry.fallbackChains": { compaction: [key(fallback)] },
+					"retry.fallbackOn": "usage-limit",
+				},
+				{ compaction: primary },
+			),
+			{ anthropic: "test", "opencode-go": "test", openai: "test" },
+		);
 		const { attempts } = stubCompact(model =>
-			key(model) === key(fallback) ? "summary from fallback" : new AIError.ProviderHttpError("summary rejected", status, { code: admitted ? "insufficient_quota" : undefined }),
+			key(model) === key(fallback)
+				? "summary from fallback"
+				: new AIError.ProviderHttpError("summary rejected", status, {
+						code: admitted ? "insufficient_quota" : undefined,
+					}),
 		);
 		const pass = session!.compact(undefined, { mode: "soft" });
 		if (admitted) expect((await pass).summary).toBe("summary from fallback");

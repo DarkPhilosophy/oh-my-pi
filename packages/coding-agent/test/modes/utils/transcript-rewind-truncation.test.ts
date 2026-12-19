@@ -104,7 +104,7 @@ describe("UiHelpers.truncateTranscriptFromMessage", () => {
 		await Promise.resolve(); // Let the replayed assistant blocks finish settling before retirement.
 		const term = createTestTerminal(() => ({ main: transcript.nodes }), { columns: 60, rows: 8 });
 		const replayHistory = vi.fn();
-		transcript.attach({ retired: node => term.backend.retired(node), replayHistory, redescribe: () => { } });
+		transcript.attach({ retired: node => term.backend.retired(node), replayHistory, redescribe: () => {} });
 		try {
 			expect(
 				term
@@ -120,5 +120,26 @@ describe("UiHelpers.truncateTranscriptFromMessage", () => {
 			transcript.attach(undefined);
 			term.dispose();
 		}
+	});
+});
+
+describe("UiHelpers.keepTranscriptPrefix", () => {
+	it("drops only the history a fork left out, and keeps a fork of all of it as shown", () => {
+		const cut = createHarness();
+		const { user1, assistant1, user2, assistant2 } = cut.messages;
+		expect(cut.helpers.keepTranscriptPrefix([user1, assistant1, user2, assistant2])).toBe(true);
+		expect(cut.ctx.shell.transcript.blocks()).toHaveLength(2);
+		expect(cut.ctx.lastAssistantUsage?.input).toBe(42);
+
+		const whole = createHarness();
+		expect(whole.helpers.keepTranscriptPrefix([whole.messages.user1, whole.messages.assistant1])).toBe(true);
+		expect(whole.ctx.shell.transcript.blocks()).toHaveLength(4);
+	});
+
+	it("replays when the forked history is not a prefix of the one shown", () => {
+		const { helpers, messages, ctx } = createHarness();
+		expect(helpers.keepTranscriptPrefix([messages.user1, messages.user2, messages.assistant2])).toBe(false);
+		expect(helpers.keepTranscriptPrefix([messages.user1])).toBe(false);
+		expect(ctx.shell.transcript.blocks()).toHaveLength(4);
 	});
 });

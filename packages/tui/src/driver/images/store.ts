@@ -13,14 +13,21 @@
  *    painting computation reruns or is disposed);
  * 2. `settle()`; when it returns true the budget demoted or restored images:
  *    paint again (only the affected blocks recompute) and settle again;
- * 3. write `takeSequences()`, then the rows.
+ * 3. write `takeSequences(screen, rows)`, then the rows.
  *
  * Kitty specifics: kitty draws PNG only, so other formats are converted
  * off the JavaScript thread first (their rows stay reserved meanwhile).
+ * When the terminal reads our files (`kittyFiles`) and blob files are
+ * installed (`setBlobFiles`), each PNG is sent as the path of a file holding
+ * it (`t=f`, a few hundred bytes instead of the data); its rows stay reserved
+ * until that file is found or written. An upload whose file went missing or
+ * changed size, or whose path does not fit one command, sends the data.
  * kitty and Ghostty keep one image store per screen and start the
  * alternate screen's empty on every switch, so transmits are tracked per
- * screen; an erase of the main screen frees every image without a
- * placement, so a display reset transmits everything again after it.
+ * screen and sent only with a write whose rows draw the image (a resize
+ * borrow showing none of them sends none); an erase of the main screen
+ * frees every image without a placement, so a display reset transmits each
+ * again with the first rows that draw it.
  *
  * Budget: each screen draws at most `budget` images, the most recently
  * added ones. Older references keep their rows as text fallback. Inactive
@@ -28,9 +35,12 @@
  * is freed oldest first when space is needed.
  * iTerm2 images stay in the text grid and are not budgeted.
  */
+import * as fs from "node:fs";
 import { encodeSixel, encodeSixelAsync } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { Screen, TerminalCapabilities } from "../contract";
+import type { ImageSequences } from "../output/writer";
+import { type BlobFiles, blobFiles, blobId, getBlob } from "../../native/blobs";
 import { type Accessor, batch, getOwner, nextRetainedOrder, onCleanup, type Signal, signal } from "../../reactive";
 import { truncate, visibleWidth } from "../../text/width";
 import { anchoredRows, PENDING_SIXEL_ROW, RESERVED_ROW, reservedRows } from "./anchor";
@@ -44,7 +54,9 @@ import {
 	kittyPlacementRows,
 	kittyPlaceholderRows,
 	kittyPlaceholdersFit,
+	kittyReferences,
 	kittyTransmit,
+	kittyTransmitFile,
 	kittyVirtualPlace,
 } from "./kitty";
 import { ensureSixelRasterWidth, type SixelEncoder, sixelBackground } from "./sixel";
@@ -58,6 +70,8 @@ export interface ImageSource {
 	readonly key: string;
 	/** The file, base64. */
 	readonly data: string;
+	/** The blob id (`registerBlob`) of `data`'s bytes, when registered: they are read from the registry, not decoded. */
+	readonly blob?: string;
 	/** `image/png`, `image/jpeg`, `image/gif`, `image/webp`. Kitty draws PNG only. */
 	readonly mime: string;
 	/** Intrinsic size. */
@@ -112,6 +126,10 @@ export interface TerminalImagesOptions {
 	 * (Ghostty drops graphics commands sent right after it starts). Read reactively. Default: always.
 	 */
 	readonly kittyReady?: Accessor<boolean>;
+	/** The terminal reads kitty images from our files (`t=f`, see `kittyFilesProbeable`); read reactively. Default off. */
+	readonly kittyFiles?: Accessor<boolean>;
+	/** Where image files come from. Default: the installed ones (`setBlobFiles`). */
+	readonly files?: BlobFiles;
 	/**
 	 * Rows of the screen, read reactively. SIXEL and iTerm2 images are fitted within them: they are
 	 * drawn from their first row, which must still be on screen (see `anchor.ts`). Default: unbounded.
@@ -134,6 +152,15 @@ interface ScreenUse {
 	readonly live: Signal<boolean>;
 }
 
+/** A file holding an image's PNG, and that PNG's size in bytes. */
+interface KittyFile {
+	readonly path: string;
+	readonly size: number;
+}
+
+/** Largest file Ghostty loads. */
+const KITTY_FILE_MAX_BYTES = 400 * 1024 * 1024;
+
 interface Entry {
 	readonly key: string;
 	readonly id: number;
@@ -143,6 +170,8 @@ interface Entry {
 	readonly slots: Map<string, number>;
 	/** Kitty: the PNG conversion of a non-PNG source (undefined while running, null when it failed). */
 	png: Signal<string | null | undefined> | undefined;
+	/** Kitty: the file holding the PNG (undefined while it is found or written, null when there is none). */
+	file: Signal<KittyFile | null | undefined> | undefined;
 	/** SIXEL encodes by `WxH@background`, oldest first. */
 	readonly sixel: Map<string, SixelResult>;
 }
@@ -171,6 +200,8 @@ export class TerminalImages {
 	#queued: Record<Screen, string> = { main: "", alternate: "" };
 	readonly #convertPng: PngConverter;
 	readonly #kittyReady: Accessor<boolean>;
+	readonly #kittyFiles: Accessor<boolean>;
+	readonly #files: BlobFiles | undefined;
 	readonly #screenRows: Accessor<number>;
 	readonly #encoding = new Set<Promise<unknown>>();
 	readonly #historyFlush = signal(false);
@@ -183,6 +214,8 @@ export class TerminalImages {
 		this.#encodeSixel = options.encodeSixel ?? encodeSixelAsync;
 		this.#convertPng = options.convertPng ?? bunPng;
 		this.#kittyReady = options.kittyReady ?? (() => true);
+		this.#kittyFiles = options.kittyFiles ?? (() => false);
+		this.#files = options.files;
 		this.#screenRows = options.screenRows ?? (() => Number.POSITIVE_INFINITY);
 		this.#budget = options.budget ?? DEFAULT_IMAGE_BUDGET;
 		// A random base keeps two programs sharing one terminal (tmux panes) off each other's ids.
@@ -252,7 +285,7 @@ export class TerminalImages {
 			case "kitty": {
 				const data = this.#kittyData(entry);
 				if (data === null) return fallback();
-				if (data === undefined || !this.#kittyReady()) {
+				if (data === undefined || this.#kittyFile(entry, data) === undefined || !this.#kittyReady()) {
 					return {
 						rows: underlay?.(box.columns, box.rows) ?? reservedRows(box.rows),
 						columns: box.columns,
@@ -328,49 +361,56 @@ export class TerminalImages {
 	}
 
 	/**
-	 * Escape sequences to write before the frame's rows: deletes of freed
-	 * images, then (kitty) the data of drawn images the terminal does not
-	 * hold yet and the virtual placements their placeholders need. Each
-	 * transmit happens once per image until it is freed.
+	 * Escape sequences for a write that draws `rows` on `screen`: deletes of
+	 * freed images, then (kitty) the data of the images those rows draw that
+	 * the screen does not hold yet, and the virtual placements their
+	 * placeholder cells name. Images referenced elsewhere (scrollback, blocks
+	 * off screen) wait for a write that draws them. Each transmit happens once
+	 * per image and screen until it is freed.
 	 */
-	takeSequences(screen: Screen = "main", drawnOn: Screen = screen): string {
-		let additions = "";
+	takeSequences(screen: Screen, rows: readonly string[], drawnOn: Screen = screen): ImageSequences {
+		const deletes = this.#queued[screen];
+		this.#queued[screen] = "";
+		let uploads = "";
+		let commands = "";
 		const caps = this.#capabilities();
 		if (caps.images === "kitty" && this.#kittyReady()) {
 			const multiplexer = caps.multiplexer;
-			const placeholders = this.#placeholders();
 			const resident = this.#resident[screen];
-			const ordered = this.#ordered(drawnOn);
-			for (const entry of ordered) {
-				const use = entry.uses[drawnOn]!;
-				if (use.refs === 0 || !use.live.peek()) continue;
-				const data = this.#kittyData(entry, false);
-				if (!data) continue;
-				let virtual = resident.get(entry);
-				if (!virtual) {
-					additions += kittyTransmit(data, entry.id, multiplexer);
-					virtual = new Set();
-					resident.set(entry, virtual);
-				}
-				if (!placeholders) continue;
-				for (const [box, slot] of entry.slots) {
-					if (virtual.has(slot)) continue;
-					const [columns, rows] = box.split("x").map(Number) as [number, number];
-					if (!kittyPlaceholdersFit(columns, rows)) continue;
-					additions += kittyVirtualPlace({ id: entry.id, placement: slot + 1, columns, rows }, multiplexer);
-					virtual.add(slot);
+			const drawn = kittyReferences(rows);
+			if (drawn.size > 0) {
+				for (const entry of this.#ordered(drawnOn)) {
+					const placements = drawn.get(entry.id);
+					const use = entry.uses[drawnOn]!;
+					if (!placements || use.refs === 0 || !use.live.peek()) continue;
+					const data = this.#kittyData(entry, false);
+					if (!data) continue;
+					let virtual = resident.get(entry);
+					if (!virtual) {
+						uploads += this.#transmit(entry, data, multiplexer);
+						virtual = new Set();
+						resident.set(entry, virtual);
+					}
+					for (const [box, slot] of entry.slots) {
+						if (virtual.has(slot) || !placements.has(slot + 1)) continue;
+						const [columns, rows] = box.split("x").map(Number) as [number, number];
+						if (!kittyPlaceholdersFit(columns, rows)) continue;
+						commands += kittyVirtualPlace({ id: entry.id, placement: slot + 1, columns, rows }, multiplexer);
+						virtual.add(slot);
+					}
 				}
 			}
 			this.#trimResidents(screen, drawnOn, multiplexer);
+			commands += this.#queued[screen];
+			this.#queued[screen] = "";
 		}
-		const out = this.#queued[screen] + additions;
-		this.#queued[screen] = "";
 		for (const [key, entry] of this.#entries) {
 			const { main, alternate } = entry.uses;
 			if (!main?.refs && !alternate?.refs && !this.#resident.main.has(entry) && !this.#resident.alternate.has(entry))
 				this.#entries.delete(key);
 		}
-		return out;
+		// A delete may name an id transmitted again here (same key, new pixels): keep it first.
+		return deletes ? { uploads: "", commands: deletes + uploads + commands } : { uploads, commands };
 	}
 
 	/** The alternate screen was entered: kitty and Ghostty start it with an empty store. */
@@ -427,13 +467,13 @@ export class TerminalImages {
 		return out;
 	}
 
-	/** Resolves once every SIXEL encode started so far has finished. */
+	/** Resolves once every SIXEL encode, PNG conversion and image file lookup started so far has finished. */
 	async whenEncoded(): Promise<void> {
 		while (this.#encoding.size > 0) await Promise.allSettled(this.#encoding);
 	}
 
 	/**
-	 * Whether a kitty PNG conversion or SIXEL encode is running, so rows painted now may show an
+	 * Whether a kitty PNG conversion or file lookup, or a SIXEL encode, is running, so rows painted now may show an
 	 * image pending (reactive). The terminal backend keeps settled blocks out of history meanwhile:
 	 * rows written there are never painted again.
 	 */
@@ -461,6 +501,7 @@ export class TerminalImages {
 				source,
 				slots: new Map(),
 				png: undefined,
+				file: undefined,
 				sixel: new Map(),
 			};
 			this.#entries.set(source.key, entry);
@@ -471,6 +512,7 @@ export class TerminalImages {
 			this.#free(entry, "alternate", multiplexer);
 			entry.sixel.clear();
 			entry.png = undefined;
+			entry.file = undefined;
 		}
 		entry.source = source;
 		const use = (entry.uses[screen] ??= {
@@ -586,6 +628,54 @@ export class TerminalImages {
 				const right = b.uses[screen]!;
 				return Number(left.overlayRefs > 0) - Number(right.overlayRefs > 0) || left.order - right.order;
 			});
+	}
+
+	/**
+	 * The file kitty reads `entry`'s PNG (`data`, base64) from: null when file transfer is off or
+	 * no file can be had, undefined while one is found or written (a painter reruns once it is).
+	 */
+	#kittyFile(entry: Entry, data: string): KittyFile | null | undefined {
+		if (!this.#kittyFiles()) return null;
+		if (!entry.file) {
+			const files = this.#files ?? blobFiles();
+			if (!files) return null;
+			const result = signal<KittyFile | null | undefined>(undefined);
+			entry.file = result;
+			const source = entry.source;
+			// A PNG source is its own file (its blob's bytes when registered); a conversion is persisted as one.
+			const registered = source.mime === "image/png" && source.blob ? getBlob(source.blob) : undefined;
+			const bytes = registered?.bytes ?? Buffer.from(data, "base64");
+			if (bytes.byteLength > KITTY_FILE_MAX_BYTES) {
+				result.set(null);
+				return null;
+			}
+			const id = registered ? source.blob! : blobId(bytes);
+			const finding = files.file(id, bytes, "image/png").then(
+				path => result.set(path === null ? null : { path, size: bytes.byteLength }),
+				(error: unknown) => {
+					logger.warn("pi-tui: image file unavailable; sending its data", {
+						key: entry.key,
+						error: String(error),
+					});
+					result.set(null);
+				},
+			);
+			this.#track(finding);
+		}
+		return entry.file();
+	}
+
+	/** The upload of `entry` (PNG `data`): its file when it still holds that PNG, else the data. */
+	#transmit(entry: Entry, data: string, multiplexer: TerminalCapabilities["multiplexer"]): string {
+		const file = this.#kittyFiles() ? entry.file?.peek() : undefined;
+		if (file) {
+			const stat = fs.statSync(file.path, { throwIfNoEntry: false });
+			const sent =
+				stat?.isFile() && stat.size === file.size ? kittyTransmitFile(file.path, entry.id, multiplexer) : null;
+			if (sent !== null) return sent;
+			logger.debug("pi-tui: image file changed or too long a path; sending its data", { path: file.path });
+		}
+		return kittyTransmit(data, entry.id, multiplexer);
 	}
 
 	/** Free the oldest Kitty images not drawn on this screen until the budget fits. */

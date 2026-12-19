@@ -3,11 +3,11 @@
  * Messages queued while the agent works (`pendingMessages` slot): steering
  * messages (Enter) and those waiting for the turn to yield (Ctrl+Q).
  *
- * - Natively (role `omp.queue`): a stack of pills, one per message, with a
- *   `send` or `clock` icon (role `omp.queue.icon.<kind>`), wrapped message
- *   text, the total (`2 queued`) in the first pill when several wait, and an Edit control
- *   (`omp.queue.edit`) whose click sends `queue.edit` — answered like the
- *   dequeue key (the messages go back into the editor).
+ * - Natively (role `omp.queue`): a stack of pills, one per message: a `send`
+ *   icon for a steering message or a `clock` icon for one waiting for the
+ *   yield (role `omp.queue.icon.<kind>`) and the wrapped message text; the
+ *   first pill also holds the Edit control (`omp.queue.edit`), whose click
+ *   sends `queue.edit` — answered like the dequeue key.
  * - In a text terminal (`src/ui/styles/dock/queue.ts`): boxed steering and
  *   follow-up previews with counted collapse and a shared footer hint.
  */
@@ -56,35 +56,30 @@ export function QueuedMessages(props: { readonly model: QueueModel }): JSXNode {
 	const model = props.model;
 	// Both backends display the same safe lines. Keep the queue's original payload for recall.
 	const visibleGroups = computed(() =>
-		model
-			.groups()
-			.flatMap(({ kind, messages }) =>
-				messages.length
-					? [
+		model.groups().flatMap(({ kind, messages }) =>
+			messages.length
+				? [
 						{
 							kind,
 							messages,
 						},
 					]
-					: [],
-			),
+				: [],
+		),
 	);
 	return () => {
 		const groups = visibleGroups();
 		if (groups.length === 0) return undefined;
 		const lines = { singleLine: true };
 		const key = model.dequeueKey();
-		const count = groups.reduce((sum, group) => sum + group.messages.length, 0);
 		const title = `Edit  ${formatTooltipKey(key)}`;
 		const preview = model.preview();
-		let first = true;
 		const pills: JSXNode[] = [];
 		for (const group of groups) {
 			const label = QUEUE_LABEL[group.kind];
 			group.messages.forEach((message, index) => {
 				const spans = richTextToSpans(message, lines);
-				const lead = first && count > 1;
-				first = false;
+				const first = pills.length === 0;
 				pills.push(
 					<row key={`${label}/${index}`} role="omp.queue.item" align="center" gap="sm" title={label}>
 						<icon
@@ -100,25 +95,19 @@ export function QueuedMessages(props: { readonly model: QueueModel }): JSXNode {
 							wrap="word"
 							grow={1}
 						/>
-						{lead && (
-							<badge
-								key="count"
-								text={`${count} queued`}
-								title={`${count} messages queued`}
-								role="omp.queue.count"
-							/>
+						{first && (
+							<row
+								key="edit"
+								role="omp.queue.edit"
+								gap="xs"
+								align="center"
+								title={title}
+								actions={{ click: "queue.edit" }}
+							>
+								<kbd keys={kbdKeys(key)} />
+								<text text="Edit" />
+							</row>
 						)}
-						<row
-							key="edit"
-							role="omp.queue.edit"
-							gap="xs"
-							align="center"
-							title={title}
-							actions={{ click: "queue.edit" }}
-						>
-							<kbd keys={kbdKeys(key)} />
-							<text text="Edit" />
-						</row>
 					</row>,
 				);
 			});

@@ -117,7 +117,7 @@ export function bubbleRows(cx: PaintContext, prompt: UiNode, width: number): str
  * `text` with each magic keyword letter in its gradient color, swept on the terminal clock (still
  * under reduced motion). The clock is read only when a keyword glows, so other bubbles never tick.
  */
-function glowKeywords(
+export function glowKeywords(
 	cx: PaintContext,
 	text: string,
 	keywords: readonly GlowingKeyword[],
@@ -180,14 +180,14 @@ function paintUser(node: UiNode, cx: PaintContext): Block {
 	for (const image of strip ? strip.children() : []) rows.push("", ...cx.paint(image, cx.width).rows);
 	return term.zones
 		? {
-			rows,
-			historyMark: {
-				key: term.zoneKey ?? node,
-				row: firstContentRow(rows),
-				before: ZONE_START,
-				after: ZONE_CLOSE,
-			},
-		}
+				rows,
+				historyMark: {
+					key: term.zoneKey ?? node,
+					row: firstContentRow(rows),
+					before: ZONE_START,
+					after: ZONE_CLOSE,
+				},
+			}
 		: { rows };
 }
 

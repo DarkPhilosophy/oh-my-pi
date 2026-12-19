@@ -18,7 +18,8 @@ import { setJamoWidth } from "../text/width";
 import { resolveJamoWidth } from "./caps/identity";
 import { isWsl } from "./caps/env";
 import type { FramePlan, InputEvent, ReplayListener, TerminalCapabilities, TerminalDriver } from "./contract";
-import { kittyPlaceholdersSupported, TerminalImages } from "./images";
+import { blobFiles, blobId } from "../native/blobs";
+import { KITTY_PROBE_PNG, kittyFilesProbeable, kittyPlaceholdersSupported, TerminalImages } from "./images";
 import type { CursorShape, MouseTracking, TerminalIdentity, TerminalInput, TerminalPort } from "./io";
 import { isHerdrDesktopTerminal } from "./mux/detect";
 import {
@@ -189,14 +190,34 @@ export function createTerminalDriver(
 
 	const kittyReady = signal(true);
 	let cancelKittyHold: (() => void) | undefined;
+	const kittyFiles = signal(false);
 	const screenRows = signal(terminal.rows);
 	const images = new TerminalImages({
 		capabilities,
 		placeholders: () => kittyPlaceholdersSupported(terminal.identity.id, env, capabilities().images === "kitty"),
 		budget: options.imageBudget,
 		kittyReady,
+		kittyFiles,
 		screenRows,
 	});
+	/**
+	 * Whether the terminal loads kitty images from our files: asked, once `hold` is over (Ghostty
+	 * drops graphics commands right after it starts), naming a 1×1 PNG the installed blob files hold.
+	 */
+	const probeKittyFiles = async (hold: Promise<void> | undefined): Promise<boolean> => {
+		const files = blobFiles();
+		const terminalSide = { images: terminal.capabilities.images, ssh: terminal.identity.ssh };
+		if (!files || !terminal.queryKittyFile || !kittyFilesProbeable(env, terminalSide)) return false;
+		let path: string | null;
+		try {
+			path = await files.file(blobId(KITTY_PROBE_PNG), KITTY_PROBE_PNG, "image/png");
+		} catch (error) {
+			logger.debug("pi-tui: no kitty file probe", { error: String(error) });
+			return false;
+		}
+		if (hold) await hold;
+		return path !== null && running && terminal.queryKittyFile(path);
+	};
 	const tmux = (): boolean => terminal.identity.multiplexer === "tmux";
 	const disconnectListeners = new Set<(reason: string) => void>();
 	let dead = false;
@@ -232,22 +253,29 @@ export function createTerminalDriver(
 	};
 	// A reader that stopped consuming for good never throws: only the backlog tells.
 	const watchdog = new StallWatchdog();
+	// Backpressure keeps the queue far below `watchdog.armBytes`: while Tern frames wait on a
+	// drain, zero forward progress still declares the terminal stalled.
+	const nativeWatchdog = new StallWatchdog(0, 0, watchdog.stallMs);
+	let nativeWaiters = 0;
 	let stallPoll: ReturnType<typeof setInterval> | undefined;
 	const stopStallPoll = (): void => {
 		clearInterval(stallPoll);
 		stallPoll = undefined;
 		watchdog.reset();
+		nativeWatchdog.reset();
 	};
 	const sampleStall = (pending: number): void => {
 		if (dead) return;
-		if (watchdog.sample(pending, performance.now())) {
+		const now = performance.now();
+		if (watchdog.sample(pending, now) || (nativeWaiters > 0 && nativeWatchdog.sample(pending, now))) {
 			disconnected("output stalled");
 			return;
 		}
-		if (watchdog.armed && !stallPoll) {
+		const armed = watchdog.armed || nativeWatchdog.armed;
+		if (armed && !stallPoll) {
 			stallPoll = setInterval(() => sampleStall(stream!.pending()), STALL_POLL_MS);
 			stallPoll.unref?.();
-		} else if (!watchdog.armed && stallPoll) {
+		} else if (!armed && stallPoll) {
 			stopStallPoll();
 		}
 	};
@@ -255,26 +283,44 @@ export function createTerminalDriver(
 	let deferred: object | undefined;
 	let restoredNow = false;
 	let pendingNativeClose = "";
-	const backlogged = (limit: number): boolean => {
+	/** Native (Tern) waiters arm the zero-progress stall watchdog; frame presents do not. */
+	const deferOutput = (resume: () => void, native: boolean, limit = BACKLOG_DEFER_BYTES): boolean => {
 		if (!stream) return false;
 		const pending = stream.pending();
 		sampleStall(pending);
 		// ConPTY can resize while an async write is in flight. Don't queue more frames against
 		// the submitted grid; redraw at the current geometry once the outstanding bytes drain.
 		if (pending === 0 || (!hostOwnsGrid() && pending <= limit)) return false;
-		if (!deferred) {
-			const registration = {};
-			deferred = registration;
-			stream.onDrain(() => {
+		// A stream without fd backpressure can report itself drained synchronously.
+		let waiting = false;
+		let drained = false;
+		if (native) nativeWaiters++;
+		stream.onDrain(() => {
+			drained = true;
+			if (native && --nativeWaiters === 0) {
+				nativeWatchdog.reset();
+				if (!watchdog.armed && stallPoll) stopStallPoll();
+			}
+			if (waiting) resume();
+		});
+		waiting = true;
+		if (native && !drained) sampleStall(pending);
+		return !drained;
+	};
+	/** Skips frames until the backlog drains, then repaints; a writer stop drops the wait, so a stale drain never repaints. */
+	const deferFrames = (limit: number): boolean => {
+		const registration = {};
+		const waiting = deferOutput(
+			() => {
 				if (deferred !== registration) return;
 				deferred = undefined;
 				emitResize();
-			});
-			// The stream may have drained while the listener was being registered.
-			return deferred === registration || stream.pending() > (hostOwnsGrid() ? 0 : limit);
-		}
-		// A stream without fd backpressure can report itself drained synchronously.
-		return true;
+			},
+			false,
+			limit,
+		);
+		if (waiting) deferred = registration;
+		return waiting;
 	};
 
 	const emitResize = (): void => {
@@ -377,6 +423,42 @@ export function createTerminalDriver(
 			}
 		}
 	};
+	// Bound the output wait independently of the input fence: a slow but moving queue
+	// may take longer to deliver the query than the terminal has to answer it.
+	const flushForHandoff = async (): Promise<void> => {
+		let flushed = false;
+		const pending = sink.flush().then(() => {
+			flushed = true;
+			pendingNativeClose = "";
+			writer.clearPendingRestore();
+		});
+		if (stream) {
+			let lastPending = stream.pending();
+			let lastProgressAt = performance.now();
+			while (!flushed && !restoredNow) {
+				await waitBounded(200, pending);
+				if (flushed || restoredNow) break;
+				const currentPending = stream.pending();
+				if (currentPending < lastPending) {
+					lastPending = currentPending;
+					lastProgressAt = performance.now();
+				} else if (performance.now() - lastProgressAt >= 3000) {
+					break;
+				}
+			}
+		} else {
+			await waitBounded(1000, pending);
+		}
+		if (flushed || restoredNow || !stream) return;
+		// Dropping the queue resolves its drain callbacks, which would forget the undelivered close.
+		const nativeClose = pendingNativeClose;
+		const outcome = stream.dropQueued ? stream.dropQueued() : stream.syncWrites?.("drop");
+		if (outcome === "dropped" || outcome === "in-flight") {
+			reemitPostStopRestore(outcome === "in-flight", nativeClose);
+		}
+		// A kept tail still drains asynchronously; give it the same bounded wait.
+		if (outcome !== undefined && stream.dropQueued) await waitBounded(250, sink.flush());
+	};
 	const handBack = async (emergency: boolean): Promise<void> => {
 		handingBack = true;
 		try {
@@ -384,54 +466,14 @@ export function createTerminalDriver(
 		} finally {
 			try {
 				if (terminal.drainInput) {
-					let flushed = false;
-					let flushPromise: Promise<void> | undefined;
-					const flush = (): Promise<void> => {
-						const pending = sink.flush();
-						flushPromise = pending;
-						void pending.then(
-							() => {
-								flushed = true;
-								pendingNativeClose = "";
-								writer.clearPendingRestore();
-							},
-							() => {},
-						);
-						return pending;
-					};
+					let flushing: Promise<void> | undefined;
 					try {
-						await terminal.drainInput(flush);
-						if (!flushed && !restoredNow) {
-							if (stream?.pending) {
-								let lastPending = stream.pending();
-								let lastProgressAt = performance.now();
-								while (!flushed && !restoredNow) {
-									await waitBounded(200, flushPromise);
-									if (flushed || restoredNow) break;
-									const currentPending = stream.pending();
-									if (currentPending < lastPending) {
-										lastPending = currentPending;
-										lastProgressAt = performance.now();
-									} else if (performance.now() - lastProgressAt >= 3000) {
-										break;
-									}
-								}
-							} else if (flushPromise) {
-								await waitBounded(1000, flushPromise);
-							}
-							if (!flushed && !restoredNow) {
-								// Dropping the queue resolves its drain callbacks, which would forget the undelivered close.
-								const nativeClose = pendingNativeClose;
-								const outcome = stream?.dropQueued ? stream.dropQueued() : stream?.syncWrites?.("drop");
-								if (outcome === "dropped" || outcome === "in-flight") {
-									reemitPostStopRestore(outcome === "in-flight", nativeClose);
-								}
-								// A kept tail still drains asynchronously; give it the same bounded wait.
-								if (outcome !== undefined && stream?.dropQueued) {
-									await waitBounded(250, sink.flush());
-								}
-							}
-						}
+						await terminal.drainInput(() => {
+							flushing = flushForHandoff();
+							return flushing;
+						});
+						// An interrupted drain can finish before the output wait.
+						if (!restoredNow) await flushing;
 					} finally {
 						release();
 					}
@@ -517,9 +559,12 @@ export function createTerminalDriver(
 			}
 			screenRows.set(terminal.rows);
 			writer.resize(terminal.columns, terminal.rows);
+			// The file probe overlaps the cursor probe (after the hold), and decides how the first frame sends images.
+			const filesProbe = probeKittyFiles(kittyHold);
 			const cursor = await terminal.queryCursor();
 			// Start the hold alongside the cursor probe, but don't let the first frame commit pending rows.
 			if (kittyHold) await kittyHold;
+			kittyFiles.set(await filesProbe);
 			if (running) {
 				const defer = !terminal.tspExpected && !terminal.capabilities.tsp && options.deferShellLine?.();
 				writer.start(cursor, defer);
@@ -552,10 +597,13 @@ export function createTerminalDriver(
 				}
 			}
 		},
+		deferOutput: resume => deferOutput(resume, true),
 		present: (frame: FramePlan) => {
 			if (!running) return undefined;
 			const live = frame.live && !writer.pendingClear && frame.history?.kind !== "replay";
-			if (!backlogged(live ? LIVE_BACKLOG_DEFER_BYTES : BACKLOG_DEFER_BYTES)) return writer.present(frame);
+			if (!deferred && !deferFrames(live ? LIVE_BACKLOG_DEFER_BYTES : BACKLOG_DEFER_BYTES)) {
+				return writer.present(frame);
+			}
 			// Skipped for the backlog; the last one is still written when the driver stops (a shutdown flush).
 			writer.hold(frame);
 			return undefined;

@@ -7,8 +7,7 @@
  * clicked, else whatever the run writes right now.
  */
 import type { PipeStreamInfo, PipeStreams } from "@oh-my-pi/pi-natives";
-import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
-import { formatBytes, sanitizeText, truncate } from "@oh-my-pi/pi-utils";
+import { flattenLine, formatBytes, sanitizeText, truncate } from "@oh-my-pi/pi-utils";
 import type { ShellTrace, ShellVizPresentation } from "@oh-my-pi/pi-wire";
 import { shortenEmbeddedPaths, shortenPath } from "../utils/render-utils";
 

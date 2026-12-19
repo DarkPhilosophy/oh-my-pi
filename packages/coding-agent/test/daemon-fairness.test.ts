@@ -19,6 +19,7 @@ import { DaemonServer } from "../src/session-daemon/server";
 import type { DaemonSessionRuntime, DaemonSessionSnapshot } from "../src/session-daemon/session-runtime";
 import type { AgentSessionEventListener } from "../src/session/agent-session";
 import { RemoteSessionHandle } from "../src/session/session-handle";
+import { NO_SESSION_FEATURES } from "../src/modes/rpc/session-features";
 
 // Generous ceilings: an unloaded local UDS round-trip is well under 5ms; the
 // regression this guards against is multi-second starvation.
@@ -98,6 +99,10 @@ async function startHarness(hooks?: {
 					isSettled: true,
 					goal: null,
 					todoPhases: [],
+
+					continueShortcuts: [],
+
+					...NO_SESSION_FEATURES,
 				},
 				cwd: sessionCwd,
 				entries: [],

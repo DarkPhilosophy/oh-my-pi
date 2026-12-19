@@ -10,6 +10,7 @@ import { resolveUsedFraction, type UsageLimit, type UsageReport } from "@oh-my-p
 import { signal, untrack } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { UsageLabelPlacement } from "../../../modes/view-model/overlays/usage-bar";
 import {
 	formatUnavailableAccountLabel,
@@ -22,7 +23,6 @@ import {
 	formatAccountQualifier,
 	usageIdentityKey,
 } from "../../../modes/view-model/overlays/usage-mask";
-import { formatProviderName } from "../../../modes/view-model/chrome/format";
 import { formatRemainingOnlyTotal, isUsedOnlyAbsoluteAmount } from "../../../slash-commands/helpers/usage-amounts";
 import {
 	bindExhaustedUsageWindows,
@@ -362,9 +362,8 @@ function buildProviderCards(
 	const cards: { card: ProviderCard; fullest: number }[] = [];
 	for (const section of sections) {
 		const { provider, reports: providerReports } = section;
-		const name = section.label
-			? `${formatProviderName(provider)} · ${mask.account(section.label)}`
-			: formatProviderName(provider);
+		const providerName = providerDisplayName(provider);
+		const name = section.label ? `${providerName} · ${mask.account(section.label)}` : providerName;
 		const qualifier = section.label && formatAccountQualifier(section.label, options.maskOrganizationNames);
 		const missing = section.missing.map(account => mask.account(formatUnavailableAccountLabel(account)));
 		const buckets = new Map<string, { label: string; limits: UsageLimit[] }>();

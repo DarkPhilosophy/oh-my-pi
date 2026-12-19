@@ -9,7 +9,7 @@
  * thinking level, review mode, sync backlog and tools; a card for the review
  * interval and the instructions). In the terminal the same node draws the
  * overlay's own frame (`styles/advisor-config/look.ts`): the roster beside
- * the highlighted entry's preview, then one screen per editor.
+ * the highlighted entry's page, whose fields are edited in place.
  *
  * All state lives here. Keys reach `onKey` (the screen's list, field or
  * editor); native page, picker and editor events arrive as UI events; the
@@ -28,7 +28,6 @@ import {
 	type UiEvent,
 	untrack,
 } from "@oh-my-pi/pi-tui";
-import { rowValue } from "@oh-my-pi/pi-tui/term/painters/prefs-model";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspPickerAction, TspPickerItem, TspPrefsProps, TspPrefsRow } from "@oh-my-pi/pi-wire";
 import {
@@ -50,9 +49,12 @@ import { sanitizeDisplayWarning, sanitizeDisplayWarnings } from "../../../utils/
 import {
 	ADVISOR_CONFIG_ROLE,
 	ADVISOR_POINTER_ACT,
+	type AdvisorFieldEditor,
 	type AdvisorListOption,
 	type AdvisorLookTerm,
 	type AdvisorModelRow,
+	type AdvisorModelsLook,
+	type AdvisorPageField,
 	type AdvisorPreviewLine,
 	type AdvisorScreenLook,
 } from "../../styles/advisor-config/look";
@@ -66,7 +68,6 @@ import {
 	describeSyncBacklogMode,
 	formatAdvisorTools,
 	formatCompactCount,
-	formatReviewCadence,
 	type ModelEntry,
 	modelCatalogue,
 	modelDetail,
@@ -82,7 +83,8 @@ import {
 	matchesSelectCancel,
 } from "../../../config/keybindings/matchers";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
-import { bindingGlyph, keyTitle, selectNavGlyphs } from "../../styles/panels/common";
+import { canonicalKeyId } from "../../../config/keybindings/key-id";
+import { bindingGlyph, keyGlyph, keyTitle, selectNavGlyphs } from "../../styles/panels/common";
 import { ActionButton } from "../panels/common";
 
 export interface AdvisorConfigOverlayProps {
@@ -132,12 +134,12 @@ type Screen =
 	| { readonly k: "name"; readonly index: number; readonly line: LineState }
 	| { readonly k: "model"; readonly index: number; readonly query: LineState; readonly selected: string | undefined }
 	| {
-		readonly k: "thinking";
-		readonly index: number;
-		readonly selector: string;
-		readonly efforts: readonly string[];
-		readonly cursor: number;
-	}
+			readonly k: "thinking";
+			readonly index: number;
+			readonly selector: string;
+			readonly efforts: readonly string[];
+			readonly cursor: number;
+	  }
 	| { readonly k: "review-mode"; readonly index: number; readonly cursor: number }
 	| { readonly k: "review-interval"; readonly index: number; readonly line: LineState }
 	| { readonly k: "sync-backlog"; readonly index: number; readonly cursor: number }
@@ -255,8 +257,6 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 	});
 	const reports = signal<UsageReport[] | null>(null);
 	const screen = signal<Screen>({ k: "list", cursor: 0 });
-	/** Bumped whenever the preview's scroll resets. */
-	const previewEpoch = signal(0);
 
 	const otherScope = (value: AdvisorConfigScope): AdvisorConfigScope => (value === "project" ? "user" : "project");
 	const projectName = displayName(deps.projectName, "");
@@ -277,12 +277,6 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		if (file.kind !== "ready") return;
 		change(file.doc);
 		owner.set({ ...file, revision: file.revision + 1, dirty: true });
-	};
-	const setScreen = (next: Screen): void => {
-		batch(() => {
-			screen.set(next);
-			previewEpoch.update(n => n + 1);
-		});
 	};
 	const fail = (err: unknown): void =>
 		cb.notify(`Advisor config: ${err instanceof Error ? err.message : String(err)}`);
@@ -307,11 +301,12 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		void cb
 			.getUsageReports()
 			.then(result => reports.set(result))
-			.catch(() => { });
+			.catch(() => {});
 	}
 
 	const modelLabel = (advisor: AdvisorConfig): string =>
-		modelChoice(advisor)?.warning ?? displayName(advisor.model, displayName(deps.defaultModelLabel, "advisor role default"));
+		modelChoice(advisor)?.warning ??
+		displayName(advisor.model, displayName(deps.defaultModelLabel, "advisor role default"));
 	const syncBacklogLabel = (advisor: AdvisorConfig): string =>
 		advisor.syncBacklog ?? `${deps.syncBacklog ?? "off"} (inherited)`;
 
@@ -353,7 +348,6 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			{ value: "tools", label: "Tools", description: formatAdvisorTools(advisor.tools) },
 			{ value: "instructions", label: "Instructions", description: previewLineOrNone(advisor.instructions) },
 			{ value: "delete", label: "Delete this advisor" },
-			{ value: "back", label: "Back" },
 		);
 		return items;
 	};
@@ -425,7 +419,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		batch(() => {
 			scope.set(target);
 			cursorByScope[target].set(index);
-			setScreen({ k: "list", cursor: index });
+			screen.set({ k: "list", cursor: index });
 		});
 	};
 	const showList = (): void => {
@@ -442,7 +436,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		batch(() => {
 			cursorByScope[untrack(scope)].set(index);
 			const cursor = detailItems(advisor).findIndex(item => item.value === field);
-			setScreen({ k: "detail", index, cursor: Math.max(0, cursor) });
+			screen.set({ k: "detail", index, cursor: Math.max(0, cursor) });
 		});
 	};
 
@@ -489,7 +483,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		const selected = advisor?.model?.trim()
 			? untrack(() => modelChoice(advisor)?.selected)
 			: untrack(models)[0]?.selector;
-		setScreen({
+		screen.set({
 			k: "model",
 			index,
 			query: { text: "", cursor: 0 },
@@ -505,10 +499,10 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			current === undefined
 				? 0
 				: Math.max(
-					0,
-					thinkingItems(efforts).findIndex(item => item.value === current),
-				);
-		setScreen({ k: "thinking", index, selector, efforts, cursor });
+						0,
+						thinkingItems(efforts).findIndex(item => item.value === current),
+					);
+		screen.set({ k: "thinking", index, selector, efforts, cursor });
 	};
 
 	const pickModel = (index: number, selector: string): void => {
@@ -528,7 +522,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 	const showInstructionsEditor = (index: number): void => {
 		const current = untrack(doc);
 		const text = (index < 0 ? current.instructions : current.advisors[index]?.instructions) ?? "";
-		setScreen({ k: "instructions", index, text, cursor: text.length });
+		screen.set({ k: "instructions", index, text, cursor: text.length });
 	};
 
 	const listSelect = async (target: AdvisorConfigScope, value: string): Promise<void> => {
@@ -588,7 +582,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				showDetail(index);
 				return;
 			case "name":
-				if (advisor) setScreen({ k: "name", index, line: { text: advisor.name, cursor: advisor.name.length } });
+				if (advisor) screen.set({ k: "name", index, line: { text: advisor.name, cursor: advisor.name.length } });
 				return;
 			case "model":
 				showModelPicker(index);
@@ -596,25 +590,25 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			case "reviewMode": {
 				if (!advisor) return showList();
 				const cursor = ADVISOR_REVIEW_MODES.indexOf(advisor.reviewMode ?? "turn");
-				setScreen({ k: "review-mode", index, cursor });
+				screen.set({ k: "review-mode", index, cursor });
 				return;
 			}
 			case "reviewInterval": {
 				if (!advisor) return showList();
 				const text = String(advisor.reviewInterval ?? 1);
-				setScreen({ k: "review-interval", index, line: { text, cursor: text.length } });
+				screen.set({ k: "review-interval", index, line: { text, cursor: text.length } });
 				return;
 			}
 			case "syncBacklog": {
 				if (!advisor) return showList();
 				const current = advisor.syncBacklog;
 				const cursor = current === undefined ? 0 : ADVISOR_SYNC_BACKLOG_MODES.indexOf(current) + 1;
-				setScreen({ k: "sync-backlog", index, cursor });
+				screen.set({ k: "sync-backlog", index, cursor });
 				return;
 			}
 			case "tools":
 				if (!advisor) return;
-				setScreen({ k: "tools", index, selected: [...(advisor.tools ?? deps.defaultToolNames)], cursor: 0 });
+				screen.set({ k: "tools", index, selected: [...(advisor.tools ?? deps.defaultToolNames)], cursor: 0 });
 				return;
 			case "resetModel":
 				if (!advisor) return;
@@ -947,6 +941,18 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			runListSelect(item.value, target);
 			return;
 		}
+		if (op === "field") {
+			// A typed edit ends with Enter or Esc, not with a click elsewhere.
+			if (current.k === "name" || current.k === "review-interval" || current.k === "instructions") return;
+			const index = current.k === "list" ? untrack(pageIndex) : current.index;
+			if (index < 0) {
+				if (arg === "instructions") showInstructionsEditor(-1);
+				return;
+			}
+			if (current.k === "tools") commitToolsAndReturn(current.index, current.selected);
+			detailSelect(index, arg);
+			return;
+		}
 		if (op === "detail" && current.k === "list") {
 			onKey({ id: "right", kind: "press", raw: "\x1b[C" });
 			return;
@@ -957,10 +963,6 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			return;
 		}
 		if (!isListScreen(current) || current.k === "list") return;
-		if (op === "wheel") {
-			moveList(current, current.cursor + Number(arg));
-			return;
-		}
 		if (op === "click") {
 			const index = Number(arg);
 			const item = untrack(() => itemsOf(current))[index];
@@ -1194,12 +1196,12 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				},
 				...(model
 					? [
-						{
-							id: "resetModel",
-							label: "Reset model to advisor-role default",
-							control: { k: "action" as const, label: "Reset", act: "edit" },
-						},
-					]
+							{
+								id: "resetModel",
+								label: "Reset model to advisor-role default",
+								control: { k: "action" as const, label: "Reset", act: "edit" },
+							},
+						]
 					: []),
 				{
 					id: "reviewMode",
@@ -1287,10 +1289,10 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 
 	// ─── Terminal look ──────────────────────────────────────────────────────
 
-	const preview = (cursor: number): AdvisorPreviewLine[] => {
+	/** The file's load problems (the fullscreen overlay hides the host's warning toasts) and an empty roster's note. */
+	const notices = (): AdvisorPreviewLine[] => {
 		const current = doc();
 		const lines: AdvisorPreviewLine[] = [];
-		// The fullscreen overlay hides the host's warning toasts: the file's load problems stay pinned on top.
 		if (current.warnings?.length) {
 			lines.push({
 				text: `${currentTheme().symbols.symbol("status.warning")} Config problems — dropped while loading:`,
@@ -1298,7 +1300,6 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			});
 			for (const warning of sanitizeDisplayWarnings(current.warnings))
 				lines.push({ text: warning, style: "warning", wrap: true });
-			lines.push({ text: "" });
 		}
 		if (current.advisors.length === 0) {
 			lines.push({
@@ -1307,55 +1308,88 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				wrap: true,
 			});
 		}
-		const value = rosterItems()[cursor]?.value ?? "";
-		const match = /^advisor:(\d+)$/.exec(value);
-		const advisor = match ? advisors()[Number(match[1])] : undefined;
-		if (advisor) {
-			lines.push(...advisorPreview(advisor));
-			return lines;
-		}
-		if (value === "shared") {
-			const text = sanitizeDisplayText(current.instructions ?? "").trim();
-			lines.push(
-				{ text: "Shared instructions", style: "strong" },
-				{ text: "" },
-				text ? { text, wrap: true } : { text: "(none)", style: "muted" },
-			);
-			return lines;
-		}
-		const help =
-			value === "add"
-				? "Create a new advisor entry, then edit its model, tools, and instructions."
-				: value === "save"
-					? "Write this scope's WATCHDOG.yml and reload the live advisors without a restart."
-					: "";
-		lines.push({ text: help, style: "muted", wrap: true });
 		return lines;
 	};
 
-	const advisorPreview = (advisor: AdvisorConfig): AdvisorPreviewLine[] => {
-		const instructions = sanitizeDisplayText(advisor.instructions ?? "").trim();
-		const lines: AdvisorPreviewLine[] = [
-			{ text: displayName(advisor.name), style: "strong" },
-			{ text: "" },
-			{ label: "Enabled:", text: enabledLabel(advisor) },
-			{ label: "Model:", text: modelLabel(advisor), style: modelChoice(advisor)?.warning ? "warning" : undefined },
-			{ label: "Tools:", text: formatAdvisorTools(advisor.tools) },
-			{ label: "Review:", text: formatReviewCadence(advisor) },
-			{ label: "Sync backlog:", text: syncBacklogLabel(advisor) },
-			{ text: "" },
-			{ text: "Instructions:", style: "dim" },
-			instructions ? { text: instructions, wrap: true } : { text: "(none)", style: "muted" },
+	/** An advisor's fields, in the order the keys walk them ({@link detailItems}); defaults read muted. */
+	const advisorFields = (advisor: AdvisorConfig): AdvisorPageField[] => {
+		const { symbols } = currentTheme();
+		const off = advisor.enabled === false;
+		const model = advisor.model?.trim();
+		const fields: AdvisorPageField[] = [
+			{
+				id: "toggleEnabled",
+				glyph: enabledMark(advisor),
+				label: "Enabled",
+				value: off ? "off" : "on",
+				tone: off ? "muted" : "success",
+			},
+			{ id: "name", glyph: symbols.icon("tag"), label: "Name", value: displayName(advisor.name) },
+			{
+				id: "model",
+				glyph: symbols.icon("model"),
+				label: "Model",
+				value: model ? modelLabel(advisor) : `${modelLabel(advisor)} · role default`,
+				tone: modelChoice(advisor)?.warning ? "warning" : model ? undefined : "muted",
+			},
 		];
+		if (model) {
+			fields.push({
+				id: "resetModel",
+				glyph: symbols.icon("rewind"),
+				label: "Reset model",
+				value: `to ${displayName(deps.defaultModelLabel, "advisor role default")}`,
+				tone: "muted",
+			});
+		}
+		fields.push(
+			{
+				id: "reviewMode",
+				glyph: symbols.icon("eye"),
+				label: "Review mode",
+				value: advisor.reviewMode ?? "turn",
+				tone: advisor.reviewMode ? undefined : "muted",
+			},
+			{
+				id: "reviewInterval",
+				glyph: symbols.icon("loop"),
+				label: "Review interval",
+				value: String(advisor.reviewInterval ?? 1),
+				tone: advisor.reviewInterval ? undefined : "muted",
+			},
+			{
+				id: "syncBacklog",
+				glyph: symbols.icon("time"),
+				label: "Sync backlog",
+				value: syncBacklogLabel(advisor),
+				tone: advisor.syncBacklog ? undefined : "muted",
+			},
+			{
+				id: "tools",
+				glyph: symbols.icon("extensionTool"),
+				label: "Tools",
+				value: formatAdvisorTools(advisor.tools),
+				tone: advisor.tools ? undefined : "muted",
+			},
+			{
+				id: "instructions",
+				glyph: symbols.icon("extensionInstruction"),
+				label: "Instructions",
+				block: sanitizeDisplayText(advisor.instructions ?? "").trim(),
+			},
+			{ id: "delete", glyph: symbols.symbol("status.error"), label: "Delete advisor", tone: "error", action: true },
+		);
+		return fields;
+	};
+
+	/** The advisor's live usage and quota, when it runs. */
+	const usage = (advisor: AdvisorConfig): AdvisorPreviewLine[] => {
+		const lines: AdvisorPreviewLine[] = [];
 		const stat = cb.stats?.().find(s => s.name === (advisor.name || "default"));
 		if (stat && (stat.status === "running" || stat.status === "quota_exhausted")) {
 			const spend = [`${stat.tokens.input.toLocaleString()} in`, `${stat.tokens.output.toLocaleString()} out`];
 			if (stat.tokens.cacheRead > 0) spend.push(`${stat.tokens.cacheRead.toLocaleString()} cache`);
-			lines.push(
-				{ text: "" },
-				{ text: "Usage:", style: "dim" },
-				{ text: `  Tokens: ${spend.join(", ")}`, style: "dim" },
-			);
+			lines.push({ text: "Usage:", style: "dim" }, { text: `  Tokens: ${spend.join(", ")}`, style: "dim" });
 			if (stat.cost > 0) lines.push({ text: `  Cost: $${stat.cost.toFixed(4)}`, style: "dim" });
 			if (stat.contextWindow > 0) {
 				const pct = Math.round((stat.contextTokens / stat.contextWindow) * 100);
@@ -1385,7 +1419,19 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			detail: item.description === undefined ? undefined : sanitizeDisplayLine(item.description),
 		}));
 
-	const modelLook = (current: Extract<Screen, { k: "model" }>): AdvisorScreenLook => {
+	const optionsLook = (current: ListScreen): AdvisorFieldEditor => ({
+		k: "options",
+		options: options(itemsOf(current)),
+		cursor: current.cursor,
+	});
+
+	const lineLook = (line: LineState): AdvisorFieldEditor => ({
+		k: "input",
+		text: sanitizeDisplaySingleLine(line.text),
+		cursor: sanitizeDisplaySingleLine(line.text.slice(0, line.cursor)).length,
+	});
+
+	const modelLook = (current: Extract<Screen, { k: "model" }>): AdvisorModelsLook => {
 		const visible = visibleModels(current.query.text);
 		const rows: AdvisorModelRow[] = [];
 		let recent = false;
@@ -1394,7 +1440,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			recent = entry.recent;
 			rows.push({
 				id: entry.selector,
-				provider: entry.provider,
+				providerLabel: entry.providerLabel,
 				name: entry.id,
 				ctx: formatCompactCount(entry.model.contextWindow ?? 0),
 				price: modelPrice(entry.model, "/"),
@@ -1412,15 +1458,91 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		};
 	};
 
+	/** The highlighted entry's page, with the screen's field focused and its editor open in place. */
+	const pageLook = (current: Screen): AdvisorScreenLook => {
+		const value = pageValue();
+		if (value === "add" || value === "save") {
+			const lines = notices();
+			if (lines.length > 0) lines.push({ text: "" });
+			lines.push({
+				text:
+					value === "add"
+						? "Create a new advisor entry, then edit its model, tools, and instructions."
+						: "Write this scope's WATCHDOG.yml and reload the live advisors without a restart.",
+				style: "muted",
+				wrap: true,
+			});
+			return { k: "info", lines };
+		}
+		const index = pageIndex();
+		const advisor = index < 0 ? undefined : advisors()[index];
+		let focus: string | undefined;
+		let editor: AdvisorFieldEditor | undefined;
+		switch (current.k) {
+			case "list":
+				break;
+			case "detail":
+				focus = itemsOf(current)[current.cursor]?.value;
+				break;
+			case "name":
+				focus = "name";
+				editor = lineLook(current.line);
+				break;
+			case "review-interval":
+				focus = "reviewInterval";
+				editor = lineLook(current.line);
+				break;
+			case "model":
+				focus = "model";
+				editor = modelLook(current);
+				break;
+			case "thinking":
+				focus = "model";
+				editor = optionsLook(current);
+				break;
+			case "review-mode":
+				focus = "reviewMode";
+				editor = optionsLook(current);
+				break;
+			case "sync-backlog":
+				focus = "syncBacklog";
+				editor = optionsLook(current);
+				break;
+			case "tools":
+				focus = "tools";
+				editor = optionsLook(current);
+				break;
+			case "instructions":
+				focus = "instructions";
+				editor = {
+					k: "text",
+					text: sanitizeDisplayText(current.text),
+					cursor: sanitizeDisplayText(current.text.slice(0, current.cursor)).length,
+				};
+				break;
+		}
+		const fields: AdvisorPageField[] = advisor
+			? advisorFields(advisor)
+			: [
+					{
+						id: "instructions",
+						glyph: currentTheme().symbols.icon("extensionInstruction"),
+						label: "Shared instructions",
+						block: sanitizeDisplayText(doc().instructions ?? "").trim(),
+					},
+				];
+		return { k: "page", notices: notices(), fields, focus, editor, footnotes: advisor ? usage(advisor) : [] };
+	};
+
 	const footer = (current: Screen): string => {
 		const ok = bindingGlyph("tui.select.confirm", "enter");
 		const save = bindingGlyph("tui.input.submit", "enter");
 		const esc = bindingGlyph("tui.select.cancel", "escape");
 		switch (current.k) {
 			case "list":
-				return `${selectNavGlyphs()} move  ${ok} / click select  scroll preview on the right  ${esc} close`;
+				return `${selectNavGlyphs()} move  ${ok} edit  click a field to change it  ${esc} close`;
 			case "detail":
-				return `Editing "${displayName(advisors()[current.index]?.name)}"  ${ok} / click edit field  ${esc} back`;
+				return `${selectNavGlyphs()} field  ${ok} / click change  ${esc} back`;
 			case "name":
 				return `Type a name  ${save} save  ${esc} cancel`;
 			case "model":
@@ -1437,59 +1559,16 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				return `${ok} / click choose catch-up policy  ${esc} back`;
 			case "tools":
 				return `${ok} / click toggle  select Done or ${esc} to apply (empty = no tools; read/grep/glob = default)`;
-			case "instructions":
-				return "";
+			case "instructions": {
+				const glyphs = (keys: readonly string[]): string =>
+					keys.map(key => keyGlyph(canonicalKeyId(key))).join("/");
+				return `${glyphs(appFollowUpKeys())} save  ${esc} cancel  ${glyphs(appExternalEditorKeys())} external editor`;
+			}
 		}
 	};
 
 	const term = computed((): AdvisorLookTerm => {
 		const current = screen();
-		let look: AdvisorScreenLook;
-		if (current.k === "list") {
-			look = {
-				k: "roster",
-				preview: preview(current.cursor),
-			};
-		} else if (current.k === "detail") {
-			const rows = new Map(sections().find(section => section.id === "advisor")?.rows.map(row => [row.id, row]));
-			look = {
-				k: "detail",
-				cursor: current.cursor,
-				options: itemsOf(current).map(item => {
-					const row = rows.get(item.value);
-					return row
-						? {
-							label: sanitizeDisplayLine(row.label),
-							detail: sanitizeDisplayLine(row.warning || rowValue(row, undefined)),
-							warning: Boolean(row.warning),
-							changed: row.changed === true,
-						}
-						: { label: item.label };
-				}),
-			};
-		} else if (isListScreen(current)) {
-			look = { k: "list", options: options(itemsOf(current)), cursor: current.cursor };
-		} else if (current.k === "name" || current.k === "review-interval") {
-			const { line } = current;
-			look = {
-				k: "input",
-				text: sanitizeDisplaySingleLine(line.text),
-				cursor: sanitizeDisplaySingleLine(line.text.slice(0, line.cursor)).length,
-			};
-		} else if (current.k === "model") {
-			look = modelLook(current);
-		} else {
-			const title =
-				current.index < 0
-					? "Shared advisor instructions"
-					: `Instructions — ${displayName(advisors()[current.index]?.name)}`;
-			look = {
-				k: "editor",
-				title,
-				text: sanitizeDisplayText(current.text),
-				cursor: sanitizeDisplayText(current.text.slice(0, current.cursor)).length,
-			};
-		}
 		return {
 			role: ADVISOR_CONFIG_ROLE,
 			title: "Advisor configuration",
@@ -1506,8 +1585,8 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				state: files[target]().kind,
 			})),
 			footer: footer(current),
-			previewKey: String(previewEpoch()),
-			screen: look,
+			previewKey: `${scope()}:${pageValue()}`,
+			screen: pageLook(current),
 		};
 	});
 
@@ -1627,14 +1706,21 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				{ count: rest.length, group: "rest", label: query.trim() ? "Matches" : "All" },
 				...rest.map(e => e.selector),
 			);
-		let hits: Record<string, [number, number][]> | undefined;
-		if (query.trim()) {
-			hits = {};
-			for (const entry of visible) {
-				const range = hitRange(entry.selector, query);
+		const hits: Record<string, [number, number][]> | undefined = query.trim() ? {} : undefined;
+		const items = catalogue.map(entry => {
+			const label = `${entry.providerLabel}/${entry.id}`;
+			if (hits) {
+				const range = hitRange(label, query);
 				if (range) hits[entry.selector] = range;
 			}
-		}
+			return {
+				id: entry.selector,
+				label,
+				mono: true,
+				mark: providerMark(entry.provider),
+				facts: { ctx: entry.model.contextWindow ?? 0, price: modelPrice(entry.model, "·") },
+			};
+		});
 		const advisor = advisors()[current.index];
 		const { selected: modelCurrent, warning } = modelChoice(advisor) ?? {};
 		const selected = catalogue.find(entry => entry.selector === current.selected);
@@ -1654,13 +1740,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				layout="rows"
 				preview="below"
 				placeholder="Search models…"
-				items={catalogue.map(entry => ({
-					id: entry.selector,
-					label: entry.selector,
-					mono: true,
-					mark: providerMark(entry.provider),
-					facts: { ctx: entry.model.contextWindow ?? 0, price: modelPrice(entry.model, "·") },
-				}))}
+				items={items}
 				order={order}
 				columns={MODEL_COLUMNS}
 				current={modelCurrent ? [modelCurrent] : undefined}

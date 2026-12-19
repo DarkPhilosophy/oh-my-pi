@@ -1,7 +1,11 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { AsyncJobError, AsyncJobManager, type AsyncJobManagerOptions } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import {
+	AsyncJobError,
+	AsyncJobManager,
+	type AsyncJobManagerOptions,
+} from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { AgentRegistry, createAgentRegistryScope } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { buildAsyncResultBatchMessage } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
 import { YieldQueue, yieldQueueStaleMessage } from "@oh-my-pi/pi-coding-agent/session/yield-queue";
@@ -96,8 +100,8 @@ describe("AsyncJobManager", () => {
 	test("instance is isolated by registry scope", () => {
 		const scopeA = createAgentRegistryScope(new AgentRegistry());
 		const scopeB = createAgentRegistryScope(new AgentRegistry());
-		const managerA = new AsyncJobManager({ onJobComplete: () => { } });
-		const managerB = new AsyncJobManager({ onJobComplete: () => { } });
+		const managerA = new AsyncJobManager({ onJobComplete: () => {} });
+		const managerB = new AsyncJobManager({ onJobComplete: () => {} });
 		scopeA.run(() => AsyncJobManager.setInstance(managerA));
 		scopeB.run(() => AsyncJobManager.setInstance(managerB));
 		expect(scopeA.run(() => AsyncJobManager.instance())).toBe(managerA);
@@ -257,7 +261,7 @@ describe("AsyncJobManager", () => {
 		const manager = new AsyncJobManager({
 			retentionMs: dispose ? undefined : 0,
 			retainedArtifactsCleanupGraceMs: 45_000,
-			onJobComplete: async () => { },
+			onJobComplete: async () => {},
 		});
 		const jobId = manager.register("task", "agent task", async () => "task done");
 		const cleanupCalls = trackCleanup(manager, jobId);
@@ -376,7 +380,7 @@ describe("AsyncJobManager", () => {
 	});
 
 	test("bounds owner-job reap while preserving late settlement", async () => {
-		const manager = new AsyncJobManager({ onJobComplete: async () => { } });
+		const manager = new AsyncJobManager({ onJobComplete: async () => {} });
 		const release = Promise.withResolvers<void>();
 		const jobId = manager.register(
 			"task",
@@ -431,7 +435,7 @@ describe("AsyncJobManager", () => {
 	});
 
 	test("enforces maxRunningJobs, counting queued jobs only once they markRunning", async () => {
-		const manager = new AsyncJobManager({ maxRunningJobs: 1, onJobComplete: async () => { } });
+		const manager = new AsyncJobManager({ maxRunningJobs: 1, onJobComplete: async () => {} });
 		const gate = Promise.withResolvers<void>();
 		const started = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
@@ -496,7 +500,7 @@ describe("AsyncJobManager", () => {
 	});
 
 	test("evicts completed jobs after retention period", async () => {
-		const manager = new AsyncJobManager({ retentionMs: 25, onJobComplete: async () => { } });
+		const manager = new AsyncJobManager({ retentionMs: 25, onJobComplete: async () => {} });
 		const jobId = manager.register("task", "short", async () => "done");
 		await settle(manager);
 
@@ -505,7 +509,7 @@ describe("AsyncJobManager", () => {
 	});
 
 	test("never recycles auto ids after settled jobs are evicted", async () => {
-		const manager = new AsyncJobManager({ retentionMs: 0, onJobComplete: async () => { } });
+		const manager = new AsyncJobManager({ retentionMs: 0, onJobComplete: async () => {} });
 		const first = manager.register("bash", "cargo test", async () => "one");
 		const second = manager.register("bash", "cargo test", async () => "two");
 		await manager.waitForAll();
@@ -543,7 +547,7 @@ describe("AsyncJobManager", () => {
 	});
 
 	test("evicts a consumed settled row on the short grace instead of full retention", async () => {
-		const manager = new AsyncJobManager({ consumedResultEvictionMs: 25, onJobComplete: async () => { } });
+		const manager = new AsyncJobManager({ consumedResultEvictionMs: 25, onJobComplete: async () => {} });
 		const jobId = manager.register("task", "delivered", async () => "done");
 		await settle(manager);
 
@@ -826,7 +830,7 @@ describe("AsyncJobManager", () => {
 	});
 
 	test("cancelAll and job queries filter by ownerId", async () => {
-		const manager = new AsyncJobManager({ onJobComplete: async () => { } });
+		const manager = new AsyncJobManager({ onJobComplete: async () => {} });
 		const body = async ({ signal }: { signal: AbortSignal }) => {
 			await holdUntilAbort(signal);
 			return "cancelled";
@@ -852,7 +856,7 @@ describe("AsyncJobManager", () => {
 		manager.registerDeliverySink("Main", jobId => {
 			mainDeliveries.push(jobId);
 		});
-		manager.registerDeliverySink("Sub", () => { })();
+		manager.registerDeliverySink("Sub", () => {})();
 
 		manager.register("bash", "owned", async () => "ok", { id: "owned-1", ownerId: "Main" });
 		manager.register("bash", "unowned", async () => "ok", { id: "unowned-1" });
@@ -922,13 +926,13 @@ describe("AsyncJobManager", () => {
 	});
 
 	test("logs a push a foreground snapshot superseded at debug level and does not requeue it", async () => {
-		const warn = vi.spyOn(logger, "warn").mockImplementation(() => { });
-		const debug = vi.spyOn(logger, "debug").mockImplementation(() => { });
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const debug = vi.spyOn(logger, "debug").mockImplementation(() => {});
 		const manager = new AsyncJobManager({});
 		const queue = new YieldQueue({
 			isStreaming: () => true,
-			injectIdle: async () => { },
-			scheduleIdleFlush: () => { },
+			injectIdle: async () => {},
+			scheduleIdleFlush: () => {},
 		});
 		queue.register<{ jobId: string }>("async-result", {
 			isStale: entry => manager.isDeliverySuppressed(entry.jobId),
@@ -955,8 +959,8 @@ describe("AsyncJobManager", () => {
 		{ name: "a watched job's delivery fails for another reason", error: "sink exploded", evict: false },
 		{ name: "an evicted job's delivery goes stale", error: STALE_ASYNC_RESULT, evict: true },
 	])("still warns without retry when $name", async ({ error, evict }) => {
-		const warn = vi.spyOn(logger, "warn").mockImplementation(() => { });
-		vi.spyOn(logger, "debug").mockImplementation(() => { });
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		vi.spyOn(logger, "debug").mockImplementation(() => {});
 		const manager = new AsyncJobManager({});
 		manager.registerDeliverySink("Main", jobId => {
 			if (evict) manager.evictCompletedJobs();
@@ -1013,4 +1017,189 @@ describe("AsyncJobManager", () => {
 		expect(manager.getJob("bg_1")?.status).toBe("failed");
 		expect(manager.getEvictedJobs().map(record => record.id)).not.toContain("bg_1");
 	});
+
+	test("holds a wave's results until its last job settles, then delivers them in registration order", async () => {
+		const manager = new AsyncJobManager({});
+		const delivered: string[] = [];
+		manager.registerDeliverySink("Main", jobId => {
+			delivered.push(jobId);
+		});
+		const runs = new Map<string, PromiseWithResolvers<string>>();
+		const waves = { a: "wave:1", b: "wave:1", solo: undefined };
+		for (const [id, deliveryGroup] of Object.entries(waves)) {
+			const run = Promise.withResolvers<string>();
+			runs.set(id, run);
+			manager.register("task", id, () => run.promise, { id, ownerId: "Main", deliveryGroup });
+		}
+		const finish = async (id: string, outcome: (run: PromiseWithResolvers<string>) => void) => {
+			outcome(runs.get(id)!);
+			await manager.getJob(id)?.promise;
+			await manager.drainDeliveries({ timeoutMs: 2_000 });
+		};
+
+		await finish("a", run => run.resolve("a done"));
+		await finish("solo", run => run.resolve("solo done"));
+		expect(delivered).toEqual(["solo"]);
+
+		// A failed last job releases the wave like a completed one.
+		await finish("b", run => run.reject(new Error("b broke")));
+		expect(delivered).toEqual(["solo", "a", "b"]);
+	});
+
+	test("releases a wave's held results when its window ends while a member still runs, each settle restarting it", () =>
+		withFakeTimers(async () => {
+			const manager = new AsyncJobManager({ waveHoldMs: () => 1_000 });
+			const delivered: string[] = [];
+			manager.registerDeliverySink("Main", jobId => {
+				delivered.push(jobId);
+			});
+			const runs = new Map<string, PromiseWithResolvers<string>>();
+			for (const id of ["a", "b", "slow"]) {
+				const run = Promise.withResolvers<string>();
+				runs.set(id, run);
+				manager.register("task", id, () => run.promise, { id, ownerId: "Main", deliveryGroup: "wave:1" });
+			}
+			const finish = async (id: string) => {
+				runs.get(id)!.resolve(`${id} done`);
+				await manager.getJob(id)?.promise;
+			};
+			const elapse = async (ms: number) => {
+				vi.advanceTimersByTime(ms);
+				await manager.drainDeliveries({ timeoutMs: 2_000 });
+			};
+
+			await finish("a");
+			await elapse(600);
+			// `b` settling restarts the window: `a`'s own would have ended at 1000ms.
+			await finish("b");
+			await elapse(600);
+			expect(delivered).toEqual([]);
+			await elapse(500);
+			expect(delivered).toEqual(["a", "b"]);
+			expect(manager.getJob("slow")?.status).toBe("running");
+
+			// The last member delivers at once.
+			await finish("slow");
+			await manager.drainDeliveries({ timeoutMs: 2_000 });
+			expect(delivered).toEqual(["a", "b", "slow"]);
+		}));
+
+	test("cancelling a wave's last running job releases a held result that outlived retention", () =>
+		withFakeTimers(async () => {
+			const manager = new AsyncJobManager({ retentionMs: 25 });
+			const delivered: Array<{ jobId: string; text: string }> = [];
+			manager.registerDeliverySink("Main", (jobId, text) => {
+				delivered.push({ jobId, text });
+			});
+			const options = { ownerId: "Main", deliveryGroup: "wave:1" };
+			const done = manager.register("task", "done", async () => "done output", { ...options, id: "done" });
+			const hung = manager.register("task", "hung", ({ signal }) => holdUntilAbort(signal).then(() => "stopped"), {
+				...options,
+				id: "hung",
+			});
+			await manager.getJob(done)?.promise;
+			vi.advanceTimersByTime(1_000);
+			expect(manager.getJob(done)?.status).toBe("completed");
+			expect(delivered).toEqual([]);
+
+			manager.cancel(hung);
+			await manager.getJob(hung)?.promise;
+			await manager.drainDeliveries({ timeoutMs: 2_000 });
+			expect(delivered).toEqual([{ jobId: done, text: "done output" }]);
+		}));
+
+	test("cancelling a wave's last running job releases it at once, while that job's run still unwinds", async () => {
+		const manager = new AsyncJobManager({});
+		const delivered: string[] = [];
+		manager.registerDeliverySink("Main", jobId => {
+			delivered.push(jobId);
+		});
+		const options = { ownerId: "Main", deliveryGroup: "wave:1" };
+		const cleanup = Promise.withResolvers<void>();
+		const done = manager.register("task", "done", async () => "done output", { ...options, id: "done" });
+		const stuck = manager.register(
+			"task",
+			"stuck",
+			async ({ signal }) => {
+				await holdUntilAbort(signal);
+				await cleanup.promise;
+				return "stopped";
+			},
+			{ ...options, id: "stuck" },
+		);
+		await manager.getJob(done)?.promise;
+		await manager.drainDeliveries({ timeoutMs: 2_000 });
+		expect(delivered).toEqual([]);
+
+		manager.cancel(stuck);
+		await manager.drainDeliveries({ timeoutMs: 2_000 });
+		expect(delivered).toEqual([done]);
+
+		cleanup.resolve();
+		await manager.getJob(stuck)?.promise;
+		await manager.drainDeliveries({ timeoutMs: 2_000 });
+		expect(delivered).toEqual([done]);
+	});
+
+	test("ending a watch keeps a cancelled wave member's row until its run settles", async () => {
+		const manager = new AsyncJobManager({ retentionMs: 0 });
+		manager.registerDeliverySink("Main", () => {});
+		const options = { ownerId: "Main", deliveryGroup: "wave:1" };
+		const cleanup = Promise.withResolvers<void>();
+		const stuck = manager.register(
+			"task",
+			"stuck",
+			async ({ signal }) => {
+				await holdUntilAbort(signal);
+				await cleanup.promise;
+				return "stopped";
+			},
+			{ ...options, id: "stuck" },
+		);
+		manager.watchJobs([stuck]);
+		manager.cancel(stuck);
+		manager.unwatchJobs([stuck]);
+		expect(manager.getJob(stuck)?.status).toBe("cancelled");
+		expect(await manager.waitForOwnerJobs("Main", { timeoutMs: 20 })).toBe(false);
+
+		cleanup.resolve();
+		expect(await manager.waitForOwnerJobs("Main", { timeoutMs: 2_000 })).toBe(true);
+		expect(manager.getJob(stuck)).toBeUndefined();
+	});
+
+	test("with no retention, a watched wave keeps its rows until the watch ends, then delivers them", async () => {
+		const manager = new AsyncJobManager({ retentionMs: 0 });
+		const delivered: string[] = [];
+		manager.registerDeliverySink("Main", jobId => {
+			delivered.push(jobId);
+		});
+		const options = { ownerId: "Main", deliveryGroup: "wave:1" };
+		const ids = ["a", "b"].map(id => manager.register("task", id, async () => `${id} output`, { ...options, id }));
+		manager.watchJobs(ids);
+		await manager.waitForAll();
+		expect(ids.map(id => manager.getJob(id)?.status)).toEqual(["completed", "completed"]);
+
+		manager.unwatchJobs(ids);
+		await manager.drainDeliveries({ timeoutMs: 2_000 });
+		expect(delivered).toEqual(ids);
+		expect(ids.map(id => manager.getJob(id))).toEqual([undefined, undefined]);
+	});
+
+	test("retention still evicts a released wave's rows while their sink receipts hang", () =>
+		withFakeTimers(async () => {
+			const manager = new AsyncJobManager({ retentionMs: 25 });
+			const started: string[] = [];
+			manager.registerDeliverySink("Main", jobId => {
+				started.push(jobId);
+				return Promise.withResolvers<void>().promise;
+			});
+			const options = { ownerId: "Main", deliveryGroup: "wave:1" };
+			const ids = ["a", "b"].map(id => manager.register("task", id, async () => `${id} output`, { ...options, id }));
+			await manager.waitForAll();
+			for (let tick = 0; tick < 20 && started.length < ids.length; tick++) await Promise.resolve();
+			expect(started).toEqual(ids);
+
+			vi.advanceTimersByTime(1_000);
+			expect(ids.map(id => manager.getJob(id))).toEqual([undefined, undefined]);
+		}));
 });

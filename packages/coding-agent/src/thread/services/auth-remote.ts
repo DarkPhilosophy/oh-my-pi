@@ -46,11 +46,15 @@ import type {
 	UsageReport,
 } from "@oh-my-pi/pi-ai";
 import { DEFAULT_USAGE_PROVIDERS } from "@oh-my-pi/pi-ai/usage/registry";
-import type {
-	AnthropicSlowModeHookOptions,
-	AnthropicSlowModeLane,
-	AnthropicSlowModeLanes,
+import {
+	type AnthropicSlowModeAvailability,
+	type AnthropicSlowModeEndReason,
+	type AnthropicSlowModeHookOptions,
+	type AnthropicSlowModeLane,
+	type AnthropicSlowModeLanes,
+	usageLimitStateExpiresAtMs,
 } from "../../session/anthropic-slow-mode";
+import type { UsageLimitState } from "../../session/usage-limit";
 import { type RemoteObject, remoteClass, RpcClosedError } from "../rpc";
 import type {
 	AuthStorageProtocol,
@@ -208,7 +212,8 @@ class RemoteCredentials
 		},
 		"credentials.",
 	)
-	implements CredentialsApi {
+	implements CredentialsApi
+{
 	readonly #remote: AuthRemote;
 
 	constructor(remote: AuthRemote) {
@@ -245,7 +250,8 @@ class RemoteKeys
 		},
 		"keys.",
 	)
-	implements KeysApi {
+	implements KeysApi
+{
 	readonly #remote: AuthRemote;
 	readonly #availability: RemoteAuthAvailability;
 
@@ -303,7 +309,8 @@ class RemoteOAuth
 		},
 		"oauth.",
 	)
-	implements OAuthApi {
+	implements OAuthApi
+{
 	readonly #remote: AuthRemote;
 	readonly #availability: RemoteAuthAvailability;
 
@@ -350,7 +357,8 @@ class RemoteSessions
 		{ pin: "callSync", permits: "callSync", release: "callSync" },
 		"sessions.",
 	)
-	implements SessionsApi {
+	implements SessionsApi
+{
 	readonly #remote: AuthRemote;
 	readonly #availability: RemoteAuthAvailability;
 	readonly #leases = new Map<SessionRestrictionLease, RemoteLease>();
@@ -391,7 +399,8 @@ class RemoteSessions
 	}
 }
 
-class RemoteUsage
+/** Main-owned usage accounting, including ordered writes that don't need a reply. */
+export class RemoteUsage
 	extends remoteClass<AuthStorageProtocol>()(
 		{
 			invalidate: "call",
@@ -407,7 +416,8 @@ class RemoteUsage
 		},
 		"usage.",
 	)
-	implements UsageApi {
+	implements UsageApi
+{
 	readonly #remote: AuthRemote;
 	readonly #availability: RemoteAuthAvailability;
 
@@ -433,6 +443,15 @@ class RemoteUsage
 		// Once per response; without a stored OAuth credential main ingests nothing.
 		if (!this.#availability.of(provider).oauth) return false;
 		return this.#remote.callSync("usage.ingestHeaders", provider, headers, options);
+	}
+
+	/** Record response limits before later calls on this link, without blocking on the write. */
+	recordHeaders(
+		provider: Provider,
+		headers: Record<string, string>,
+		options: { sessionId?: string; baseUrl?: string; responseStatus: number },
+	): void {
+		if (this.#availability.of(provider).oauth) this.#remote.notify("usage.ingestHeaders", provider, headers, options);
 	}
 	setProvider(provider: Provider, usageProvider: UsageProvider, apiKey?: string): void {
 		assertWorkerUsageProvider(provider, usageProvider);
@@ -485,7 +504,7 @@ class RemoteLimits
 		},
 		"limits.",
 	)
-	implements LimitsApi { }
+	implements LimitsApi {}
 
 class RemoteResets implements ResetsApi {
 	readonly #remote: AuthRemote;
@@ -518,7 +537,7 @@ class RemoteBlocks
 		{ list: "callSync", upsert: "notify", delete: "notify", deleteAll: "notify" },
 		"blocks.",
 	)
-	implements BlocksApi { }
+	implements BlocksApi {}
 
 /**
  * Backend of a worker thread's `AuthStorage`: every namespace runs on the main
@@ -528,7 +547,8 @@ class RemoteBlocks
  */
 export class RemoteAuthStorageBackend
 	extends remoteClass<AuthStorageProtocol>()({ setAccountPolicies: "callSync" })
-	implements AuthStorageBackend {
+	implements AuthStorageBackend
+{
 	readonly credentials: CredentialsApi;
 	readonly keys: KeysApi;
 	readonly oauth: OAuthApi;
@@ -579,7 +599,7 @@ export class RemoteSlowModeLanes
 		/** The main thread's lane for `key` (a {@link RemoteSlowModeLane}). */
 		lane: "callSync",
 	})
-	implements Pick<AnthropicSlowModeLanes, "lane"> { }
+	implements Pick<AnthropicSlowModeLanes, "lane"> {}
 
 /** Read the per-call `lowPriority()` here: the main thread cannot call back synchronously. */
 function wireHookOptions(options: AnthropicSlowModeHookOptions): WireSlowModeHookOptions {
@@ -590,34 +610,76 @@ function wireHookOptions(options: AnthropicSlowModeHookOptions): WireSlowModeHoo
 	};
 }
 
-/** Worker proxy of one main-thread slow-mode lane controller. */
+/**
+ * Worker proxy of one main-thread slow-mode lane controller.
+ *
+ * {@link status} (read on every session publish for the status-line label) answers
+ * from its last main read until main reports a change (`onStatusChange`, subscribed on
+ * the first read), this thread changes the lane, or the answer lapses by time
+ * ({@link usageLimitStateExpiresAtMs}). Main's notice arrives asynchronously, so a change
+ * another thread makes shows here one message later.
+ */
 export class RemoteSlowModeLane
 	extends remoteClass<SlowModeLaneProtocol>()({
 		isActive: "callSync",
 		activeResetsAtSec: "callSync",
 		allowanceLeftPercent: "callSync",
 		wrapUpHintKey: "callSync",
-		status: "callSync",
 		availability: "callSync",
-		accept: "callSync",
-		stop: "callSync",
-		reset: "callSync",
 	})
-	implements AnthropicSlowModeLane {
+	implements AnthropicSlowModeLane
+{
 	readonly #remote: RemoteObject<SlowModeLaneProtocol>;
+	/** Last `status()` main answered per `lowPriority` flag, with when it lapses. */
+	readonly #status = new Map<boolean, { state: UsageLimitState | undefined; expiresAtMs: number }>();
+	#watching = false;
 
 	constructor(remote: RemoteObject<SlowModeLaneProtocol>) {
 		super(remote);
 		this.#remote = remote;
 	}
 
+	status(now?: number, lowPriority = true): UsageLimitState | undefined {
+		if (now !== undefined) return this.#remote.callSync("status", now, lowPriority);
+		if (!this.#watching) {
+			this.#watching = true;
+			// Lanes live as long as the worker; main drops the subscription when it exits.
+			this.#remote.callSync("onStatusChange", () => this.#status.clear());
+		}
+		const cached = this.#status.get(lowPriority);
+		if (cached && Date.now() < cached.expiresAtMs) return cached.state;
+		const state = this.#remote.callSync("status", undefined, lowPriority);
+		this.#status.set(lowPriority, { state, expiresAtMs: usageLimitStateExpiresAtMs(state) });
+		return state;
+	}
+
+	// Changes made from this thread drop the cached status first: the next read, ordered
+	// after the change on the link, sees it without waiting for main's notice.
+	accept(now?: number): AnthropicSlowModeAvailability {
+		this.#status.clear();
+		return this.#remote.callSync("accept", now);
+	}
+	stop(reason: AnthropicSlowModeEndReason, now?: number): boolean {
+		this.#status.clear();
+		return this.#remote.callSync("stop", reason, now);
+	}
+	reset(): void {
+		this.#status.clear();
+		this.#remote.callSync("reset");
+	}
 	observe(signal: AnthropicSlowModeSignal, options: AnthropicSlowModeHookOptions): void {
+		this.#status.clear();
 		this.#remote.notify("observe", signal, wireHookOptions(options));
 	}
-	onFailure(
+	async onFailure(
 		failure: AnthropicSlowModeFailure,
 		options: AnthropicSlowModeHookOptions,
 	): Promise<AnthropicSlowModeRetry | undefined> {
-		return this.#remote.call("onFailure", failure, wireHookOptions(options));
+		this.#status.clear();
+		try {
+			return await this.#remote.call("onFailure", failure, wireHookOptions(options));
+		} finally {
+			this.#status.clear();
+		}
 	}
 }

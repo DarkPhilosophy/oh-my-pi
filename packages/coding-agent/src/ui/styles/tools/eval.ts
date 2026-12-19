@@ -39,6 +39,7 @@ import {
 	frameInner,
 	PREVIEW_WINDOW_ROWS,
 	statusIcon,
+	toolIcon,
 	viewportPreviewRows,
 	type StageWidths,
 } from "./frame";
@@ -71,7 +72,7 @@ const INK_COLOR: Readonly<Record<StatusInk, string>> = {
  */
 function statusEventLines(theme: Theme, event: EvalStatusEvent, expanded: boolean): string[] {
 	const face = statusFace(event);
-	const glyph = theme.symbols.icon(face.icon) || theme.symbols.icon("icon.extensionTool");
+	const glyph = toolIcon(theme, face.icon);
 	let line = `${theme.fg(face.failed ? "error" : "muted", glyph)} ${theme.fg(face.heading ? "accent" : face.failed ? "warning" : "muted", face.verb)}`;
 	const target = face.target.map(run => theme.fg(INK_COLOR[run.ink], run.t)).join("");
 	if (target) line += ` ${target}`;

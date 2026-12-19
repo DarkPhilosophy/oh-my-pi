@@ -38,6 +38,10 @@ interface LoopWatchdogTimer {
  */
 const CPU_BUSY_RATIO = 0.01;
 
+// Bound the healthy CPU history included in a late tick's cpuMs. Extra
+// pre-stall CPU can only favor reporting a block, never hide one as sleep.
+const CPU_WINDOW_MS = 1000;
+
 /**
  * Always-on event-loop lag probe. Each tick is scheduled `intervalMs` ahead,
  * with that target recorded as its deadline; a tick that fires `thresholdMs`
@@ -73,7 +77,8 @@ export class LoopWatchdog {
 	#cpuNow: () => number;
 	#schedule: (cb: () => void, ms: number) => LoopWatchdogTimer;
 	#expected = 0;
-	#expectedCpu = 0;
+	#cpuBaseline = 0;
+	#nextCpuSample = 0;
 	#wasBlocked = false;
 	// When the most recent late tick ran — the moment a detected block ended.
 	#stallEndedAt = Number.NEGATIVE_INFINITY;
@@ -124,7 +129,7 @@ export class LoopWatchdog {
 			// Samples from before this run would be blamed on its first block.
 			this.#sampler.discard();
 		}
-		this.#armTick();
+		this.#armTick(this.#cpuNow());
 	}
 
 	stop(): void {
@@ -155,7 +160,7 @@ export class LoopWatchdog {
 		const overdueMs = now - this.#expected;
 		if (overdueMs <= this.#thresholdMs) return false;
 		// Sampling CPU time is a syscall; only a gap long enough to be a suspension needs it.
-		return overdueMs <= this.#sleepMs || !this.#isSuspension(overdueMs, this.#cpuNow() - this.#expectedCpu);
+		return overdueMs <= this.#sleepMs || !this.#isSuspension(overdueMs, this.#cpuNow() - this.#cpuBaseline);
 	}
 
 	/** A long gap the process spent negligible CPU on: it was suspended, not blocked. */
@@ -173,11 +178,15 @@ export class LoopWatchdog {
 		};
 	}
 
-	#armTick(): void {
+	#armTick(cpuSample?: number): void {
 		const generation = this.#generation;
-		this.#expected = this.#now() + this.#intervalMs;
+		const now = this.#now();
+		this.#expected = now + this.#intervalMs;
 		resetLoopPhaseWindow(this.#expected, this.#now);
-		this.#expectedCpu = this.#cpuNow();
+		if (cpuSample !== undefined || now >= this.#nextCpuSample) {
+			this.#cpuBaseline = cpuSample ?? this.#cpuNow();
+			this.#nextCpuSample = now + CPU_WINDOW_MS;
+		}
 		this.#handle = this.#schedule(() => this.#tick(generation), this.#intervalMs);
 		this.#handle.unref?.();
 	}
@@ -189,9 +198,11 @@ export class LoopWatchdog {
 		// Consume every valid tick, even without a warning, so no phase carries
 		// forward into a later, phase-less block.
 		const phase = takeLoopPhaseAttribution(now);
+		let cpuSample: number | undefined;
 		if (blockedMs > this.#thresholdMs) {
-			// Only a late tick needs CPU time: to classify the gap and to log it.
-			const cpuMs = this.#cpuNow() - this.#expectedCpu;
+			// Close the CPU window on every late tick, including suspended gaps.
+			cpuSample = this.#cpuNow();
+			const cpuMs = cpuSample - this.#cpuBaseline;
 			if (this.#isSuspension(blockedMs, cpuMs)) {
 				this.#wasBlocked = false;
 			} else {
@@ -210,7 +221,7 @@ export class LoopWatchdog {
 							? { cause: block.cause, causeShare: Math.round(block.share * 100) / 100, top: block.top }
 							: {}),
 					});
-					this.#armTick();
+					this.#armTick(cpuSample);
 					return;
 				}
 			}
@@ -219,6 +230,6 @@ export class LoopWatchdog {
 			this.#profiler.discard();
 		}
 		this.#sampler?.discard();
-		this.#armTick();
+		this.#armTick(cpuSample);
 	}
 }

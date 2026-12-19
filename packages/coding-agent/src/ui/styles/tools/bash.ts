@@ -2,7 +2,8 @@
  * `bash`: a shell call as one rounded frame.
  *
  * The command (dim `$ cd … && ENV=…` prefix, highlighted command) on top,
- * an `Output` section with the output's tail, and the facts in the bottom
+ * an `Output` section with the cards of the tool commands the run invoked
+ * and then the output's tail, and the facts in the bottom
  * edge: the live clock while running, then wall time / timeout, job and
  * service state, exit code. The running glyph is confined to the Output divider;
  * the command frame stays neutral while the result and status change.
@@ -121,9 +122,12 @@ function bashFrame(node: UiNode, cx: PaintContext, height?: number): Block | und
 	let header: string | undefined;
 	if (term.header) {
 		const glyph =
-			stage === "failed" ? statusIcon(cx, "error")
-				: stage === "timed-out" ? statusIcon(cx, "warning")
-					: stage === "cancelled" ? statusIcon(cx, "aborted")
+			stage === "failed"
+				? statusIcon(cx, "error")
+				: stage === "timed-out"
+					? statusIcon(cx, "warning")
+					: stage === "cancelled"
+						? statusIcon(cx, "aborted")
 						: theme.fg("accent", theme.symbols.symbol("tool.bash"));
 		const line: StatusLine = { glyph, title, ...(term.intent ? { description: term.intent } : {}) };
 		header = statusLine(theme, line);
@@ -145,9 +149,12 @@ function bashFrame(node: UiNode, cx: PaintContext, height?: number): Block | und
 	// rails carry the upstream outcome colors; never recolor the command.
 	const bg = "toolSuccessBg";
 	const border =
-		stage === "failed" ? "error"
-			: stage === "timed-out" ? "warning"
-				: stage === "running" || stage === "background" || stage === "cancelled" ? "accent"
+		stage === "failed"
+			? "error"
+			: stage === "timed-out"
+				? "warning"
+				: stage === "running" || stage === "background" || stage === "cancelled"
+					? "accent"
 					: "dim";
 	const tone = { border, bg };
 	const warning = term.warning ? theme.fg("warning", bracketed(theme, term.warning)) : undefined;
@@ -158,14 +165,14 @@ function bashFrame(node: UiNode, cx: PaintContext, height?: number): Block | und
 		// Incomplete arguments retain the full-width editing surface. Once sealed, neither
 		// output nor its changing status may resize the command. Nested frames already
 		// paint against the whole available width and stay on that separate path.
-		const stageWidths = compactStage && term.copyInput !== undefined ? widths ?? {} : undefined;
+		const stageWidths = compactStage && term.copyInput !== undefined ? (widths ?? {}) : undefined;
 		const framed = { ...spec, bg, stage: stageWidths };
 		const paint = (frame: FrameSpec): Block & { sourceWidth: number; liveWidth: number } => {
 			const tags: (string | undefined)[] | undefined = header === undefined ? [] : undefined;
 			const sections = tags
 				? frame.sections.map((section, index) =>
-					index === 0 ? { ...section, tags: section.lines.map(() => "command") } : section,
-				)
+						index === 0 ? { ...section, tags: section.lines.map(() => "command") } : section,
+					)
 				: frame.sections;
 			const { rows, sourceWidth, liveWidth } = paintFrame(theme, width, { ...frame, sections }, tags);
 			return { rows, heading: tags ? Math.max(1, tags.lastIndexOf("command") + 1) : 1, sourceWidth, liveWidth };
@@ -196,8 +203,10 @@ function bashFrame(node: UiNode, cx: PaintContext, height?: number): Block | und
 					: capCommandLines(theme, source, inputLimit, sourceInner);
 		const available = room - input.length;
 		const shown =
-			visual.length <= available ? visual
-				: available > 1 ? tailRows(theme, visual, available - 1, inner)
+			visual.length <= available
+				? visual
+				: available > 1
+					? tailRows(theme, visual, available - 1, inner)
 					: visual.slice(-1);
 		const sections = spec.sections.map((section, index) => ({
 			...section,
@@ -219,23 +228,26 @@ function bashFrame(node: UiNode, cx: PaintContext, height?: number): Block | und
 	}
 
 	const run = node.children()[0];
-	// Tool commands the run invoked lead the output.
-	const cards: string[] = [];
+	// The output section: tool commands the run invoked lead what it printed.
+	const commands: string[] = [];
 	for (const child of run?.children() ?? []) {
 		if ((child.props() as { role?: string }).role !== "omp.tool.bash.command-tool") continue;
-		cards.push(...toolCommandRows(child, cx, frameInner(width), expanded));
+		commands.push(...toolCommandRows(child, cx, frameInner(width), expanded));
 	}
 	// Preserve the separate native placements and nested cards; the generic allocation fits
 	// the intact block or uses its compact status row instead of slicing through either.
 	const pictures = resultPictures(node, cx).length;
-	if (height !== undefined && (cards.length > 0 || pictures > 0)) return undefined;
+	if (height !== undefined && (commands.length > 0 || pictures > 0)) return undefined;
 	// Images the block draws as pictures under the card leave their placeholders out of the output.
 	const printed = nodeText(findChild(node, "output"));
 	const output = withoutDrawnPlaceholders(printed, props.term?.imageLinks, pictures);
 	const outputLines = output.trim().length > 0 ? ansiLines(output).map(line => theme.fg("toolOutput", line)) : [];
 	const limit = Math.min(term.previewLines ?? PREVIEW_WINDOW_ROWS, PREVIEW_WINDOW_ROWS);
-	const shown =
-		height !== undefined || expanded ? outputLines : tailRows(theme, outputLines, limit, frameInner(width));
+	const shown = [...commands];
+	if (commands.length > 0 && outputLines.length > 0) shown.push("");
+	shown.push(
+		...(height !== undefined || expanded ? outputLines : tailRows(theme, outputLines, limit, frameInner(width))),
+	);
 	const outputRows = warning === undefined ? shown : [...shown, warning];
 	const copyOutput =
 		term.copyOutput && stage !== "running" && stage !== "background"
@@ -249,7 +261,6 @@ function bashFrame(node: UiNode, cx: PaintContext, height?: number): Block | und
 			head: header,
 			sections: [
 				{ lines: inputRows },
-				...(cards.length > 0 ? [{ lines: cards, tone }] : []),
 				...(showOutput ? [{ label: outputLabel, lines: outputRows, action: copyInput, tone }] : []),
 			],
 			foot: stats.length > 0 ? stats.join(theme.fg("dim", theme.symbols.symbol("sep.dot"))) : undefined,
@@ -257,7 +268,7 @@ function bashFrame(node: UiNode, cx: PaintContext, height?: number): Block | und
 			footTone: tone,
 		},
 		outputLines,
-		cards.length === 0 && pictures === 0,
+		commands.length === 0 && pictures === 0,
 	);
 }
 

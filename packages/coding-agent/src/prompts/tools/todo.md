@@ -4,7 +4,7 @@ Params: `op` plus `list`, `items`, `task`, `phase` only (no `tasks` field). Exam
 - `{"op":"init","items":["Read config","Patch parser"]}`
 - `{"op":"done","task":"Read config"}`
 `task` is a task's verbatim text string (or array of them), NEVER a list index (1) or generated ID (task-1). Unique, stable task/phase names; lost text: view, NEVER guess.
-`append` requires `items`; omitted `phase` uses the in-progress task's phase, else the first pending task's phase, else the last open phase, else a new `Tasks` phase. Supply `phase` to target another phase; an empty name is invalid.
+`append` requires `items`; omitted `phase` uses the in-progress task's phase, else the first pending task's phase, else the last open phase, else a new `Tasks` phase. Supply `phase` to target another phase.
 Before work, init for 3+ steps, requested task sets, or new instructions. MUST list EVERY user item separately (phased/numbered/bulleted/N); NEVER omit or remember leftovers.
 After successful mutation: no active means earliest pending starts (phase order); multiple active means only earliest stays. Done out of order may rewind pointer but NEVER reopen completed. Mark done immediately; follow phase order.
 Append retires fully completed/abandoned phases from the current plan; unfinished phases retain their progress. Retired phases remain in historical snapshots, not current targets.

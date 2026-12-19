@@ -463,7 +463,7 @@ describe("IRC", () => {
 				isDisposed: () => false,
 				isStreaming: () => false,
 				planModeEnabled: () => false,
-				emitSessionEvent: async () => { },
+				emitSessionEvent: async () => {},
 				wakeForIrc: wake,
 			} as unknown as IrcBridgeHost);
 			const session = {
@@ -608,7 +608,7 @@ describe("IRC", () => {
 		});
 		it("defers an idle wake while a pooled yield contract is installed", async () => {
 			const { session, promptSpy } = realSession();
-			vi.spyOn(session, "refreshBaseSystemPrompt").mockResolvedValue(undefined);
+			vi.spyOn(session, "proposeHeadRefresh").mockResolvedValue(undefined);
 			let observations = 0;
 			session.setIrcWakeTurnObserver(() => () => {
 				observations++;

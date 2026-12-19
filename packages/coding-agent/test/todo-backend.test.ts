@@ -52,11 +52,12 @@ async function openSettings(session: AgentSession, settings: Settings) {
 		settings,
 		statusLine: createInteractiveModeContext().statusLine,
 		shell: {
-			focus: () => { },
+			focus: () => {},
+			native: () => false,
 			overlays: {
 				show: (factory: () => unknown) => {
 					createRoot(factory);
-					return { node: jsx("col", {}), closed: false, close: () => { } };
+					return { node: jsx("col", {}), closed: false, close: () => {} };
 				},
 			},
 		},
@@ -104,12 +105,12 @@ function tracker(id = "tracker", withApply = false): Tracker {
 				id,
 				apply: withApply
 					? async change => {
-						self.asked.push(change);
-						for (const resolve of waiting.splice(0)) resolve();
-						await self.applyHold;
-						if (self.applyError) throw self.applyError;
-						return { block: self.refusal !== undefined, reason: self.refusal };
-					}
+							self.asked.push(change);
+							for (const resolve of waiting.splice(0)) resolve();
+							await self.applyHold;
+							if (self.applyError) throw self.applyError;
+							return { block: self.refusal !== undefined, reason: self.refusal };
+						}
 					: undefined,
 				async replace(phases, ctx) {
 					self.calls.push({ phases, sessionId: ctx.sessionManager.getSessionId() });
@@ -490,16 +491,16 @@ describe("todo backend", () => {
 		const { session } = await open(
 			[
 				pi => {
-					attempt("blank label", () => pi.registerTodoBackend({ id: "a", label: "\x1b[0m ", replace() { } }));
-					attempt("blank description", () => pi.registerTodoBackend({ id: "b", description: " ", replace() { } }));
+					attempt("blank label", () => pi.registerTodoBackend({ id: "a", label: "\x1b[0m ", replace() {} }));
+					attempt("blank description", () => pi.registerTodoBackend({ id: "b", description: " ", replace() {} }));
 					// @ts-expect-error a JavaScript extension can pass anything
-					attempt("label not text", () => pi.registerTodoBackend({ id: "c", label: 42, replace() { } }));
-					attempt("native", () => pi.registerTodoBackend({ id: "native", replace() { } }));
-					attempt("two words", () => pi.registerTodoBackend({ id: "two words", replace() { } }));
+					attempt("label not text", () => pi.registerTodoBackend({ id: "c", label: 42, replace() {} }));
+					attempt("native", () => pi.registerTodoBackend({ id: "native", replace() {} }));
+					attempt("two words", () => pi.registerTodoBackend({ id: "two words", replace() {} }));
 					// @ts-expect-error a JavaScript extension can pass anything
 					attempt("no replace", () => pi.registerTodoBackend({ id: "no-replace" }));
 					// @ts-expect-error a JavaScript extension can pass anything
-					attempt("apply", () => pi.registerTodoBackend({ id: "bad-apply", replace() { }, apply: "yes" }));
+					attempt("apply", () => pi.registerTodoBackend({ id: "bad-apply", replace() {}, apply: "yes" }));
 					pi.registerTodoBackend({ id: "twice", replace: () => void called.push("first") });
 					pi.registerTodoBackend({ id: "twice", replace: () => void called.push("second") });
 				},
@@ -590,7 +591,7 @@ describe("todo backend", () => {
 
 	it("a backend its extension registers again while the session runs gets the list at the next commit, changed or not", async () => {
 		const called: string[] = [];
-		let again = () => { };
+		let again = () => {};
 		const { session } = await open(
 			[
 				pi => {
@@ -625,6 +626,18 @@ describe("todo backend", () => {
 			if (!tool) throw new Error("todo tool is not active");
 			return tool.execute("call", params, signal, undefined, context);
 		};
+		/** The todo tool without the wrappers the registered one sits behind. */
+		const bareTodo = (session: AgentSession): TodoTool =>
+			new TodoTool({
+				cwd: dir.path(),
+				hasUI: false,
+				getSessionFile: () => null,
+				getSessionSpawns: () => "*",
+				settings: session.settings,
+				getTodoPhases: () => session.getTodoPhases(),
+				setTodoPhases: phases => session.setTodoPhases(phases),
+				applyTodoChange: (change, commit, signal) => session.applyTodoChange(change, commit, signal),
+			});
 
 		it("an accepted change commits, and the backend then gets one replace of the committed list, even an unchanged one", async () => {
 			const backend = tracker("tracker", true);
@@ -752,16 +765,7 @@ describe("todo backend", () => {
 			] as const) {
 				const { session } = await open([...extensions], backend);
 				// The registered tool sits behind wrappers that defer its first step.
-				const result = new TodoTool({
-					cwd: dir.path(),
-					hasUI: false,
-					getSessionFile: () => null,
-					getSessionSpawns: () => "*",
-					settings: session.settings,
-					getTodoPhases: () => session.getTodoPhases(),
-					setTodoPhases: phases => session.setTodoPhases(phases),
-					applyTodoChange: (change, commit, signal) => session.applyTodoChange(change, commit, signal),
-				}).execute("call", { op: "init", items: ["a"] });
+				const result = bareTodo(session).execute("call", { op: "init", items: ["a"] });
 				expect(contents(session)).toEqual(["a"]);
 				await result;
 			}
@@ -779,7 +783,7 @@ describe("todo backend", () => {
 				model: undefined,
 				isIdle: () => true,
 				hasQueuedMessages: () => false,
-				abort: () => { },
+				abort: () => {},
 				programmatic: true,
 			};
 
@@ -949,7 +953,9 @@ describe("todo backend", () => {
 			const { session } = await open([backend.extension], "tracker");
 			const abort = new AbortController();
 			abort.abort();
-			const result = await call(session, { op: "init", items: ["a"] }, abort.signal);
+			// The registered tool's wrapper rejects an already-aborted call before the tool runs (see
+			// agent-session-acp-permission.test.ts); the tool itself must still leave the backend alone.
+			const result = await bareTodo(session).execute("call", { op: "init", items: ["a"] }, abort.signal);
 			await session.dispose();
 
 			expect(textOf(result)).toContain("aborted");
@@ -984,7 +990,7 @@ describe("todo backend", () => {
 			responses: MockResponse[],
 			options: Partial<CreateAgentSessionOptions> = {},
 		) {
-			const opened = await open([pi => pi.registerTodoBackend({ id: "veto", replace() { }, apply })], "veto", {
+			const opened = await open([pi => pi.registerTodoBackend({ id: "veto", replace() {}, apply })], "veto", {
 				model: getBundledModel("anthropic", "claude-sonnet-4-5"),
 				...options,
 			});
@@ -1086,7 +1092,7 @@ describe("todo backend", () => {
 					pi =>
 						pi.registerTodoBackend({
 							id: "ask",
-							replace() { },
+							replace() {},
 							async apply(_change, ctx) {
 								await ctx.ui.confirm("Allow?", "todo change");
 							},
@@ -1107,8 +1113,8 @@ describe("todo backend", () => {
 			};
 			const ui: ExtensionUIContext = { ...runner.getUIContext(), confirm };
 			await initializeExtensions(session, {
-				reportSendError: () => { },
-				reportRuntimeError: () => { },
+				reportSendError: () => {},
+				reportRuntimeError: () => {},
 				mode: "tui",
 				uiContext: ui,
 			});

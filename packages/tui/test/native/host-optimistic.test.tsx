@@ -172,6 +172,21 @@ describe("startHost optimistic native start in a Tern pane", () => {
 		expect(rows(h.out())).toContain("hello there");
 	});
 
+	it("never opens the surface when DA1 answers the hello batch while the driver starts", async () => {
+		// A terminal that inherited TERM_PROGRAM=tern from a Tern shell; xterm.js prints APC bodies holding non-ASCII.
+		const stdin = new Stdin();
+		const writes: string[] = [];
+		const surface = createSurface(() => ({ main: <text>hello there</text> }));
+		const host = await launch(
+			surface,
+			stdin,
+			{ env: TERN, probeTimeoutMs: 50, write: data => void writes.push(data) },
+			() => stdin.emit("data", Buffer.from(DA1 + DA1 + DA1)),
+		);
+		expect(host.native).toBe(false);
+		expect(writes.join("")).not.toContain("\x1b_tsp;o;");
+	});
+
 	it("falls back to rows when the terminal answers an unsupported version", async () => {
 		const h = await start(TERN);
 		h.feed(encodeTspJson("r", { r: "hello", v: 2, term: "tern", kinds: [] }));
@@ -200,9 +215,10 @@ it("waits for tmux's relayed hello past the direct-terminal deadline", async () 
 	const queries = Promise.withResolvers<void>();
 	const surface = createSurface(() => ({ main: <text>native through tmux</text> }));
 	const terminal = memoryTerminal({
-		columns: 48, rows: 20,
+		columns: 48,
+		rows: 20,
 		env: { TERM_PROGRAM: "tmux", TMUX: "fake,0,0", TMUX_PANE: "%3" },
-		driver: { tmux: args => args.at(-1) === "@tern-tsp" ? "1" : null },
+		driver: { tmux: args => (args.at(-1) === "@tern-tsp" ? "1" : null) },
 		onWrite: data => {
 			if (data.includes("\x1b_tsp;q;")) queries.resolve();
 		},
@@ -210,7 +226,9 @@ it("waits for tmux's relayed hello past the direct-terminal deadline", async () 
 	const starting = startHost({ surface, theme: () => loadThemeSync("dark"), driver: terminal.options });
 	try {
 		await queries.promise;
-		expect(await Promise.race([starting.then(() => "started"), Bun.sleep(350).then(() => "waiting")])).toBe("waiting");
+		expect(await Promise.race([starting.then(() => "started"), Bun.sleep(350).then(() => "waiting")])).toBe(
+			"waiting",
+		);
 		terminal.feed(HELLO_REPLY);
 		const host = await starting;
 		expect(host.native).toBe(true);
@@ -243,7 +261,8 @@ describe("startHost behind a Herdr relay", () => {
 		const classic = createSurface(() => ({ main: <text>classic document</text> }));
 		surface.focus(field!);
 		const terminal = memoryTerminal({
-			columns: 48, rows: 20,
+			columns: 48,
+			rows: 20,
 			env: { HERDR_PANE_ID: "old-pane", HERDR_NATIVE_TRANSPORT: "1" },
 			driver: { probeTimeoutMs: 1 },
 			answerBackground: () => null,
@@ -271,9 +290,15 @@ describe("startHost behind a Herdr relay", () => {
 			const before = visible();
 			const promoted = Promise.withResolvers<void>();
 			host.onChange(() => promoted.resolve());
-			terminal.feed(encodeTspJson("r", {
-				r: "hello", v: 1, term: "tern", kinds: ["col", "text", "editor"], hour12: true,
-			}) + DA1);
+			terminal.feed(
+				encodeTspJson("r", {
+					r: "hello",
+					v: 1,
+					term: "tern",
+					kinds: ["col", "text", "editor"],
+					hour12: true,
+				}) + DA1,
+			);
 			await promoted.promise;
 			expect(host.native).toBe(true);
 			expect(host.hour12).toBe(true);
@@ -286,15 +311,26 @@ describe("startHost behind a Herdr relay", () => {
 			host.renderNow();
 			expect(text()).toBe("x");
 			expect(peer.doc(id).tree("dock/0").p).toMatchObject({ text: "x" });
-			terminal.feed(encodeTspJson("e", {
-				ev: "edit", sf: id, id: "dock/0", from: 1, to: 1, text: "y", cursor: 2, len: 1,
-			}));
+			terminal.feed(
+				encodeTspJson("e", {
+					ev: "edit",
+					sf: id,
+					id: "dock/0",
+					from: 1,
+					to: 1,
+					text: "y",
+					cursor: 2,
+					len: 1,
+				}),
+			);
 			host.renderNow();
 			expect(text()).toBe("xy");
 			expect(peer.doc(id).tree("dock/0").p).toMatchObject({ text: "xy" });
 			expect(visible()).toContain("xy");
 			expect(visible()).not.toContain("native document");
-			expect(terminal.output.filter(chunk => chunk.includes("\x1b_tsp;f;")).every(chunk => rows(chunk) === "")).toBe(true);
+			expect(terminal.output.filter(chunk => chunk.includes("\x1b_tsp;f;")).every(chunk => rows(chunk) === "")).toBe(
+				true,
+			);
 			const stable = terminal.output.length;
 			host.renderNow();
 			expect(terminal.output).toHaveLength(stable);
@@ -358,7 +394,8 @@ describe("startHost behind a Herdr relay", () => {
 	it("does not start a surface after a silent relay's host stopped", async () => {
 		const surface = createSurface(() => ({ main: <text>classic fallback</text> }));
 		const terminal = memoryTerminal({
-			columns: 40, rows: 16,
+			columns: 40,
+			rows: 16,
 			env: { HERDR_PANE_ID: "old-pane", HERDR_NATIVE_TRANSPORT: "1" },
 			driver: { probeTimeoutMs: 1 },
 			answerBackground: () => null,

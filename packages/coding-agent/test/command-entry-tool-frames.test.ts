@@ -8,6 +8,7 @@ import { ModelRegistry } from "../src/config/model-registry";
 import { resetSettingsForTest, Settings } from "../src/config/settings";
 import { presentUsageRow } from "../src/modes/controllers/event-blocks";
 import { InteractiveMode } from "../src/modes/interactive-mode";
+import { USAGE_ITEMS } from "../src/modes/view-model/overlays/usage-row";
 import { AgentSession } from "../src/session/agent-session";
 import { SessionManager } from "../src/session/session-manager";
 import type { EvalToolDetails } from "../src/tools/details/eval";
@@ -85,7 +86,11 @@ async function mountCompletedFrames(): Promise<void> {
 	const text = Array.from({ length: 51 }, (_, index) => `BASH_OUT_${index}`).join("\n");
 	bash.updateResult({ content: [{ type: "text", text }], details: { exitCode: 0 } }, false);
 	mountSettled(bash);
-	presentUsageRow(mode, { usage: { input: 11, output: 7, cacheRead: 0, cacheWrite: 0 }, durationMs: 1000 });
+	presentUsageRow(mode, {
+		usage: { input: 11, output: 7, cacheRead: 0, cacheWrite: 0 },
+		durationMs: 1000,
+		items: new Set(USAGE_ITEMS),
+	});
 	await terminal.waitFor(rows => rows.some(row => row.includes("7.0/s")));
 	expect(terminal.scrollback()).toContain(prior[0]!);
 	Object.defineProperty(session, "isStreaming", { configurable: true, get: () => true });

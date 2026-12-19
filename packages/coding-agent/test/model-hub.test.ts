@@ -122,7 +122,7 @@ function makeRegistry(models: () => Model[], overrides: RegistryOverrides = {}):
 	const getAll = overrides.getAll ?? models;
 	return {
 		refreshIfStale: overrides.refreshIfStale ?? (async () => false),
-		refreshProvider: overrides.refreshProvider ?? (async () => { }),
+		refreshProvider: overrides.refreshProvider ?? (async () => {}),
 		getError: () => undefined,
 		getAvailable: overrides.getAvailable ?? models,
 		getAll,
@@ -251,10 +251,10 @@ describe("ModelHub", () => {
 				modelRegistry: makeRegistry(() => [model]),
 				scopedModels: [{ model }],
 				effectiveServiceTier: () => undefined,
-				refreshScopedModels: async () => { },
+				refreshScopedModels: async () => {},
 			},
 			settings,
-			showStatus: () => { },
+			showStatus: () => {},
 			showError: (message: string) => {
 				throw new Error(message);
 			},
@@ -359,9 +359,9 @@ describe("ModelHub", () => {
 			const source = createModelBrowserSource(settings);
 			const resolve = vi.spyOn(source, "resolveRoleValue");
 			const hub = new ModelHubState(source, registry, [{ model: CHAT }], {
-				onAssign: () => { },
-				onUnassign: () => { },
-				onCancel: () => { },
+				onAssign: () => {},
+				onUnassign: () => {},
+				onCancel: () => {},
 			});
 			try {
 				expect(hub.roles.image?.model).toBe(IMAGE);
@@ -461,6 +461,16 @@ describe("ModelHub", () => {
 			expect(assignment(onAssign)).toMatchObject({ model: GPT_55, role: "default", scope: "global" });
 		});
 
+		test("on a model preset, thinking-only edits keep the session's model and pick no scope", () => {
+			const settings = Settings.isolated({ modelRoleStorage: "project" });
+			settings.setModelRole("default", "openai/gpt-5.5");
+			cfgModelPresets.setEntry(settings, "p", { modelRoles: { default: "openai/gpt-5.6" } });
+			settings.setSessionModelPreset({ preset: "p" });
+			const { hub, onAssign } = createHub([GPT_55, GPT_56], { scoped: true, settings });
+			press(hub, UP, ENTER, "t", RIGHT, ENTER); // DEFAULT row: thinking inherit → off.
+			expect(assignment(onAssign)).toMatchObject({ model: GPT_56, role: "default", scope: undefined });
+		});
+
 		test("x clears a configured role back to auto-selection", () => {
 			const settings = Settings.isolated({ modelRoles: { smol: "test/model-a" } });
 			// Emulate the controller: clearing deletes the persisted role.
@@ -487,9 +497,9 @@ describe("ModelHub", () => {
 		test("while searching, the hop skips Roles and providers without matches", () => {
 			const { hub } = createHub([makeModel("openrouter", "z-ai/glm-5.2"), makeModel("custom-provider", "other")]);
 			press(hub, ..."z-ai", LEFT, DOWN); // sidebar focus; DOWN skips custom-provider (0 matches)
-			expect(screen(hub)).toContain("openrouter ·");
+			expect(screen(hub)).toContain("OpenRouter ·");
 			press(hub, UP, UP); // back to All models, then past Roles, wrapping to the last provider with matches
-			expect(screen(hub)).toContain("openrouter ·");
+			expect(screen(hub)).toContain("OpenRouter ·");
 		});
 
 		test("keeps focus on a surviving provider when the focused entry vanishes on refresh", async () => {
@@ -518,7 +528,7 @@ describe("ModelHub", () => {
 
 		test("wheel over the sidebar never changes the active scope or schedules refreshes", () => {
 			vi.useFakeTimers();
-			const refreshProvider = vi.fn(async () => { });
+			const refreshProvider = vi.fn(async () => {});
 			const { hub } = createHub([PROV_A, PROV_B], { registry: { refreshProvider } });
 			for (const report of ["\x1b[<65;3;10M", "\x1b[<65;3;10M", "\x1b[<64;3;10M"]) {
 				press(hub, report); // SGR wheel down/up at column 3 (the sidebar)
@@ -560,7 +570,7 @@ describe("ModelHub", () => {
 			});
 			await settle();
 			expect(screen(hub)).toContain("prov-a");
-			expect(screen(hub).includes("lm-studio")).toBe(visible);
+			expect(screen(hub).includes("LM Studio")).toBe(visible);
 		});
 
 		test.each([true, false])("open-time refresh re-probes a hidden local once (up: %p)", async up => {
@@ -575,7 +585,7 @@ describe("ModelHub", () => {
 			});
 			await settle();
 			expect(refreshIfStale).toHaveBeenCalledTimes(1);
-			expect(screen(hub).includes("lm-studio")).toBe(up);
+			expect(screen(hub).includes("LM Studio")).toBe(up);
 			expect(screen(hub).includes("local-model")).toBe(up);
 		});
 
@@ -667,14 +677,15 @@ describe("ModelHub", () => {
 		});
 
 		test("ctrl+←/→ and p/P switch between saved model presets from the Roles view", () => {
-			const settings = Settings.isolated({ modelRoles: { default: "test/model-a" } });
+			const settings = Settings.isolated();
 			const presets: Record<string, string> = { alpha: "test/model-a", beta: "test/model-b", gamma: "test/model-c" };
 			for (const name in presets) {
 				cfgModelPresets.setEntry(settings, name, { modelRoles: { default: presets[name] } });
 			}
-			// Mirror the controller: applying a preset writes its roles; "beta" is refused and writes nothing.
+			settings.setSessionModelPreset({ preset: "alpha" });
+			// Mirror the controller: applying a preset puts the session on it; "beta" is refused and changes nothing.
 			const onSwitchPreset = vi.fn((name: string) => {
-				if (name !== "beta") settings.setModelRole("default", presets[name]);
+				if (name !== "beta") settings.setSessionModelPreset({ preset: name });
 			});
 			const { hub } = createHub([MODEL_A, MODEL_B, MODEL_C], {
 				scoped: true,
@@ -1147,7 +1158,7 @@ describe("ModelHub", () => {
 		test("search inside a provider scope keeps that provider's model (#4522) until it loses every match", () => {
 			const { hub } = createHub([makeModel("openrouter", "z-ai/glm-5.2"), makeModel("custom-provider", "glm-5.2")]);
 			press(hub, DOWN, DOWN); // All models → custom-provider → openrouter
-			expect(screen(hub)).toContain("openrouter ·");
+			expect(screen(hub)).toContain("OpenRouter ·");
 			press(hub, ..."glm-5.2", ENTER);
 			expect(footer(hub)).toContain("z-ai/glm-5.2 →");
 			press(hub, ESC, ..."-missing"); // close the strip; the scope then falls back to All models
@@ -1186,7 +1197,7 @@ describe("ModelHub", () => {
 				registry: { getAvailable: () => [] },
 			});
 			press(hub, DOWN); // All models → locked anthropic (separator skipped)
-			expectText(screen(hub), ["anthropic has no credentials configured", "claude-locked-test"]);
+			expectText(screen(hub), ["Anthropic has no credentials configured", "claude-locked-test"]);
 			press(hub, ENTER);
 			expect(onLoginRequest).toHaveBeenCalledWith("anthropic");
 			expect(screen(hub)).not.toContain("All available models");
@@ -1201,7 +1212,7 @@ describe("ModelHub", () => {
 		const CREDENTIALS = { refreshCommandCredentials: true };
 
 		test("a fresh catalog opens without discovery; providers auto-refresh once per process; F5 re-fetches", async () => {
-			const refreshProvider = vi.fn<ModelRegistry["refreshProvider"]>(async () => { });
+			const refreshProvider = vi.fn<ModelRegistry["refreshProvider"]>(async () => {});
 			const refreshIfStale = vi.fn(async () => false);
 			const onCatalogRefreshed = vi.fn(async () => undefined);
 			const registry = { refreshProvider, refreshIfStale };
@@ -1222,7 +1233,7 @@ describe("ModelHub", () => {
 		});
 
 		test("F5 during the hover debounce upgrades the pending catalog refresh", async () => {
-			const refreshProvider = vi.fn(async () => { });
+			const refreshProvider = vi.fn(async () => {});
 			const { hub } = createHub([PROV_A], { registry: { refreshProvider } });
 			press(hub, DOWN, F5); // F5 before the 120ms debounce fires
 			await Bun.sleep(40);

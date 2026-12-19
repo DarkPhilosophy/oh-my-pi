@@ -76,7 +76,7 @@ async function runWithYield<T>(session: AgentSession, fn: () => T | Promise<T>):
  * Installs a `pause` tool whose calls run one at a time (each gives up when aborted while waiting on the calls
  * before it) and whose first execution blocks until released or aborted.
  */
-function pauseTool(session: AgentSession, options: { interruptible?: boolean } = {}) {
+async function pauseTool(session: AgentSession, options: { interruptible?: boolean } = {}) {
 	const started = Promise.withResolvers<void>();
 	const released = Promise.withResolvers<void>();
 	const aborted = Promise.withResolvers<void>();
@@ -101,6 +101,8 @@ function pauseTool(session: AgentSession, options: { interruptible?: boolean } =
 		},
 	};
 	session.agent.setTools([tool]);
+	// Out-of-band tools reach the wire at the next fold; the empty transcript allows one now.
+	await session.proposeHeadRefresh();
 	return {
 		started: () => withTimeout(started.promise, 2_000, "tool did not start"),
 		release: () => released.resolve(),
@@ -112,10 +114,10 @@ function pauseTool(session: AgentSession, options: { interruptible?: boolean } =
 /** A first model call that stays in flight until aborted; resolves `started` once requested. */
 const slowTurn =
 	(started: PromiseWithResolvers<void>): MockHandler =>
-		() => {
-			started.resolve();
-			return { content: ["slow response"], delayMs: 60_000 };
-		};
+	() => {
+		started.resolve();
+		return { content: ["slow response"], delayMs: 60_000 };
+	};
 
 function nextUserMessage(session: AgentSession, expected: string): Promise<void> {
 	const { promise, resolve } = Promise.withResolvers<void>();
@@ -292,7 +294,9 @@ describe("AgentSession queued steer delivery", () => {
 		await session.abort({ reason: USER_INTERRUPT_LABEL });
 		await session.waitForIdle();
 
-		expect(session.messages.some(message => message.role === "assistant" && message.stopReason === "aborted")).toBe(true);
+		expect(session.messages.some(message => message.role === "assistant" && message.stopReason === "aborted")).toBe(
+			true,
+		);
 		expect(mock.calls).toHaveLength(3);
 		expect(sent(mock, 2)).toContain("second queued");
 		expect(session.agent.hasQueuedMessages()).toBe(false);
@@ -316,7 +320,7 @@ describe("AgentSession queued steer delivery", () => {
 			const requested = Promise.withResolvers<void>();
 			const first = during === "request" ? slowTurn(requested) : { content: ["checking", PAUSE_CALL] };
 			const { session, mock } = createSession([first, "resumed"]);
-			const tool = pauseTool(session);
+			const tool = await pauseTool(session);
 
 			const run = session.prompt("hello");
 			await (during === "request" ? requested.promise : tool.started());
@@ -369,9 +373,9 @@ describe("AgentSession queued steer delivery", () => {
 		const ctx = createInteractiveModeContext({
 			session,
 			sessionManager,
-			eventController: { resetTranscriptAnchors: () => { } },
+			eventController: { resetTranscriptAnchors: () => {} },
 			cancelPendingSubmission: () => false,
-			cancelGoalContinuation: () => { },
+			cancelGoalContinuation: () => {},
 		});
 		const run = session.prompt(pending.text, { submittedAt: pending.submittedAt });
 		await started.promise;
@@ -476,7 +480,7 @@ describe("AgentSession queued steer delivery", () => {
 	for (const [name, interrupt] of toolInterrupts) {
 		it(`answers ${name}`, async () => {
 			const { session, mock } = createSession([{ content: [PAUSE_CALL] }, "answered"]);
-			const tool = pauseTool(session);
+			const tool = await pauseTool(session);
 			const run = session.prompt("start");
 			await tool.started();
 			await interrupt(session, tool.release);
@@ -491,7 +495,7 @@ describe("AgentSession queued steer delivery", () => {
 
 	it("a second empty Enter while the interrupt's continuation prepares its request does not interrupt it again", async () => {
 		const { session, mock } = createSession([{ content: [PAUSE_CALL] }, "answered"]);
-		const tool = pauseTool(session);
+		const tool = await pauseTool(session);
 		const ctx = createInteractiveModeContext({
 			session,
 			sessionManager: session.sessionManager,
@@ -644,15 +648,15 @@ describe("AgentSession queued steer delivery", () => {
 					kind === "prompt"
 						? session.prompt(chip(name), { streamingBehavior: "steer" })
 						: session.promptCustomMessage(
-							{
-								customType: "skill-prompt",
-								content: `Expanded review context for ${name}`,
-								display: true,
-								attribution: "user",
-								details: { name: "reviewer", args: `ultrathink ${name}` },
-							},
-							{ streamingBehavior: "followUp", queueChipText: chip(name) },
-						);
+								{
+									customType: "skill-prompt",
+									content: `Expanded review context for ${name}`,
+									display: true,
+									attribution: "user",
+									details: { name: "reviewer", args: `ultrathink ${name}` },
+								},
+								{ streamingBehavior: "followUp", queueChipText: chip(name) },
+							);
 				let remaining: readonly AgentMessage[] = [];
 				let pendingAtFirstRecord: readonly string[] | undefined;
 				let removedAfterClaim: boolean | undefined;
@@ -938,7 +942,7 @@ describe("AgentSession queued steer delivery", () => {
 				const calls = ["first", "second"].map(value => ({ ...PAUSE_CALL, id: value, arguments: { value } }));
 				const { session } = createSession([{ content: calls }, "steered"]);
 				// "wait" mode spares only side-effecting work; interruptible waits are cut short in either mode.
-				const tool = pauseTool(session, { interruptible: mode === "immediate" });
+				const tool = await pauseTool(session, { interruptible: mode === "immediate" });
 				session.setInterruptMode(mode);
 				session.setSteeringMode("one-at-a-time");
 				session.setFollowUpMode("one-at-a-time");

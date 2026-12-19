@@ -25,9 +25,10 @@ function mount(
 				doc,
 				deps: {
 					getAvailableModels: () => [],
-					resolveModel: selector => resolveModelOverride([selector], {
-						getAvailable: options.deps?.getAvailableModels ?? (() => []),
-					}).model,
+					resolveModel: selector =>
+						resolveModelOverride([selector], {
+							getAvailable: options.deps?.getAvailableModels ?? (() => []),
+						}).model,
 					mruOrder: [],
 					defaultToolNames: new Set(["read", "grep", "glob"]),
 					scopedModels: [],
@@ -37,7 +38,7 @@ function mount(
 				callbacks: {
 					loadDoc: async () => ({ advisors: [] }),
 					save: async (scope, value) => void saved.push({ scope, doc: structuredClone(value) }),
-					close: () => { },
+					close: () => {},
 					notify: message => notices.push(message),
 					...options.effects,
 				},
@@ -94,7 +95,7 @@ test.each([false, true])(
 	},
 );
 
-test("moves a single selection marker from the active roster to the advisor settings and back", async () => {
+test("moves a single selection marker from the active roster to the advisor's fields and edits them in place", async () => {
 	using ui = mount(
 		{ advisors: [{ name: "Architecture", reviewInterval: 7 }] },
 		{ effects: { loadDoc: async () => ({ advisors: [{ name: "Global reviewer" }] }) } },
@@ -110,14 +111,16 @@ test("moves a single selection marker from the active roster to the advisor sett
 	expect(ui.text()).toContain("Global reviewer");
 	expect(focused()).toEqual([expect.stringContaining("Architecture")]);
 	ui.press("enter");
-	expect(focused()).toEqual([expect.stringMatching(/Enabled\s+true/)]);
+	expect(focused()).toEqual([expect.stringMatching(/Enabled\s+on/)]);
 	expect(ui.text()).toMatch(/Review interval\s+7/);
 	ui.press("down");
-	expect(focused()).toEqual([expect.stringContaining(`${cursor} Name`)]);
+	expect(focused()).toEqual([expect.stringContaining("Name")]);
+	// The name is edited in its own row: the marker stays on it and the rest of the page stays drawn.
 	ui.press("enter");
-	expect(focused()).toEqual([]);
+	expect(focused()).toEqual([expect.stringContaining("Name")]);
+	expect(ui.text()).toMatch(/Review interval\s+7/);
 	ui.press("escape");
-	expect(focused()).toEqual([expect.stringContaining(`${cursor} Name`)]);
+	expect(focused()).toEqual([expect.stringContaining("Name")]);
 	ui.press("escape");
 	expect(focused()).toEqual([expect.stringContaining("Architecture")]);
 });
@@ -136,8 +139,28 @@ test("paints full-height roster and preview without leaking control sequences fr
 	expect(ui.text()).not.toContain("read, grep, glob (default)");
 	point(ui, "Sec urity review");
 	point(ui, "Instructions", "editor");
-	expect(ui.lines().find(line => line.includes("Instructions —"))).toContain("Sec urity review");
+	// The instructions open in place under the sanitized advisor's heading, beside its other fields.
+	expect(ui.lines()[1]?.slice(45)).toContain("Sec urity review");
+	expect(ui.text()).toContain("external editor");
+	expect(ui.text()).toMatch(/Tools\s+read, grep, glob \(default\)/);
 	expect(ui.render().join("\n")).not.toContain("\x1b[31m");
+});
+
+test("edits a previewed advisor's field with one click and keeps its full instructions on screen while editing them", async () => {
+	const instructions = Array.from({ length: 6 }, (_, i) => `Rule ${i + 1}: stay quiet unless it matters.`).join("\n");
+	using ui = mount({ advisors: [{ name: "Reviewer", instructions }] });
+	// Straight from the roster's preview: no separate edit screen to open first.
+	point(ui, "Review interval", "editor");
+	ui.press("backspace");
+	ui.handleInput("3");
+	ui.press("enter");
+	expect(ui.text()).toMatch(/Review interval\s+3/);
+	point(ui, "Instructions", "editor");
+	for (let rule = 1; rule <= 6; rule++) expect(ui.text()).toContain(`Rule ${rule}:`);
+	ui.press("escape", "escape");
+	point(ui, "Save & apply");
+	await Promise.resolve();
+	expect(ui.saved[0]?.doc.advisors).toEqual([{ name: "Reviewer", instructions, reviewInterval: 3 }]);
 });
 
 test("uses ASCII enabled and disabled marks and ASCII key hints", () => {
@@ -147,7 +170,7 @@ test("uses ASCII enabled and disabled marks and ASCII key hints", () => {
 		using ui = mount({ advisors: [{ name: "Active" }, { name: "Disabled", enabled: false }] });
 		expect(ui.text()).toContain("[x] Active");
 		expect(ui.text()).toContain("[ ] Disabled");
-		expect(ui.text()).toContain("[x] on");
+		expect(ui.text()).toMatch(/\[x\]\s+Enabled\s+on/);
 		expect(ui.lines().at(-2)).not.toMatch(/[^\x20-\x7e]/);
 		point(ui, "Active");
 		expect(ui.lines().at(-2)).not.toMatch(/[^\x20-\x7e]/);

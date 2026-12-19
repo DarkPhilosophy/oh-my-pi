@@ -219,7 +219,7 @@ export function createPersistedSubagentReviverFactory(
 			taskDepth++;
 			parentId = registry.get(parentId)?.parentId;
 		}
-		return async expectedRef => {
+		return async (expectedRef, wait) => {
 			// Live root state is read per revive, so a later `/new` or cwd move is followed.
 			const root = ctx.session;
 			const spec: PersistedReviveSpec = {
@@ -255,7 +255,7 @@ export function createPersistedSubagentReviverFactory(
 				revivePersistedSubagent(here, expected, advisorScope);
 			// Worker mode: a revival is placed like a fresh spawn (main thread or a worker).
 			const pool = subagentWorkerPool(ctx.settings);
-			return pool ? revivePersistedPlaced(pool, spec, expectedRef, reviveHere) : reviveHere(spec, expectedRef);
+			return pool ? revivePersistedPlaced(pool, spec, expectedRef, reviveHere, wait) : reviveHere(spec, expectedRef);
 		};
 	};
 }

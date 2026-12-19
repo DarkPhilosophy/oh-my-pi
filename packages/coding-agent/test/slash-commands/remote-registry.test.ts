@@ -20,6 +20,7 @@ describe("remote slash-command registry", () => {
 				skills: [],
 				setSlashCommands() {},
 				sessionManager: { getCwd: () => "." },
+				isSpotlightCompactionAvailable: () => false,
 			},
 			async () => [],
 			{ includeClientOwnedBuiltins: true },
@@ -29,11 +30,13 @@ describe("remote slash-command registry", () => {
 	it("marks dynamic plugin commands daemon-owned in the combined palette", async () => {
 		const commands = await buildAvailableSlashCommands(
 			{
-				extensionRunner: { getRegisteredCommands: () => [{ name: "plugin:custom", description: "Plugin" }] },
+				// `plugin:` would name the `/plugins` builtin's alias, which ACP dispatch captures first.
+				extensionRunner: { getRegisteredCommands: () => [{ name: "acme:custom", description: "Plugin" }] },
 				customCommands: [{ command: { name: "custom:prompt", description: "Custom" } }],
 				skills: [],
 				setSlashCommands() {},
 				sessionManager: { getCwd: () => "." },
+				isSpotlightCompactionAvailable: () => false,
 			} as never,
 			async () => [],
 			{ includeClientOwnedBuiltins: true },
@@ -42,7 +45,7 @@ describe("remote slash-command registry", () => {
 		expect(byName.settings.owner).toBe("client");
 		expect(byName.hotkeys.owner).toBe("client");
 		expect(byName.model.owner).toBe("daemon");
-		expect(byName["plugin:custom"].owner).toBe("daemon");
+		expect(byName["acme:custom"].owner).toBe("daemon");
 		expect(byName["custom:prompt"].owner).toBe("daemon");
 		expect(getClientOwnedBuiltinSlashCommands().some(command => command.name === "settings")).toBe(true);
 	});

@@ -17,7 +17,12 @@
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
-import { providerAccessOff, providerManageUrl, providerRequiredScope } from "@oh-my-pi/pi-catalog/compat/auth";
+import {
+	providerAccessOff,
+	providerDisplayName,
+	providerManageUrl,
+	providerRequiredScope,
+} from "@oh-my-pi/pi-catalog/compat/auth";
 import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { MODEL_KINDS, type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
@@ -27,7 +32,6 @@ import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { isValidModelPresetName } from "../../../config/model-presets";
 import { formatModelSelectorValue, parseExactModelSelectorWithRouting } from "../../../config/model-selector";
 import { configuredProviderIconValue, ternLogo } from "../../../config/provider-icons";
-import { connectedProviderName } from "../../../modes/view-model/chrome/format";
 import {
 	buildSessionModelScope,
 	CHAT_MODEL_ROLE_IDS,
@@ -94,35 +98,35 @@ export interface StripChip {
 /** The footer strip: chips to pick from, or a name field. */
 export type StripState =
 	| {
-		kind: "role" | "scope" | "thinking";
-		item: ModelBrowserItem;
-		chips: StripChip[];
-		index: number;
-		role?: string;
-		/** A thinking strip editing a fallback-chain entry instead of a role. */
-		fallbackIndex?: number;
-		scope?: ModelRoleSelectionScope;
-		/** Land back on the Roles view when a scope or thinking strip closes. */
-		returnToRoles: boolean;
-		/** The thinking level already committed. */
-		initialThinkingLevel?: ConfiguredThinkingLevel;
-	}
+			kind: "role" | "scope" | "thinking";
+			item: ModelBrowserItem;
+			chips: StripChip[];
+			index: number;
+			role?: string;
+			/** A thinking strip editing a fallback-chain entry instead of a role. */
+			fallbackIndex?: number;
+			scope?: ModelRoleSelectionScope;
+			/** Land back on the Roles view when a scope or thinking strip closes. */
+			returnToRoles: boolean;
+			/** The thinking level already committed. */
+			initialThinkingLevel?: ConfiguredThinkingLevel;
+	  }
 	| {
-		kind: "name";
-		purpose: "role" | "preset";
-		field: LineState;
-		/** Why the last submitted name was refused. */
-		error?: string;
-	}
+			kind: "name";
+			purpose: "role" | "preset";
+			field: LineState;
+			/** Why the last submitted name was refused. */
+			error?: string;
+	  }
 	| {
-		kind: "name";
-		purpose: "compaction";
-		model: Model;
-		field: LineState;
-		error?: string;
-		/** The warning a second Enter on the same `value` accepts. */
-		confirm?: { value: string; message: string };
-	};
+			kind: "name";
+			purpose: "compaction";
+			model: Model;
+			field: LineState;
+			error?: string;
+			/** The warning a second Enter on the same `value` accepts. */
+			confirm?: { value: string; message: string };
+	  };
 
 /** A Roles-view command (keys and action buttons share it). */
 export type RolesAction =
@@ -670,9 +674,9 @@ export class ModelHubState {
 				const color = this.source.getRoleInfo(chip.role ?? "").color ?? "muted";
 				return chip.action === "unassign"
 					? [
-						{ s: color, t: `${symbol("status.enabled")} ${chip.label}` },
-						{ s: "dim", t: ` ${symbol("status.success")}` },
-					]
+							{ s: color, t: `${symbol("status.enabled")} ${chip.label}` },
+							{ s: "dim", t: ` ${symbol("status.success")}` },
+						]
 					: [{ s: color, t: chip.label }];
 			}
 			case "scope":
@@ -773,10 +777,7 @@ export class ModelHubState {
 		const providerEntryOf = (providerId: string, isLocked: boolean): SidebarEntry => ({
 			id: `provider:${providerId}`,
 			kind: "provider",
-			// A locked provider has no linked account yet, so only unlocked ones take the connected name.
-			label: isLocked
-				? providerId
-				: `${connectedProviderName(providerId)}${this.accessOff(providerId) ? " (off)" : ""}`,
+			label: `${providerDisplayName(providerId)}${!isLocked && this.accessOff(providerId) ? " (off)" : ""}`,
 			providerId,
 			locked: isLocked,
 			...(isLocked ? {} : { annotation: String(available.get(providerId) ?? 0) }),
@@ -1105,9 +1106,9 @@ export class ModelHubState {
 		const value = scope === "project" ? this.source.getProjectModelRole(role) : this.source.getGlobalModelRole(role);
 		const allModels = this.scoped
 			? scopedRolePool(
-				this.#scopedModels.map(entry => entry.model),
-				this.registry,
-			)
+					this.#scopedModels.map(entry => entry.model),
+					this.registry,
+				)
 			: this.registry.getAll("all");
 		const lookup: ModelRoleLookup = {
 			getModelRole: other =>

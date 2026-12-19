@@ -353,6 +353,17 @@ describe("TodoTool operations", () => {
 		]);
 	});
 
+	it("treats an empty phase on append like an omitted one", async () => {
+		const { run } = await init({ A: ["a1"], B: ["b1"] });
+		await run({ op: "start", task: "b1" });
+		const result = await run({ op: "append", phase: "", items: ["b2"] });
+		expect(result.isError).toBeUndefined();
+		expect(layout(result.details?.phases)).toEqual([
+			["A", ["a1"]],
+			["B", ["b1", "b2"]],
+		]);
+	});
+
 	it("uses the first pending phase when no task is active, skipping closed phases", async () => {
 		const { run } = setup([
 			{ name: "Done", tasks: [{ content: "wait", status: "completed" }] },
@@ -457,6 +468,8 @@ describe("TodoTool lenient argument shapes", () => {
 	const stale: TodoPhase[] = [{ name: "Old", tasks: [pending("Stale")] }];
 	it.each<[Record<string, unknown>, TodoPhase[], "init" | "append", (string | string[])[][]]>([
 		[{ op: "init", items: ["A", "B"] }, [], "init", [["Tasks", ["A", "B"]]]],
+		// A model JSON-encoded the whole operation into `op` instead of sending its fields.
+		[{ op: '{"op":"append","phase":"Work","items":["Second"]}' }, work, "append", [["Work", ["First", "Second"]]]],
 		[{ op: "init", phase: "Cleanup", items: ["A"] }, [], "init", [["Cleanup", ["A"]]]],
 		// #17346: an empty placeholder list falls back to flat items; a non-empty one wins over them.
 		[{ op: "init", list: [], items: ["A"] }, stale, "init", [["Tasks", ["A"]]]],
@@ -596,8 +609,8 @@ describe("selectCollapsedTodos walking viewport (#5873)", () => {
 	const upTo = (n: number) => (task: TodoItem) => Number(task.content.slice(5)) <= n;
 	const only =
 		(...ns: number[]) =>
-			(task: TodoItem) =>
-				ns.includes(Number(task.content.slice(5)));
+		(task: TodoItem) =>
+			ns.includes(Number(task.content.slice(5)));
 	const done = (content: string, status: TodoStatus = "completed"): TodoItem => ({ content, status });
 	const cur: TodoItem = { content: "cur", status: "in_progress" };
 	const next = pending("next");

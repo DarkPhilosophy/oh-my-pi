@@ -5,13 +5,9 @@
  */
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model, UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { Accessor } from "@oh-my-pi/pi-tui";
-import type {
-	AdvisorConfig,
-	AdvisorConfigScope,
-	AdvisorSyncBacklog,
-	WatchdogConfigDoc,
-} from "../../../advisor/advisor-config-types";
+import type { AdvisorConfigScope, AdvisorSyncBacklog, WatchdogConfigDoc } from "../../../advisor/advisor-config-types";
 
 /** One live advisor's usage, as the session reports it. */
 export interface AdvisorConfigStat {
@@ -94,12 +90,6 @@ export function formatAdvisorTools(tools: readonly string[] | undefined): string
 	return tools.length > 0 ? tools.join(", ") : "no tools";
 }
 
-/** Mode plus interval, one line. */
-export function formatReviewCadence(advisor: AdvisorConfig): string {
-	const interval = advisor.reviewInterval ?? 1;
-	return `${advisor.reviewMode ?? "turn"} · every ${interval} eligible update${interval === 1 ? "" : "s"}`;
-}
-
 /** What one explicit catch-up policy does. */
 export function describeSyncBacklogMode(mode: AdvisorSyncBacklog): string {
 	if (mode === "off") return "Never wait for this advisor's backlog.";
@@ -120,6 +110,7 @@ export interface ModelEntry {
 	/** `provider/id`. */
 	readonly selector: string;
 	readonly provider: string;
+	readonly providerLabel: string;
 	readonly id: string;
 	readonly model: Model;
 	/** In the "Recent" group. */
@@ -135,6 +126,7 @@ export function modelCatalogue(models: readonly Model[], mruOrder: readonly stri
 			entries.set(selector, {
 				selector,
 				provider: model.provider,
+				providerLabel: providerDisplayName(model.provider),
 				id: model.id,
 				model,
 				recent: mruOrder.includes(selector),

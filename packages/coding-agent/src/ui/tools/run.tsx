@@ -6,9 +6,8 @@
  * card (`src/ui/styles/tools/run.ts`).
  */
 import * as path from "node:path";
-import { formatBytes, getProjectDir, sanitizeText } from "@oh-my-pi/pi-utils";
+import { flattenLine, formatBytes, getProjectDir, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
-import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import { replaceTabs, truncate } from "@oh-my-pi/pi-tui/text/width";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import {

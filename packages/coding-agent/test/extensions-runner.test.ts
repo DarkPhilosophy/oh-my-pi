@@ -30,6 +30,7 @@ import {
 	testSetSessionShutdownHandlerTimeoutMs,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type {
+	ContextEvent,
 	Extension,
 	ExtensionActions,
 	ExtensionContextActions,
@@ -89,30 +90,30 @@ const expectTimeout = (extensionPath: string, event: string) => ({
 });
 
 const actions = (overrides: Partial<ExtensionActions> = {}): ExtensionActions => ({
-	sendMessage: () => { },
-	sendUserMessage: async () => { },
-	appendEntry: () => { },
-	setLabel: () => { },
+	sendMessage: () => {},
+	sendUserMessage: async () => {},
+	appendEntry: () => {},
+	setLabel: () => {},
 	getActiveTools: () => [],
 	getAllTools: () => [],
-	setActiveTools: async () => { },
+	setActiveTools: async () => {},
 	getCommands: () => [],
 	setModel: async () => false,
 	getThinkingLevel: () => undefined,
-	setThinkingLevel: () => { },
+	setThinkingLevel: () => {},
 	getSessionName: () => undefined,
-	setSessionName: async () => { },
+	setSessionName: async () => {},
 	...overrides,
 });
 
 const contextActions = (overrides: Partial<ExtensionContextActions> = {}): ExtensionContextActions => ({
 	getModel: () => undefined,
 	isIdle: () => true,
-	abort: () => { },
+	abort: () => {},
 	hasPendingMessages: () => false,
-	shutdown: () => { },
+	shutdown: () => {},
 	getContextUsage: () => undefined,
-	compact: async () => { },
+	compact: async () => {},
 	getSystemPrompt: () => [],
 	getSkills: () => [],
 	setSkillHidden: async () => {},
@@ -333,7 +334,7 @@ describe("ExtensionRunner", () => {
 			model: undefined,
 			isIdle: () => true,
 			hasQueuedMessages: () => false,
-			abort: () => { },
+			abort: () => {},
 			settings: Settings.isolated({ "tools.approvalMode": mode }),
 			...extra,
 		}) as unknown as AgentToolContext;
@@ -362,7 +363,7 @@ describe("ExtensionRunner", () => {
 	it("uses required context actions when command actions are unavailable", async () => {
 		const runner = bareRunner();
 		const usage = { tokens: 1200, contextWindow: 8000, percent: 15 };
-		const compact = vi.fn(async () => { });
+		const compact = vi.fn(async () => {});
 		init(runner, { context: { getContextUsage: () => usage, compact } });
 
 		expect(runner.createContext().getContextUsage()).toEqual(usage);
@@ -394,7 +395,7 @@ describe("ExtensionRunner", () => {
 
 		// ctrl+q is the app.message.followUp default (#1903); alt+m is app.model.select.
 		it.each(["ctrl+c", "ctrl+q", "alt+m"])("rejects %s because it would shadow a built-in", async key => {
-			const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => { });
+			const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
 			const { runner } = await setup({ "conflict.ts": shortcut(key) });
 			const shortcuts = runner.getShortcuts();
 			expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("conflicts with built-in"), expect.any(Object));
@@ -402,7 +403,7 @@ describe("ExtensionRunner", () => {
 		});
 
 		it("warns when two extensions register the same shortcut", async () => {
-			const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => { });
+			const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
 			const { runner } = await setup({ "ext1.ts": shortcut("ctrl+shift+x"), "ext2.ts": shortcut("ctrl+shift+x") });
 			const shortcuts = runner.getShortcuts();
 			expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("shortcut conflict"), expect.any(Object));
@@ -879,9 +880,7 @@ describe("ExtensionRunner", () => {
 			// A non-cancelled handler still exercises the production timer and reports its timeout.
 			testSetExtensionHandlerTimeoutMs(10);
 			expect(await runner.emitSessionStop(stopEvent({ turn_id: 1 }))).toBeUndefined();
-			expect(errors).toEqual([
-				expectTimeout(extPath("cancel.ts"), "session_stop"),
-			]);
+			expect(errors).toEqual([expectTimeout(extPath("cancel.ts"), "session_stop")]);
 		});
 
 		it("observes a session_stop signal aborted synchronously by the handler", async () => {
@@ -1191,7 +1190,7 @@ describe("ExtensionRunner", () => {
 				"register.ts": registerOn("session_shutdown"),
 			});
 			runner.onToolRegistered(() => Promise.withResolvers<void>().promise);
-			const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => { });
+			const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
 			// A generic cap the test would never tolerate: pulling from the wrong knob balloons the wall clock.
 			testSetExtensionHandlerTimeoutMs(10_000);
 			testSetSessionShutdownHandlerTimeoutMs(100);
@@ -1329,7 +1328,7 @@ describe("ExtensionRunner", () => {
 				options?: ExtensionCustomOptions,
 			) => {
 				customSignal = options?.signal;
-				await factory(undefined as never, undefined as never, undefined as never, () => { });
+				await factory(undefined as never, undefined as never, undefined as never, () => {});
 				customStarted.resolve();
 				await customDialog.promise;
 				return undefined as T;
@@ -1393,7 +1392,7 @@ describe("ExtensionRunner", () => {
 			});
 			const factoryStarted = Promise.withResolvers<void>();
 			const custom: ExtensionUIContext["custom"] = async <T>(factory: ExtensionCustomFactory<T>) => {
-				await factory(undefined as never, undefined as never, undefined as never, () => { });
+				await factory(undefined as never, undefined as never, undefined as never, () => {});
 				return undefined as T;
 			};
 			init(runner, {
@@ -1639,7 +1638,7 @@ describe("ExtensionRunner", () => {
 			expect(select).toHaveBeenCalledWith(
 				expect.stringContaining("Allow tool: dangerous_tool"),
 				["Approve", "Approve dangerous_tool for this session", "Deny"],
-				{ signal: expect.any(AbortSignal), approval: true },
+				{ signal: expect.any(AbortSignal), approval: true, toolCallId: "call" },
 			);
 		});
 
@@ -1681,6 +1680,22 @@ describe("ExtensionRunner", () => {
 			expect(formatApprovalDetails).not.toHaveBeenCalled();
 		});
 
+		it("refuses instead of prompting where no prompt may open, yet honors a session grant", async () => {
+			const runner = bareRunner();
+			const select = vi.fn(async (_title: string, options: string[]) => options[1]);
+			selectWith(runner, select);
+			const run = (id: string, approvalUnavailable?: string) =>
+				wrap(approvalTool, runner).execute(id, {}, undefined, undefined, { ...toolContext(), approvalUnavailable });
+			const noPrompt = "a background job cannot ask";
+			await expect(run("call-job", noPrompt)).rejects.toThrow(
+				'Tool "dangerous_tool" requires approval, but a background job cannot ask.',
+			);
+			expect(select).not.toHaveBeenCalled();
+			await run("call-grant");
+			await run("call-job-granted", noPrompt);
+			expect(select).toHaveBeenCalledTimes(1);
+		});
+
 		it("approving for this session skips later mode prompts of that tool and tier, until the session changes", async () => {
 			const runner = bareRunner();
 			const select = vi.fn(async (_title: string, options: string[]) => options[1]);
@@ -1700,6 +1715,7 @@ describe("ExtensionRunner", () => {
 			expect(select).toHaveBeenLastCalledWith(expect.any(String), ["Approve", "Deny"], {
 				signal: expect.any(AbortSignal),
 				approval: true,
+				toolCallId: "call-critical",
 			});
 			// A new session starts without the grant.
 			await sessionManager.newSession();
@@ -1781,8 +1797,10 @@ describe("ExtensionRunner", () => {
 			const runner = new ExtensionRunner([], new ExtensionRuntime(), tempDir.path(), persistent, modelRegistry);
 			const onDiskAtPrompt: unknown[][] = [];
 			const answers = ["Approve", "Deny"];
-			selectWith(runner, async () => {
+			const dialogOptions: (ExtensionUIDialogOptions | undefined)[] = [];
+			selectWith(runner, async (_title, _options, options) => {
 				onDiskAtPrompt.push(records());
+				dialogOptions.push(options);
 				return answers.shift();
 			});
 			const wrapper = wrap(approvalTool, runner);
@@ -1813,6 +1831,8 @@ describe("ExtensionRunner", () => {
 				parentToolCallId: "eval-call",
 			});
 			expect(onDiskAtPrompt).toEqual([[approvedRequest], [approvedRequest, approvedResolution, deniedRequest]]);
+			// The prompt names the call it gates, and for an eval-dispatched call the eval call too.
+			expect(dialogOptions[1]).toMatchObject({ toolCallId: "call-denied", parentToolCallId: "eval-call" });
 			expect(records()).toEqual([
 				approvedRequest,
 				approvedResolution,
@@ -2353,6 +2373,7 @@ describe("ExtensionRunner", () => {
 				prepareArguments: args => deobfuscateToolArguments(obfuscator, args),
 				sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
 				transformResult: result => obfuscateToolResult(obfuscator, result),
+				deliverUpdate: (update, _toolName, deliver) => deliver(obfuscateToolResult(obfuscator, update)),
 				sanitizeText: text => obfuscator.obfuscate(text),
 			};
 			const context = toolContext("yolo", { toolSecrets });
@@ -2414,6 +2435,7 @@ describe("ExtensionRunner", () => {
 				prepareArguments: args => deobfuscateToolArguments(obfuscator, args),
 				sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
 				transformResult: result => obfuscateToolResult(obfuscator, result),
+				deliverUpdate: (update, _toolName, deliver) => deliver(obfuscateToolResult(obfuscator, update)),
 				sanitizeText: text => obfuscator.obfuscate(text),
 			};
 			const { runner } = await setup({
@@ -2928,14 +2950,14 @@ describe("ExtensionRunner", () => {
 		it("inherits the wrapper call's signal and onUpdate for a bare invokeTool, unless options override them", async () => {
 			const { runner, seen } = await runnerWithNative();
 			const outer = new AbortController();
-			const onUpdate = () => { };
+			const onUpdate = () => {};
 			const ctx = runner.createContext(undefined, { toolName: "bash", signal: outer.signal, onUpdate });
 
 			await ctx.invokeTool?.({ command: "echo hi" });
 			expect(seen).toEqual({ params: { command: "echo hi" }, signal: outer.signal, onUpdate });
 
 			const inner = new AbortController();
-			const innerOnUpdate = () => { };
+			const innerOnUpdate = () => {};
 			await ctx.invokeTool?.({ command: "echo hi" }, { signal: inner.signal, onUpdate: innerOnUpdate });
 			expect([seen.signal, seen.onUpdate]).toEqual([inner.signal, innerOnUpdate]);
 		});
@@ -3086,10 +3108,10 @@ describe("ExtensionRunner", () => {
 			const cachedTexts = body.messages.flatMap(message =>
 				Array.isArray(message.content)
 					? message.content.flatMap(block =>
-						"cache_control" in block && block.cache_control != null && block.type === "text"
-							? [block.text]
-							: [],
-					)
+							"cache_control" in block && block.cache_control != null && block.type === "text"
+								? [block.text]
+								: [],
+						)
 					: [],
 			);
 			expect(cachedTexts).toEqual(["persisted user", "persisted assistant"]);
@@ -3134,6 +3156,122 @@ describe("ExtensionRunner", () => {
 			if (streamed?.role !== "assistant") throw new Error("Expected the streamed assistant");
 			streamed.content.forEach((block, index) => Object.assign(block, { [kStreamingBlockIndex]: index }));
 			for (let pass = 0; pass < 2; pass++) expect(isPerCall(await runner.emitContext(messages))).not.toContain(true);
+		});
+
+		describe("onRewrite", () => {
+			const history = (): AgentMessage[] => [
+				{ role: "user", content: "task", timestamp: 1 },
+				...toolLoopStep("toolu_1", 2),
+			];
+			const pass = async (runner: ExtensionRunner, messages: AgentMessage[]) => {
+				const heard: string[][] = [];
+				await runner.emitContext(messages, undefined, extensions => heard.push(extensions));
+				return heard;
+			};
+
+			it("reports a hook that rewrites already-sent history differently than on the previous pass", async () => {
+				const runner = await rewritingRunner(`"[" + calls + "] "`);
+				const messages = history();
+				// The first sighting is the baseline, not a rewrite.
+				expect(await pass(runner, messages)).toEqual([]);
+				expect(await pass(runner, messages)).toEqual([[extPath("rewrite.ts")]]);
+				expect(await pass(runner, messages)).toEqual([[extPath("rewrite.ts")]]);
+			});
+
+			it("stays silent for a hook that rewrites history the same way every pass, across appended turns", async () => {
+				const runner = await rewritingRunner(`"[tag] "`);
+				const messages = history();
+				expect(await pass(runner, messages)).toEqual([]);
+				messages.push(...toolLoopStep("toolu_2", 4));
+				expect(await pass(runner, messages)).toEqual([]);
+				expect(await pass(runner, messages)).toEqual([]);
+			});
+
+			it("stays silent for a hook that returns history unchanged", async () => {
+				const runner = await rewritingRunner(`""`);
+				const messages = history();
+				for (let index = 0; index < 3; index++) expect(await pass(runner, messages)).toEqual([]);
+			});
+
+			it("stays silent for a hook that decorates only the newest history message differently each pass", async () => {
+				let calls = 0;
+				const runner = bareRunner([
+					inlineExtension("tail", {
+						context: (event: ContextEvent) => {
+							calls++;
+							const last = event.messages.at(-1)!;
+							return { messages: [...event.messages.slice(0, -1), { ...last, timestamp: 1000 + calls }] };
+						},
+					}),
+				]);
+				const messages = history();
+				for (let index = 0; index < 3; index++) expect(await pass(runner, messages)).toEqual([]);
+			});
+
+			it("stays silent when only brand-new injected messages change between passes", async () => {
+				let calls = 0;
+				const runner = bareRunner([
+					inlineExtension("inject", {
+						context: (event: ContextEvent) => ({
+							messages: [
+								...event.messages,
+								{ role: "user", content: `volatile reminder ${++calls}`, timestamp: 99 },
+							],
+						}),
+					}),
+				]);
+				const messages = history();
+				for (let index = 0; index < 3; index++) expect(await pass(runner, messages)).toEqual([]);
+			});
+
+			it("names every extension whose handler returned messages, not ones that returned nothing", async () => {
+				let calls = 0;
+				const runner = bareRunner([
+					inlineExtension("observer", { context: () => undefined }),
+					inlineExtension("passthrough", {
+						context: (event: ContextEvent) => ({ messages: event.messages }),
+					}),
+					inlineExtension("stamper", {
+						context: (event: ContextEvent) => {
+							calls++;
+							return {
+								messages: event.messages.map(message =>
+									message.role === "user" && typeof message.content === "string"
+										? { ...message, content: `[${calls}] ${message.content}` }
+										: message,
+								),
+							};
+						},
+					}),
+				]);
+				const messages = history();
+				expect(await pass(runner, messages)).toEqual([]);
+				expect(await pass(runner, messages)).toEqual([[extPath("passthrough.ts"), extPath("stamper.ts")]]);
+			});
+
+			it("reports a hook that stops rewriting already-sent history, putting the original bytes back", async () => {
+				let calls = 0;
+				const runner = bareRunner([
+					inlineExtension("tagger", {
+						context: (event: ContextEvent) => {
+							calls++;
+							return {
+								messages: event.messages.map(message =>
+									calls < 3 && message.role === "user" && typeof message.content === "string"
+										? { ...message, content: `[tag] ${message.content}` }
+										: message,
+								),
+							};
+						},
+					}),
+				]);
+				const messages = history();
+				expect(await pass(runner, messages)).toEqual([]);
+				expect(await pass(runner, messages)).toEqual([]);
+				// The third pass sends the untagged original under the tagged prefix the cache holds.
+				expect(await pass(runner, messages)).toEqual([[extPath("tagger.ts")]]);
+				expect(await pass(runner, messages)).toEqual([]);
+			});
 		});
 	});
 

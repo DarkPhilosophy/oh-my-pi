@@ -35,6 +35,8 @@ const DOCUMENTS = [
 	'A reply that ends inside its code:\n\n```rust\nfn main() {\n    let s = "a string long enough to wrap at narrow widths";\n    println!("{}", s);\n}',
 	// A bare fence after prose, then a heading and a table: the finished document drops it as an orphan closer.
 	"Report follows.\n\n```\n## Summary\n\n| a | b |\n|---|---|\n| 1 | 2 |",
+	// Rich blocks: an opener interrupting a paragraph, a colon line in a fence in the body, a tab group growing.
+	"Intro paragraph.\n:::note Heads up\nBody with `code`.\n\n```sh\n:::\n```\n:::\n\n:::tab One\nfirst\n:::\n\n:::tab Two\nsecond\n:::\n\nAfter the tabs.",
 ];
 
 describe("stable prefix", () => {
@@ -170,6 +172,8 @@ describe("stable prefix", () => {
 		["```\na\nb\nc", 0],
 		["```mermaid\na\nb\nc", 0],
 		["```svg\na\nb\nc", 0],
+		// A later `+++ ` header names the file in the opening row.
+		["```diff\n--- a/x.ts\n+++ b/x.ts\n@@", 0],
 		// The finished document may drop a bare fence and join the paragraph with the text after it.
 		["Report follows.\n```\nmore of the report", 0],
 	])("settles %j up to row %i", (source, rows) => {
@@ -376,7 +380,8 @@ describe("streaming tables", () => {
 
 	it("offers no table row at or past an unresolved reference label", () => {
 		const options = { ...stream, tableLayout: new Map() };
-		const source = "| Key | Value |\n|---|---|\n| first | [done](https://example.test/) |\n| second | **[later]** |\n| third | ready |\n";
+		const source =
+			"| Key | Value |\n|---|---|\n| first | [done](https://example.test/) |\n| second | **[later]** |\n| third | ready |\n";
 		const frame = renderMarkdownFrame(`${source}| open`, 80, options);
 		const stable = plainRows(frame.rows.slice(0, frame.stable)).join("\n");
 		expect(stable).toContain("first");

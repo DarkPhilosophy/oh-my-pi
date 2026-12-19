@@ -1,15 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { describe, expect, test } from "bun:test";
 import { encodeSixelAsync } from "@oh-my-pi/pi-natives";
-import {
-	createRoot,
-	createSurface,
-	isUiNode,
-	type JSXNode,
-	settle,
-	signal,
-	type UiNode,
-} from "@oh-my-pi/pi-tui";
+import { createRoot, createSurface, isUiNode, type JSXNode, settle, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import type { FramePlan, TerminalCapabilities, TerminalDriver } from "@oh-my-pi/pi-tui/driver/contract";
 import { RESERVED_ROW } from "@oh-my-pi/pi-tui/driver/images/anchor";
 import { itermImage } from "@oh-my-pi/pi-tui/driver/images/iterm";
@@ -73,7 +65,8 @@ describe("image painter", () => {
 			const node = one(<image blob={BLOB} w={100} h={100} alt="a" max={{ w: "4ch" }} />);
 			const rows = paint(env, node, 40);
 			expect(images.settle()).toBe(false);
-			const sequences = images.takeSequences();
+			const { uploads, commands } = images.takeSequences("main", rows);
+			const sequences = uploads + commands;
 			const id = Number(/i=(\d+)/.exec(sequences)?.[1]);
 			expect(sequences).toBe(kittyTransmit(PNG_1PX, id));
 			expect(rows).toEqual(kittyPlacementRows({ id, widthPx: 100, heightPx: 100 }, 4, 2, 1));
@@ -151,21 +144,21 @@ class StubDriver implements TerminalDriver {
 	) {
 		this.capabilities = caps;
 	}
-	async start(): Promise<void> { }
-	async stop(): Promise<void> { }
+	async start(): Promise<void> {}
+	async stop(): Promise<void> {}
 	present(frame: FramePlan): number | undefined {
 		this.last = frame;
 		return this.vt ? this.vt.present(frame) : frame.history?.id;
 	}
-	writeRaw(): void { }
+	writeRaw(): void {}
 	onInput(): () => void {
-		return () => { };
+		return () => {};
 	}
 	onResize(): () => void {
-		return () => { };
+		return () => {};
 	}
 	onCapabilities(): () => void {
-		return () => { };
+		return () => {};
 	}
 	onReplay(listener: () => void): () => void {
 		this.#replay = listener;
@@ -177,7 +170,7 @@ class StubDriver implements TerminalDriver {
 		this.vt?.writer.resetDisplay();
 		this.#replay?.();
 	}
-	setTitle(): void { }
+	setTitle(): void {}
 }
 
 test("the first Ghostty history write includes images from above the viewport (#20523)", async () => {
@@ -352,7 +345,11 @@ describe("terminal backend image seam", () => {
 				) : null,
 		}));
 		const backend = new TermBackend({ surface, driver, theme: () => theme, images: seam, separator: () => 0 });
-		const placedIds = () => vt.term.graphicsPlacements().map(p => p.imageId).sort((a, b) => a - b);
+		const placedIds = () =>
+			vt.term
+				.graphicsPlacements()
+				.map(p => p.imageId)
+				.sort((a, b) => a - b);
 		try {
 			backend.start();
 			const normalIds = placedIds();
@@ -384,7 +381,10 @@ describe("terminal backend image seam", () => {
 		const { images, seam } = store({}, { budget: 2 });
 		const vt = new Vt({ columns: 40, rows: 10, images });
 		const driver = new StubDriver(images, vt);
-		const blobs = [BLOB, ...[1, 2, 3].map(n => registerBlob(Buffer.concat([PNG_BYTES, Buffer.from([n])]), "image/png"))];
+		const blobs = [
+			BLOB,
+			...[1, 2, 3].map(n => registerBlob(Buffer.concat([PNG_BYTES, Buffer.from([n])]), "image/png")),
+		];
 		const [normal, shared, modalFirst, modalLast] = blobs;
 		const open = signal(false);
 		const surface = createSurface(() => ({
@@ -402,7 +402,11 @@ describe("terminal backend image seam", () => {
 				) : null,
 		}));
 		const backend = new TermBackend({ surface, driver, theme: () => theme, images: seam, separator: () => 0 });
-		const placedIds = () => vt.term.graphicsPlacements().map(p => p.imageId).sort((a, b) => a - b);
+		const placedIds = () =>
+			vt.term
+				.graphicsPlacements()
+				.map(p => p.imageId)
+				.sort((a, b) => a - b);
 		try {
 			backend.start();
 			const normalIds = placedIds();
@@ -471,7 +475,12 @@ describe("terminal backend image seam", () => {
 				keepBoth() ? <image key="gone" blob={gone} w={10} h={20} /> : null,
 				<image key="kept" blob={BLOB} w={10} h={20} />,
 			],
-			layer: () => open() ? <overlay size="full"><rows lines={["foreground"]} /></overlay> : null,
+			layer: () =>
+				open() ? (
+					<overlay size="full">
+						<rows lines={["foreground"]} />
+					</overlay>
+				) : null,
 		}));
 		const backend = new TermBackend({ surface, driver, theme: () => theme, images: seam, separator: () => 0 });
 		try {

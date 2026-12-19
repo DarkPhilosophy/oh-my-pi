@@ -28,6 +28,7 @@ import {
 	type UiNode,
 	untrack,
 } from "@oh-my-pi/pi-tui";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { type PaintEnvironment, paintNode } from "@oh-my-pi/pi-tui/term/paint";
 import { widgetContext, widgetFor } from "@oh-my-pi/pi-tui/term/widgets";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -36,8 +37,10 @@ import type { PrefsTerm } from "@oh-my-pi/pi-tui/term/painters/prefs-model";
 import { slugify } from "@oh-my-pi/pi-utils";
 import type { TspPrefsControl, TspPrefsProps, TspPrefsRow, TspPrefsSection, TspSpan } from "@oh-my-pi/pi-wire";
 import {
+	editedValues,
 	getSettingDef,
 	getSettingsForTab,
+	offeredOptions,
 	SETTING_TABS,
 	type SettingDef,
 	type SettingsHost,
@@ -289,13 +292,13 @@ export function SettingsWindow(props: {
 	/** The shape preview's status line: the live one placed for the previewed shape, an unnamed session titled as a stand-in. */
 	const shapeStatus: StatusChrome | undefined = liveStatus
 		? createStatusLine({
-			settings: liveStatus.settings,
-			facts: () => {
-				const facts = liveStatus.facts();
-				return facts.sessionName ? facts : { ...facts, sessionName: PREVIEW_TITLE };
-			},
-			placement: () => shapePlacement(composerShape(previewedShape()), false),
-		}).chrome
+				settings: liveStatus.settings,
+				facts: () => {
+					const facts = liveStatus.facts();
+					return facts.sessionName ? facts : { ...facts, sessionName: PREVIEW_TITLE };
+				},
+				placement: () => shapePlacement(composerShape(previewedShape()), false),
+			}).chrome
 		: undefined;
 	/** Sample pages of the snapcompact shape preview, rendered once each for this window. */
 	const snapcompactSamples = new SnapcompactSamples();
@@ -378,12 +381,13 @@ export function SettingsWindow(props: {
 	};
 
 	const multiValue = (def: SettingDef & { type: "multiselect" }, value: unknown): string => {
+		const offered = offeredOptions(def);
 		const labels = Array.isArray(value)
 			? value.flatMap(entry => {
-				const option =
-					typeof entry === "string" ? def.options.find(candidate => candidate.value === entry) : undefined;
-				return option ? [option.label] : [];
-			})
+					const option =
+						typeof entry === "string" ? offered.find(candidate => candidate.value === entry) : undefined;
+					return option ? [option.label] : [];
+				})
 			: [];
 		if (labels.length === 0) return def.ordered ? "default" : "none";
 		return labels.join(def.ordered ? " → " : ", ");
@@ -393,7 +397,7 @@ export function SettingsWindow(props: {
 		const limits = settings.normalizeProviderLimits(value);
 		const pairs = Object.entries(limits).sort(([a], [b]) => a.localeCompare(b));
 		if (pairs.length === 0) return "Unlimited";
-		return pairs.map(([provider, limit]) => `${provider}: ${limit}`).join(", ");
+		return pairs.map(([provider, limit]) => `${providerDisplayName(provider)}: ${limit}`).join(", ");
 	};
 
 	const defaultLabel = (def: SettingDef): string => {
@@ -715,7 +719,7 @@ export function SettingsWindow(props: {
 				return;
 			}
 			case "multiselect":
-				editing.set({ kind: "multi", row: id, option: def.options[0]?.value ?? "" });
+				editing.set({ kind: "multi", row: id, option: offeredOptions(def)[0]?.value ?? "" });
 				return;
 			case "providerLimits":
 				editing.set({
@@ -783,7 +787,7 @@ export function SettingsWindow(props: {
 	const applyMulti = (id: string, values: readonly string[]): void => {
 		const def = getSettingDef(entries, id);
 		if (def?.type !== "multiselect") return;
-		const next = values.filter(value => def.options.some(option => option.value === value));
+		const next = editedValues(def, settings.get(def.path), values);
 		settings.set(def.path, next);
 		callbacks.onChange(def.path, next);
 		if (editing()?.row === id) live.set(live() + 1);
@@ -1187,17 +1191,23 @@ export function SettingsWindow(props: {
 				};
 			case "providerLimits":
 				return { k: "action", label: "Edit…", act: "edit" };
-			case "multiselect":
+			case "multiselect": {
+				const offered = offeredOptions(def);
 				return {
 					k: "multi",
-					values: Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [],
-					options: def.options.map(option => ({
+					values: Array.isArray(value)
+						? value.filter(
+								(v): v is string => typeof v === "string" && offered.some(option => option.value === v),
+							)
+						: [],
+					options: offered.map(option => ({
 						value: option.value,
 						label: option.label,
 						detail: option.description,
 					})),
 					ordered: def.ordered || undefined,
 				};
+			}
 		}
 	};
 
@@ -1371,7 +1381,7 @@ export function SettingsWindow(props: {
 				onEdit={onSearchEdit}
 				// A click into the field asks for the focus; the keys stay the window's (`onKey`), whose
 				// first field this is: a click elsewhere in the window takes them back from the composer.
-				onFocus={() => { }}
+				onFocus={() => {}}
 			/>
 		);
 
@@ -1431,7 +1441,7 @@ export function SettingsWindow(props: {
 			key="settings-fallback"
 			onKey={key =>
 				onKey(key) ||
-				widgetFor(view)?.key?.(view, key, widgetContext([view], { focus: () => { }, pageRows: rowsAvailable() })) ||
+				widgetFor(view)?.key?.(view, key, widgetContext([view], { focus: () => {}, pageRows: rowsAvailable() })) ||
 				false
 			}
 			onPaste={onPaste}

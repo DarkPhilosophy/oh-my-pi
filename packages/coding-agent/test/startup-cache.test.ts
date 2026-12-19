@@ -275,7 +275,7 @@ describe("configured startup status prediction", () => {
 		const label = segmentView("model", bar.facts(), effectiveStatusSettings(bar.settings()))
 			?.spans.map(part => part.t)
 			.join("");
-		expect(label).toContain("anthropic/");
+		expect(label).toContain("Anthropic/");
 	});
 
 	it("keeps a project-scoped default out of other folders' first frame", async () => {
@@ -305,7 +305,7 @@ describe("startup frame appearance", () => {
 	/** Start a startup frame on a fresh memory terminal against the temporary cache. */
 	async function startFrame(cwd: string) {
 		const term = createModeTerminal({ columns: 80, rows: 24 });
-		beginStartupComposer({ driver: term.memory.options, version: "test", cwd, exit: () => { } });
+		beginStartupComposer({ driver: term.memory.options, version: "test", cwd, exit: () => {} });
 		const lease = takeStartupComposerLease();
 		if (!lease) throw new Error("no startup frame");
 		await lease.ready;

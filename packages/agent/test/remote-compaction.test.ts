@@ -275,7 +275,7 @@ async function compactBothProtocols(model: Model, apiKey: string, fetch: FetchIm
 async function withEnv<T>(
 	env: Record<string, string | undefined>,
 	run: () => Promise<T>,
-	reset: () => void = () => { },
+	reset: () => void = () => {},
 ): Promise<T> {
 	const previous = Object.keys(env).map(key => [key, Bun.env[key]] as const);
 	const apply = (entries: Iterable<readonly [string, string | undefined]>) => {
@@ -481,21 +481,21 @@ function codexAssistant(calls: Array<{ callId: string; custom?: boolean }>, dt: 
 	const items = calls.map(c =>
 		c.custom
 			? {
-				type: "custom_tool_call",
-				id: `ctc_${c.callId}`,
-				call_id: c.callId,
-				name: "apply_patch",
-				input: "p",
-				status: "completed",
-			}
+					type: "custom_tool_call",
+					id: `ctc_${c.callId}`,
+					call_id: c.callId,
+					name: "apply_patch",
+					input: "p",
+					status: "completed",
+				}
 			: {
-				type: "function_call",
-				id: `fc_${c.callId}`,
-				call_id: c.callId,
-				name: "read",
-				arguments: "{}",
-				status: "completed",
-			},
+					type: "function_call",
+					id: `fc_${c.callId}`,
+					call_id: c.callId,
+					name: "read",
+					arguments: "{}",
+					status: "completed",
+				},
 	);
 	return assistantMsg(content, {
 		provider: "openai-codex",
@@ -1005,6 +1005,16 @@ describe("remote compaction input forwarding", () => {
 			[0],
 		],
 		[
+			"keeps tool and effort updates while fitting the tool output immediately before them",
+			[
+				output("call_1", "large tool output".repeat(1_000)),
+				{ type: "additional_tools", role: "developer", tools: [{ type: "function", name: "read" }] },
+				{ type: "configuration_update", reasoning: { effort: "low" } },
+			],
+			1_000,
+			[0],
+		],
+		[
 			"scans past a synthetic tool-image attachment to rewrite its output",
 			[
 				output("call_1", "large tool output".repeat(1_000)),
@@ -1061,6 +1071,18 @@ describe("remote compaction input forwarding", () => {
 		expect(result.estimatedTokensAfter).toBeGreaterThan(minTokensAfter);
 		if (rewritten.length > 0) expect(result.estimatedTokensBefore).toBeGreaterThan(contextWindow);
 		expect(input).toEqual(original);
+	});
+
+	test("does not trim an earlier tool result across a user message and a tool update", () => {
+		const input = [
+			output("call_1", "large tool output".repeat(1_000)),
+			{ type: "message", role: "user", content: [{ type: "input_text", text: "next" }] },
+			{ type: "additional_tools", role: "developer", tools: [{ type: "function", name: "read" }] },
+		];
+		const result = trim(input, 1_000);
+		expect(result.fits).toBe(false);
+		expect(result.rewrittenOutputs).toBe(0);
+		expect(result.input).toEqual(input);
 	});
 
 	test("keeps the original input when trailing rewrites cannot make the request fit", () => {
@@ -1354,7 +1376,7 @@ describe("requestCompactionV2Streaming", () => {
 
 		const result = await requestCompactionV2Streaming(model, "test-key", v2Request(model), undefined, {
 			fetch,
-			retryWait: async () => { },
+			retryWait: async () => {},
 		});
 
 		expect(requests).toHaveLength(2);
@@ -1439,7 +1461,7 @@ describe("requestCompactionV2Streaming", () => {
 
 		const error = await requestCompactionV2Streaming(model, "test-key", v2Request(model), undefined, {
 			fetch,
-			retryWait: async () => { },
+			retryWait: async () => {},
 		}).catch(cause => cause);
 
 		expect(requests).toHaveLength(1);
@@ -1873,12 +1895,12 @@ describe("Responses Lite remote compaction", () => {
 		const { fetch, requests } = recordFetch((_url, attempt) =>
 			attempt === 1
 				? sseResponse([
-					{ type: "response.metadata", headers: { "x-codex-turn-state": "discarded-turn-state" } },
-					{
-						type: "response.failed",
-						response: { error: { code: "data_residency_mismatch", message: "wrong route" } },
-					},
-				])
+						{ type: "response.metadata", headers: { "x-codex-turn-state": "discarded-turn-state" } },
+						{
+							type: "response.failed",
+							response: { error: { code: "data_residency_mismatch", message: "wrong route" } },
+						},
+					])
 				: compactionSse("enc-replay"),
 		);
 		const options = { fetch, preferWebsockets: false, providerSessionState, codexCompaction: MID_TURN };
@@ -1928,7 +1950,7 @@ describe("Responses Lite remote compaction", () => {
 			const { fetch, requests } = recordFetch();
 			const transport = { fetch, sessionId, providerSessionState };
 			// A response observer, like the session's telemetry, makes the transport read the upgrade headers.
-			const main = await startTurn(model, { ...transport, apiKey: "test-key", onResponse: async () => { } });
+			const main = await startTurn(model, { ...transport, apiKey: "test-key", onResponse: async () => {} });
 			expect(main.stopReason).toBe("stop");
 			expect(closes).toHaveLength(1);
 

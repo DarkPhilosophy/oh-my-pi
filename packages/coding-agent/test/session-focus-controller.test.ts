@@ -22,7 +22,7 @@ function makeSessionStub(opts: StubOptions = {}) {
 				if (listener === fn) listener = undefined;
 			};
 		},
-		async settleInFlightMessagePersistence() { },
+		async settleInFlightMessagePersistence() {},
 		activeToolExecutionUpdates: () => [],
 		getQueuedMessages: () => ({ steering: opts.steering ?? [], followUp: [] }),
 	};
@@ -94,9 +94,13 @@ function makeHarness(
 		},
 		statusLine: {
 			setSession: (session: AgentSession, focusedAgentId?: string) => log.setSession.push([session, focusedAgentId]),
-			refresh() { },
+			refresh() {},
 		},
-		hud: { status: { background: { inView: { set() {} } } }, jobs: { inView: { set() {} } } },
+		hud: {
+			status: { background: { inView: { set() {} } } },
+			jobs: { inView: { set() {} } },
+			tangents: { viewed: { set() {} } },
+		},
 		clearWorking: () => false,
 		parkView() {},
 		clearTransientSessionUi: () => counts.clearUi++,
@@ -106,11 +110,11 @@ function makeHarness(
 		},
 		reloadTodos: async (source?: AgentSession) => log.reloadTodos.push(source ?? main.session),
 		updatePendingMessagesDisplay: () => log.pending.push([...ctx.viewSession.getQueuedMessages().steering]),
-		updateEditorBorderColor() { },
-		setTerminalTitleState() { },
-		setRunStatus() { },
-		syncIdleMaintenanceView() { },
-		showStatus() { },
+		updateEditorBorderColor() {},
+		setTerminalTitleState() {},
+		setRunStatus() {},
+		syncIdleMaintenanceView() {},
+		showStatus() {},
 		collabGuest: undefined,
 	} as unknown as InteractiveModeContext;
 

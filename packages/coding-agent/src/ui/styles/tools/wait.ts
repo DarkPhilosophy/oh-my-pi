@@ -7,6 +7,11 @@
  * show one output line per job; expanded cards show the full tree, longer
  * previews and whole widgets. Agents outside job control have their own tree.
  * Spinners turn while the result streams (`term.spinning`).
+ *
+ * A card standing for a wait run (`term.run`) counts its waits in the head
+ * (`ⓘ Wait · 4 waits`) and lists the output its jobs reported under it, per
+ * job or service `ⓘ Background job output ssh-xeon-7 (4 lines)` over its
+ * latest lines (all of them expanded).
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
@@ -14,14 +19,14 @@ import { shimmerTiers } from "@oh-my-pi/pi-tui/term/painters/shimmer";
 import { shimmerText } from "@oh-my-pi/pi-tui/text/shimmer";
 import { replaceTabs, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import { formatDuration } from "@oh-my-pi/pi-utils";
+import { formatCount, formatDuration } from "@oh-my-pi/pi-utils";
 import { jobDisplayLabel } from "../../../async/job-label";
 import type { AgentActivitySnapshot, JobSnapshot } from "../../../tools/details/wait";
 import { formatArtifactErrorNotice, stripOutputNotice } from "../../../tools/output-meta-format";
 import { formatTaskResultPreview } from "../../../tools/task-result-preview";
 import { FEED_MODEL_BADGE_WIDTH, isFeedModelBadgeEnabled, PREVIEW_LIMITS } from "../../../utils/render-utils";
-import { feedModel } from "../../tools/agent-common";
-import { jobTile, sortJobs, type WaitTerm, waitTitle } from "../../tools/wait";
+import { countText, feedModel } from "../../tools/agent-common";
+import { jobTile, notifySourceLabel, sortJobs, type WaitRun, type WaitTerm, waitTitle } from "../../tools/wait";
 import { styledModelBadge } from "./agent-common";
 import { spinnerGlyph, statusIcon, statusLine } from "./frame";
 import { jobTileRows } from "./jobs/widget";
@@ -164,10 +169,10 @@ function jobItem(paint: WaitPaint, job: JobSnapshot, term: WaitTermJobs, rowWidt
 				: undefined;
 		const modelBadge = model
 			? styledModelBadge(
-				theme,
-				model,
-				Math.min(FEED_MODEL_BADGE_WIDTH, rowWidth - visibleWidth(`${prefix}${id}${durationText}`) - 1),
-			)
+					theme,
+					model,
+					Math.min(FEED_MODEL_BADGE_WIDTH, rowWidth - visibleWidth(`${prefix}${id}${durationText}`) - 1),
+				)
 			: "";
 		let row = `${prefix}${modelBadge ? `${modelBadge} ` : ""}${head}`;
 		const distinct = label.trim() !== job.id;
@@ -220,7 +225,25 @@ function treeRows<T>(
 	return rows;
 }
 
-function jobsRows(paint: WaitPaint, term: WaitTermJobs): string[] {
+/** A wait run's job output: per job or service a head over its latest lines (all of them expanded). */
+function runRows(cx: PaintContext, run: WaitRun, expanded: boolean): string[] {
+	const { theme, width } = cx;
+	const rows: string[] = [];
+	for (const report of run.reports) {
+		const total = report.lines.length + report.omitted;
+		rows.push(
+			`${statusIcon(cx, "info")} ${theme.fg("accent", `${notifySourceLabel(report)} ${report.id}`)} ${theme.fg("dim", `(${formatCount("line", total)})`)}`,
+		);
+		const shown = expanded ? report.lines : report.lines.slice(-PREVIEW_LIMITS.OUTPUT_EXPANDED);
+		if (total > shown.length)
+			rows.push(`   ${theme.fg("dim", `… ${formatCount("more line", total - shown.length)}`)}`);
+		for (const line of shown) rows.push(`   ${theme.fg("dim", replaceTabs(line))}`);
+		if (report.stopped) rows.push(`   ${theme.fg("warning", "Matched too often: notify is off for it")}`);
+	}
+	return rows.map(row => truncate(row, width));
+}
+
+function jobsRows(paint: WaitPaint, term: WaitTermJobs, runMeta: readonly string[]): string[] {
 	const { theme, cx } = paint;
 	const { jobs, agents } = term;
 	const counts = { completed: 0, failed: 0, cancelled: 0, running: 0 };
@@ -231,6 +254,7 @@ function jobsRows(paint: WaitPaint, term: WaitTermJobs): string[] {
 	if (counts.cancelled > 0) meta.push(theme.fg("warning", `${counts.cancelled} cancelled`));
 	if (agents.length > 0 && jobs.length > 0)
 		meta.push(theme.fg("accent", `${agents.length} agent${agents.length === 1 ? "" : "s"}`));
+	meta.push(...runMeta);
 	const glyph = statusIcon(
 		cx,
 		counts.failed > 0 ? "warning" : counts.running > 0 || agents.length > 0 ? "info" : "success",
@@ -240,8 +264,8 @@ function jobsRows(paint: WaitPaint, term: WaitTermJobs): string[] {
 	// A root capture failure shows only when no row owns it (or the report itself failed).
 	const aggregate =
 		rootMeta?.artifactError &&
-			(rootMeta.source?.type === "report" ||
-				!jobs.some(job => (job.meta?.artifactError ?? job.artifactError) === rootMeta.artifactError))
+		(rootMeta.source?.type === "report" ||
+			!jobs.some(job => (job.meta?.artifactError ?? job.artifactError) === rootMeta.artifactError))
 			? rootMeta.artifactError
 			: undefined;
 	const items = treeRows(paint, sortJobs(jobs), "job", (job, rowWidth) => jobItem(paint, job, term, rowWidth));
@@ -260,15 +284,21 @@ function paintWait(node: UiNode, cx: PaintContext): Block {
 	const theme = cx.theme;
 	const term = props.term ?? {};
 	const wait = term.wait as WaitTerm | undefined;
+	const run = term.run as WaitRun | undefined;
 	const width = cx.width;
-	const line = (glyph: string, meta?: string[]): string =>
-		truncate(statusLine(theme, { glyph, title: "Wait", meta }), width);
-	if (!wait) return { rows: [line(statusIcon(cx, "pending"))] };
+	const expanded = term.expanded === true;
+	const runMeta = run && run.waits > 1 ? [theme.fg("muted", countText(run.waits, "wait"))] : [];
+	const reports = run ? runRows(cx, run, expanded) : [];
+	const line = (glyph: string, meta: string[] = []): string =>
+		truncate(statusLine(theme, { glyph, title: "Wait", meta: [...meta, ...runMeta] }), width);
+	if (!wait) return { rows: [line(statusIcon(cx, "pending")), ...reports] };
+	if (wait.kind === "run") return { rows: [line(statusIcon(cx, "info")), ...reports] };
 	if (wait.kind === "interrupted") return { rows: [line(statusIcon(cx, "info"), ["interrupted by message"])] };
 	if (wait.kind === "empty")
 		return {
 			rows: [
 				line(statusIcon(cx, "warning")),
+				...reports,
 				truncate(`${statusIcon(cx, "warning")} ${theme.fg("muted", replaceTabs(wait.text))}`, width),
 			],
 		};
@@ -276,11 +306,12 @@ function paintWait(node: UiNode, cx: PaintContext): Block {
 		cx,
 		theme,
 		width,
-		expanded: term.expanded === true,
+		expanded,
 		partial: term.spinning === true,
 		live: term.spinning === true && cx.spinnerInterval > 0,
 	};
-	return { rows: jobsRows(paint, wait) };
+	const [head = "", ...rows] = jobsRows(paint, wait, runMeta);
+	return { rows: [head, ...reports, ...rows] };
 }
 
 defineToolLook("wait", { paint: paintWait, margin: true, animated: true });

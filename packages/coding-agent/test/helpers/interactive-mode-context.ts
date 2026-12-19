@@ -64,6 +64,7 @@ import {
 	cfgTerminalShowImages,
 	cfgTuiRenderSvg,
 	type ToolActivityMode,
+	usageItems,
 } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type {
 	InteractiveModeContext,
@@ -390,6 +391,7 @@ export function createInteractiveModeContext(
 		get viewSession() {
 			return viewSession ?? this.session;
 		},
+		commandSession: () => viewSession ?? session,
 		sessionManager,
 		focusedAgentId: undefined,
 		settings: contextSettings,
@@ -532,6 +534,7 @@ export function createInteractiveModeContext(
 		shellVisualization: signal(true),
 		mcpMarkdown: signal(false),
 		readPreview: signal(cfgReadToolResultPreview.get(contextSettings)),
+		usageItems: signal(usageItems(contextSettings)),
 	};
 	const messages: MessageFaceEnv = {
 		expanded: display.toolOutputExpanded,

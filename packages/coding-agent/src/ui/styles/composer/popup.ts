@@ -164,8 +164,8 @@ function paintPopup(node: UiNode, cx: PaintContext): Block {
 			rows:
 				term.fill && term.floating
 					? boxed.map(row =>
-						composerSurface(cx.theme, row + " ".repeat(Math.max(0, cx.width - visibleWidth(row)))),
-					)
+							composerSurface(cx.theme, row + " ".repeat(Math.max(0, cx.width - visibleWidth(row)))),
+						)
 					: boxed,
 		};
 	};
@@ -237,11 +237,13 @@ function paintPopup(node: UiNode, cx: PaintContext): Block {
 
 	const thumb = Math.max(1, Math.floor((visible * visible) / total));
 	const at = Math.round(Math.min(1, offsets[first]! / (total - visible)) * (rows.length - thumb));
-	return finish(rows.map((row, i) => {
-		const pad = " ".repeat(Math.max(0, rowWidth - visibleWidth(row)));
-		const bar = i >= at && i < at + thumb ? cx.theme.fg("accent", "█") : cx.theme.fg("muted", "│");
-		return `${row}${pad}${bar}`;
-	}));
+	return finish(
+		rows.map((row, i) => {
+			const pad = " ".repeat(Math.max(0, rowWidth - visibleWidth(row)));
+			const bar = i >= at && i < at + thumb ? cx.theme.fg("accent", "█") : cx.theme.fg("muted", "│");
+			return `${row}${pad}${bar}`;
+		}),
+	);
 }
 
 defineRolePainter("overlay", "omp.autocomplete", paintPopup);
@@ -280,16 +282,14 @@ function factText(item: TspPickerItem, colId: string): string {
 }
 
 /**
- * The scope strip heading the popup (the picker's `scopes`): one `<glyph> Label` cell per scope,
- * the active one (its `scope`) in its category's color on the selection background, the rest dim.
- * When the strip overflows, the cells drop their labels, then the last cells go.
+ * The scope strip heading the popup (the picker's `scopes`), set into a muted rule so it reads as a
+ * header rather than a list row: two rule cells, one `<glyph> Label` cell per scope, then the rule
+ * to the edge. The active cell (its `scope`) takes its category's color on the selection background,
+ * the rest are dim. When the strip overflows, the cells drop their labels, then the last cells go;
+ * at least one rule cell always closes the strip.
  */
-function paintMentionScopes(
-	scopes: readonly TspPickerScope[],
-	active: string | undefined,
-	cx: PaintContext,
-	indent: string,
-): string {
+function paintMentionScopes(scopes: readonly TspPickerScope[], active: string | undefined, cx: PaintContext): string {
+	const horizontal = cx.theme.symbols.box.horizontal;
 	const cell = (scope: TspPickerScope, caption: string): string => {
 		const style = mentionScopeStyle(scope.id);
 		const glyph = (style && cx.theme.symbols.symbol(style.symbol)) || "·";
@@ -298,7 +298,8 @@ function paintMentionScopes(
 			? cx.theme.bg("selectedBg", cx.theme.style(`${style?.color ?? "accent"} strong`, body))
 			: cx.theme.fg("dim", body);
 	};
-	const room = cx.width - visibleWidth(indent);
+	const lead = 2;
+	const room = cx.width - lead - 1;
 	const forms: readonly ((scope: TspPickerScope) => string)[] = [
 		scope => cell(scope, plain(scope.label)),
 		scope => cell(scope, ""),
@@ -309,7 +310,10 @@ function paintMentionScopes(
 		if (visibleWidth(cells.join("")) <= room) break;
 	}
 	while (cells.length > 0 && visibleWidth(cells.join("")) > room) cells.pop();
-	return `${indent}${cells.join("")}`;
+	const strip = cells.join("");
+	const head = cx.theme.fg("borderMuted", horizontal.repeat(lead));
+	const tail = cx.theme.fg("borderMuted", horizontal.repeat(Math.max(1, cx.width - lead - visibleWidth(strip))));
+	return truncate(`${head}${strip}${tail}`, cx.width, "");
 }
 
 function renderLevelFooter(cx: PaintContext, level: TspPickerLevel, width: number): string {
@@ -343,10 +347,9 @@ function paintMentionList(props: TspPickerProps, term: MentionPopupTerm, cx: Pai
 	const items = props.items ?? [];
 	const marker = `${cx.theme.symbols.symbol("nav.cursor")} `;
 	const blank = " ".repeat(visibleWidth(marker));
-	// A cell pads its glyph by one: a column short of the marker, the first glyph sits over the rows'.
 	const strip =
 		props.scopes?.length && (cx.height !== 1 || items.length === 0)
-			? [paintMentionScopes(props.scopes, props.scope, cx, blank.slice(1))]
+			? [paintMentionScopes(props.scopes, props.scope, cx)]
 			: [];
 	if (items.length === 0) {
 		// A scope that lists nothing still shows where Tab is, and says so once its rows are in.
@@ -368,7 +371,12 @@ function paintMentionList(props: TspPickerProps, term: MentionPopupTerm, cx: Pai
 
 	const colGap = 2;
 	const colIds = (props.columns ?? []).map(col => col.id);
-	const contentWidth = Math.max(16, Math.min(cx.width - 1, 108));
+	// One row per category head and per item still listed.
+	let total = 0;
+	for (const entry of order) if (isPickerGroup(entry) || byId.has(entry)) total++;
+	const needsBar = total > listBudget;
+	// The full width, as the slash popup takes; an overflowing list keeps the last column for its scrollbar.
+	const contentWidth = Math.max(16, cx.width - (needsBar ? 1 : 0));
 
 	// Measure aligned column widths across all visible items so every column lines up vertically.
 	let widestGlyph = 1;
@@ -398,10 +406,13 @@ function paintMentionList(props: TspPickerProps, term: MentionPopupTerm, cx: Pai
 	const tagsCol = widestTags > 0 ? Math.min(18, widestTags) : 0;
 	const tagsTotal = tagsCol > 0 ? colGap + tagsCol : 0;
 
-	const availForMain = Math.max(10, contentWidth - prefixWidth - factsTotal - tagsTotal);
+	// One cell of end margin, as the slash popup keeps.
+	const availForMain = Math.max(10, contentWidth - 1 - prefixWidth - factsTotal - tagsTotal);
 	const labelCol = Math.min(30, Math.max(10, Math.min(widestLabel, Math.floor(availForMain * 0.55))));
 	const remainingForDetail = availForMain - labelCol - colGap;
-	const detailCol = widestDetail > 0 && remainingForDetail >= 8 ? Math.min(48, widestDetail, remainingForDetail) : 0;
+	// The detail column (else the label cell) takes the slack, so tags and facts end at the right edge.
+	const detailCol = widestDetail > 0 && remainingForDetail >= 8 ? remainingForDetail : 0;
+	const labelSpan = detailCol > 0 ? labelCol : availForMain;
 
 	type PaintedEntry = { readonly line: string; readonly isSelected: boolean; readonly isHeader: boolean };
 	const painted: PaintedEntry[] = [];
@@ -431,7 +442,7 @@ function paintMentionList(props: TspPickerProps, term: MentionPopupTerm, cx: Pai
 		const labelStr = truncate(label, labelCol, "…");
 		const hasRightCols = detailCol > 0 || tagsCol > 0 || activeFacts.length > 0;
 		const labelCell = hasRightCols
-			? `${labelStr}${" ".repeat(Math.max(0, labelCol - visibleWidth(labelStr)))}`
+			? `${labelStr}${" ".repeat(Math.max(0, labelSpan - visibleWidth(labelStr)))}`
 			: labelStr;
 
 		const trailingCols: string[] = [];
@@ -459,14 +470,12 @@ function paintMentionList(props: TspPickerProps, term: MentionPopupTerm, cx: Pai
 	// Window around the selected row, keeping its group header visible when right above it.
 	let selectedIdx = painted.findIndex(entry => entry.isSelected);
 	if (selectedIdx < 0) selectedIdx = 0;
-	const total = painted.length;
 	let start = 0;
 	if (total > listBudget) {
 		start = Math.max(0, Math.min(selectedIdx - Math.floor(listBudget / 2), total - listBudget));
 		if (start > 0 && painted[start - 1]?.isHeader && selectedIdx === start) start--;
 	}
 	const slice = painted.slice(start, start + listBudget);
-	const needsBar = total > listBudget;
 	const thumb = needsBar ? Math.max(1, Math.floor((listBudget * listBudget) / total)) : 0;
 	const at = needsBar ? Math.round((start / Math.max(1, total - listBudget)) * (slice.length - thumb)) : 0;
 

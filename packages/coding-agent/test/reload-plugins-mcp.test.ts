@@ -1,5 +1,5 @@
 /**
- * Regressions for `/reload-plugins` runtime surfaces that must update without a process restart: MCP
+ * Regressions for `/reload keep` runtime surfaces that must update without a process restart: MCP
  * reconnect/rebinding (#7189), task-agent descriptions published to existing tools (#7940), and the reported
  * reload scope (#7260).
  */
@@ -23,6 +23,7 @@ const EXTENSION_ROOTS: EffectiveExtensionRoots = {
 	configuredLevel: "user",
 };
 
+/** A fake interactive context for `/reload keep`, with its spies. */
 function createFakeCtx(cwd: string, settingsValues: Record<string, unknown> = {}) {
 	const connectedTools = [{ name: "mcp__srv_old" }];
 	const reconnectedTools = [{ name: "mcp__srv_new" }];
@@ -37,35 +38,49 @@ function createFakeCtx(cwd: string, settingsValues: Record<string, unknown> = {}
 		}),
 		getTools: vi.fn(() => currentTools),
 	};
+	const settings = Settings.isolated(settingsValues);
+	const sessionManager = { getCwd: () => cwd };
 	const session = {
+		agentKind: "main",
+		headChangeHeld: false,
+		sessionManager,
+		settings,
 		effectiveExtensionRoots: EXTENSION_ROOTS,
 		getEvalPreludes: () => [],
 		getActiveToolNames: () => [],
-		refreshMCPTools: vi.fn(async (_tools: unknown) => { }),
-		setMCPPromptCommands: vi.fn((_commands: unknown) => { }),
+		refreshMCPTools: vi.fn(async (_tools: unknown) => {}),
+		setMCPPromptCommands: vi.fn((_commands: unknown) => {}),
 	};
-	const showStatus = vi.fn((_message: string) => { });
+	const showStatus = vi.fn((_message: string) => {});
 	const ctx = {
 		mcpManager,
 		session,
-		sessionManager: { getCwd: () => cwd },
-		settings: Settings.isolated(settingsValues),
-		refreshSkillState: vi.fn(async () => { }),
-		refreshSlashCommandState: vi.fn(async () => { }),
-		reloadHooksAndCustomTools: vi.fn(async () => { }),
+		sessionManager,
+		settings,
+		refreshSkillState: vi.fn(async () => {}),
+		refreshSlashCommandState: vi.fn(async () => {}),
+		reloadHooksAndCustomTools: vi.fn(async () => {}),
 		showStatus,
 		composer: { setText: vi.fn(() => {}), clearDraft: vi.fn(() => {}) },
 	};
-	return { ctx: ctx as unknown as InteractiveModeContext, mcpManager, session, connectedTools, reconnectedTools, showStatus };
+	return {
+		ctx: ctx as unknown as InteractiveModeContext,
+		mcpManager,
+		session,
+		connectedTools,
+		reconnectedTools,
+		showStatus,
+	};
 }
 
+/** Runs `/reload keep` against a fake interactive context and returns its spies. */
 async function reloadPlugins(cwd: string, settingsValues?: Record<string, unknown>) {
 	const fixture = createFakeCtx(cwd, settingsValues);
-	expect(await executeBuiltinSlashCommand("/reload-plugins", { ctx: fixture.ctx })).toBe(true);
+	expect(await executeBuiltinSlashCommand("/reload keep", { ctx: fixture.ctx })).toBe(true);
 	return fixture;
 }
 
-describe("/reload-plugins runtime refresh", () => {
+describe("/reload keep runtime refresh", () => {
 	let projectDir = "";
 
 	beforeEach(async () => {
@@ -80,7 +95,8 @@ describe("/reload-plugins runtime refresh", () => {
 	});
 
 	test("reconnects MCP servers, rebinds tools, clears stale prompt commands, and reports the reload scope", async () => {
-		const { ctx, mcpManager, session, connectedTools, reconnectedTools, showStatus } = await reloadPlugins(projectDir);
+		const { ctx, mcpManager, session, connectedTools, reconnectedTools, showStatus } =
+			await reloadPlugins(projectDir);
 
 		expect(mcpManager.disconnectAll).toHaveBeenCalledTimes(1);
 		expect(ctx.reloadHooksAndCustomTools).toHaveBeenCalledTimes(1);
@@ -90,7 +106,7 @@ describe("/reload-plugins runtime refresh", () => {
 		expect(session.refreshMCPTools).not.toHaveBeenCalledWith(connectedTools);
 		expect(showStatus).toHaveBeenCalledTimes(1);
 		const status = showStatus.mock.calls[0]?.[0];
-		expect(status).toContain("skills, slash commands, task agents, and MCP servers");
+		expect(status).toContain("Reloaded; the model already has the current context.");
 		expect(status).toContain("Extension hooks and tools are unchanged; restart omp");
 	});
 
@@ -99,7 +115,7 @@ describe("/reload-plugins runtime refresh", () => {
 		const rediscoveryError = new Error("rediscovery failed");
 		mcpManager.discoverAndConnect.mockRejectedValueOnce(rediscoveryError);
 
-		await expect(executeBuiltinSlashCommand("/reload-plugins", { ctx })).rejects.toBe(rediscoveryError);
+		await expect(executeBuiltinSlashCommand("/reload keep", { ctx })).rejects.toBe(rediscoveryError);
 
 		expect(session.setMCPPromptCommands).toHaveBeenCalledWith([]);
 		expect(session.refreshMCPTools).toHaveBeenCalledTimes(1);

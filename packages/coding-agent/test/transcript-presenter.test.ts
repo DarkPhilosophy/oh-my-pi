@@ -77,7 +77,7 @@ describe("extension transcript presenters", () => {
 		});
 		term = createModeTerminal({ columns: 120, rows: 32 });
 		eventBus = new EventBus();
-		mode = new InteractiveMode(session, "test", () => { }, undefined, undefined, eventBus, term.frame);
+		mode = new InteractiveMode(session, "test", () => {}, undefined, undefined, eventBus, term.frame);
 		// Presenters are opt-in; every test but the opt-in one runs with them on.
 		cfgExtensionTranscriptPresenters.set(mode.settings, true);
 	});
@@ -317,13 +317,19 @@ describe("extension transcript presenters", () => {
 	});
 
 	it("packs a compact skill between tool rows until the user expands the transcript", async () => {
-		await installExtensions(presenter(block => ({
-			compact: { label: block.type === "toolCall" ? `PACKED-${block.id}` : "PACKED-skill" },
-		})));
+		await installExtensions(
+			presenter(block => ({
+				compact: { label: block.type === "toolCall" ? `PACKED-${block.id}` : "PACKED-skill" },
+			})),
+		);
 		await start();
 		const addTool = (id: string) => {
 			const tool = mode.presentToolCall({
-				name: "bash", id, args: { command: `printf full-${id}` }, tool: undefined, cwd: tempDir.path(),
+				name: "bash",
+				id,
+				args: { command: `printf full-${id}` },
+				tool: undefined,
+				cwd: tempDir.path(),
 			});
 			tool.updateResult({ content: [{ type: "text", text: `RESULT-${id}` }] }, false, id);
 		};
@@ -362,9 +368,14 @@ describe("extension transcript presenters", () => {
 			mode.presentMessage({ role: "custom", customType: "packed-custom", display: true, content, timestamp });
 		}
 		mode.presentAssistant({
-			role: "assistant", content: [{ type: "text", text: "ORDINARY-REPLY" }],
-			api: "anthropic-messages", provider: "anthropic", model: "test",
-			stopReason: "stop", usage: USAGE, timestamp: 3,
+			role: "assistant",
+			content: [{ type: "text", text: "ORDINARY-REPLY" }],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "test",
+			stopReason: "stop",
+			usage: USAGE,
+			timestamp: 3,
 		});
 		await term.waitFor(rows => rows.some(row => row.includes("ORDINARY-REPLY")));
 		const rows = term.screen();
@@ -461,11 +472,11 @@ describe("extension transcript presenters", () => {
 			presenter(block =>
 				block.type === "toolCall"
 					? {
-						compact: {
-							label: [{ t: `LABEL-${block.id}`, s: "success" }],
-							rows: [[{ t: `ROW-${block.id}`, s: "error" }]],
-						},
-					}
+							compact: {
+								label: [{ t: `LABEL-${block.id}`, s: "success" }],
+								rows: [[{ t: `ROW-${block.id}`, s: "error" }]],
+							},
+						}
 					: block.type === "message"
 						? { compact: { label: [{ t: `LABEL-${block.id}`, s: "success" }] } }
 						: undefined,
@@ -587,7 +598,7 @@ describe("extension transcript presenters", () => {
 			await guest.leave("test");
 			expect(chat()).toContain("ROW-local1");
 		} finally {
-			await guest.leave("test cleanup").catch(() => { });
+			await guest.leave("test cleanup").catch(() => {});
 			hostSocket.close();
 			uninstallInMemoryRelay();
 		}
@@ -752,6 +763,8 @@ describe("extension transcript presenters", () => {
 		const interval = term.frame.frameInterval.peek();
 		term.frame.frameInterval.set(200);
 		try {
+			// Drain any frame scheduled at the old interval before delivering the three results.
+			await mode.shell.nextFrame();
 			for (const [index, tool] of tools.entries()) {
 				tool.updateResult({ content: [{ type: "text", text: "LATE" }], isError: false }, false, `call${index + 1}`);
 				// The next result lands in a later event-loop turn, as background results do.

@@ -9,8 +9,7 @@
  * sends them as spans (identity colours are terminal-only). Widths are
  * cells; `Infinity` leaves rows whole.
  */
-import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
-import { formatDuration, formatNumber, pluralize, sanitizeText } from "@oh-my-pi/pi-utils";
+import { flattenLine, formatDuration, formatNumber, pluralize, sanitizeText } from "@oh-my-pi/pi-utils";
 import { toolIntentLabel, type TspSpan, type TspText } from "@oh-my-pi/pi-wire";
 import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import {
@@ -787,10 +786,11 @@ export function toolCallDetail(
 /** The agent's recent output, oldest first; notice-like assistant lines are kept. */
 function recentOutputText(recent: readonly string[]): string {
 	let text = sanitizeText([...recent].reverse().join("\n")).trimEnd();
-	for (; ;) {
-		const next = stripTrailingNotice(
-			stripGeneratedOutputNotice(stripRawOutputNotice(text).text),
-			line => /^(?:Wall time: \d+(?:\.\d+)? seconds|Command exited with code -?\d+|\[took \d+(?:\.\d+)?s\]|\[exit code -?\d+\])$/u.test(line),
+	for (;;) {
+		const next = stripTrailingNotice(stripGeneratedOutputNotice(stripRawOutputNotice(text).text), line =>
+			/^(?:Wall time: \d+(?:\.\d+)? seconds|Command exited with code -?\d+|\[took \d+(?:\.\d+)?s\]|\[exit code -?\d+\])$/u.test(
+				line,
+			),
 		);
 		if (next === text) return text;
 		text = next;

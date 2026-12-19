@@ -21,6 +21,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { createCodexProviderStreamError } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import * as aiStream from "@oh-my-pi/pi-ai/stream";
+import { openaiCodexUsageProvider } from "@oh-my-pi/pi-ai/usage/openai-codex";
 import { opencodeGoUsageProvider } from "@oh-my-pi/pi-ai/usage/opencode-go";
 import { kCursorExecResolved, kStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -38,6 +39,7 @@ import {
 	applied,
 	bundled,
 	emptyUsage,
+	finalizedErrorStream,
 	lastAssistant,
 	MINI,
 	recordEvents,
@@ -263,7 +265,7 @@ describe("AgentSession retry delay cap", () => {
 			if (!mock) {
 				const handler = setup.simple
 					? (context: Context, options?: SimpleStreamOptions) =>
-						answer(target, context, options) as MockResponse | Promise<MockResponse>
+							answer(target, context, options) as MockResponse | Promise<MockResponse>
 					: undefined;
 				mock = createMockModel({ id: target.id, provider: target.provider, handler });
 				mocks.set(sel(target), mock);
@@ -654,6 +656,85 @@ describe("AgentSession retry delay cap", () => {
 		expect(lastAssistant(session).stopReason).toBe("stop");
 		expect(session.isRetrying).toBe(false);
 	});
+
+	it.each([
+		{ hint: "future", optedIn: true },
+		{ hint: "future", optedIn: false },
+		{ hint: "missing", optedIn: true },
+		{ hint: "expired", optedIn: true },
+		{ hint: "malformed", optedIn: true },
+	] as const)(
+		"handles a $hint Codex stream reset with 99% cached usage (opt-in: $optedIn)",
+		async ({ hint, optedIn }) => {
+			const provider = "openai-codex";
+			const sessionId = "codex-stream-reset";
+			const reset = Math.floor(Date.now() / 1000) + 3600;
+			const usageProvider = { ...openaiCodexUsageProvider, fetchUsage: async () => null };
+			const storage = await isolatedStorage({
+				usageProviderResolver: id => (id === provider ? usageProvider : undefined),
+			});
+			await storage.credentials.set(provider, [
+				{
+					type: "oauth",
+					access: "test-access",
+					refresh: "test-refresh",
+					expires: Date.now() + DAY,
+					accountId: "test",
+				},
+			]);
+			await storage.keys.get(provider, sessionId);
+			expect(
+				storage.usage.ingestHeaders(
+					provider,
+					{
+						"x-codex-primary-used-percent": "99",
+						"x-codex-primary-window-minutes": "300",
+						"x-codex-primary-reset-at": String(reset),
+					},
+					{ sessionId, responseStatus: 200 },
+				),
+			).toBe(true);
+
+			const stamps = { future: reset, expired: reset - 7200, malformed: "later" };
+			const { session, requested, times, events } = await run({
+				model: CODEX,
+				registry: new ModelRegistry(storage, path.join(tempDir.path(), "models.yml")),
+				pool: sessionId,
+				settings: { ...WAIT_FOR_RESET, "retry.maxDelayMs": 300_000, "retry.waitForUsageReset": optedIn },
+				replies: async ({ model, n }) => {
+					if (n > 1) return { content: ["resumed"] };
+					const error = createCodexProviderStreamError({
+						type: "error",
+						status: 429,
+						error: {
+							type: "usage_limit_reached",
+							message: "The usage limit has been reached",
+							...(hint === "missing" ? {} : { resets_at: stamps[hint] }),
+						},
+					});
+					const failure = await AIError.finalize(error, { api: model.api, provider, model: model.id });
+					return finalizedErrorStream(model, failure);
+				},
+			});
+
+			if (!optedIn || hint !== "future") {
+				expect(requested).toEqual([CODEX]);
+				expect(events("auto_retry_start")).toEqual([]);
+				expect(events("auto_retry_end")).toEqual([
+					expect.objectContaining({
+						success: false,
+						finalError: expect.stringContaining("exceeds retry.maxDelayMs"),
+					}),
+				]);
+				return;
+			}
+			expect(events("auto_retry_start")).toHaveLength(1);
+			expect(requested).toEqual([CODEX, CODEX]);
+			expect(times[1]).toBeGreaterThanOrEqual(reset * 1000);
+			expect(times[1]).toBeLessThan(reset * 1000 + 10_000);
+			expect(lastAssistant(session).content).toEqual([{ type: "text", text: "resumed" }]);
+		},
+	);
 
 	it.each([
 		{ name: "waits for an in-cap reset", maxDelayMs: 3_000_000, outcome: "wait" },
@@ -1164,6 +1245,44 @@ describe("AgentSession retry delay cap", () => {
 		});
 	});
 
+	it.each(["sibling", "fallback", "exhausted"] as const)("recovers a spent Anthropic balance: %s", async outcome => {
+		const keys = ["anthropic-key-1", "anthropic-key-2"];
+		const spent =
+			'400 {"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}';
+		authStorage.keys.removeRuntime("anthropic");
+		authStorage.keys.setRuntime("openai", "openai-fallback-key");
+		await authStorage.credentials.set("anthropic", apiKeys(keys));
+		const attemptedKeys: string[] = [];
+		const { session, requested, waits } = await run({
+			pool: true,
+			settings: {
+				"retry.maxDelayMs": 1_800_000,
+				"retry.modelFallback": outcome !== "exhausted",
+				"retry.fallbackOn": "usage-limit",
+				"retry.fallbackChains": { default: [GPT55] },
+			},
+			replies: ({ model, options }) => {
+				if (sel(model) === GPT55) return { content: ["answered by fallback"] };
+				const key = keyOf(options);
+				attemptedKeys.push(key);
+				if (outcome === "sibling" && key !== attemptedKeys[0]) return { content: ["answered by sibling"] };
+				return { throw: spent };
+			},
+		});
+
+		expect(attemptedKeys.sort()).toEqual(keys);
+		expect(requested).toEqual(outcome === "fallback" ? [SONNET, SONNET, GPT55] : [SONNET, SONNET]);
+		expect(Math.max(0, ...waits())).toBeLessThan(1_800_000);
+		if (outcome === "exhausted") {
+			expect(lastAssistant(session)).toMatchObject({ stopReason: "error", errorMessage: spent });
+		} else {
+			expect(lastAssistant(session)).toMatchObject({
+				stopReason: "stop",
+				content: [{ type: "text", text: `answered by ${outcome}` }],
+			});
+		}
+	});
+
 	it("moves a Devin session off a login whose weekly quota is spent", async () => {
 		// No usage provider: the rotation must come from the refusal alone, with no GetUserStatus call.
 		const storage = await isolatedStorage({ usageProviderResolver: () => undefined });
@@ -1180,8 +1299,8 @@ describe("AgentSession retry delay cap", () => {
 				// Devin's end-of-stream Connect trailer carries no HTTP status and no reset time.
 				return key === keys[0]
 					? {
-						throw: "Devin stream error failed_precondition: Your weekly usage quota has been exhausted. Visit https://app.devin.ai/settings/usage to purchase on-demand usage or turn on auto-reload.",
-					}
+							throw: "Devin stream error failed_precondition: Your weekly usage quota has been exhausted. Visit https://app.devin.ai/settings/usage to purchase on-demand usage or turn on auto-reload.",
+						}
 					: { content: ["answered on the other login"] };
 			},
 		});
@@ -1510,16 +1629,16 @@ describe("AgentSession retry delay cap", () => {
 					resumedWithSafeHistory = oldCalls.every((toolCall, index) =>
 						callStates[index] === "partial"
 							? !context.messages.some(
-								message =>
-									message.role === "assistant" &&
-									message.content.some(block => block.type === "toolCall" && block.id === toolCall.id),
-							)
+									message =>
+										message.role === "assistant" &&
+										message.content.some(block => block.type === "toolCall" && block.id === toolCall.id),
+								)
 							: context.messages.some(
-								message =>
-									message.role === "toolResult" &&
-									message.toolCallId === toolCall.id &&
-									(message.details as { executed?: boolean } | undefined)?.executed === false,
-							),
+									message =>
+										message.role === "toolResult" &&
+										message.toolCallId === toolCall.id &&
+										(message.details as { executed?: boolean } | undefined)?.executed === false,
+								),
 					);
 				}
 				return { content: n === 2 ? [freshCall] : ["Recovered after transport error"] };
@@ -1650,17 +1769,17 @@ describe("AgentSession retry delay cap", () => {
 			replies: ({ model, n }) =>
 				n === 1
 					? scriptedStream(
-						model,
-						[
-							{ type: "thinking", thinking: "partial thought" },
-							{ type: "text", text: "partial buffered answer" },
-						],
-						{ errorMessage },
-						{ open: [1] },
-					)
+							model,
+							[
+								{ type: "thinking", thinking: "partial thought" },
+								{ type: "text", text: "partial buffered answer" },
+							],
+							{ errorMessage },
+							{ open: [1] },
+						)
 					: { content: ["recovered after partial socket close"] },
 		});
-		session.setTextOutputCommitted(false);
+		session.setTextOutput("buffered");
 		await turn(session, "Trigger partial socket close");
 
 		expect(requested).toHaveLength(2);
@@ -1688,11 +1807,11 @@ describe("AgentSession retry delay cap", () => {
 				replies: ({ model, n }) =>
 					n === 1
 						? scriptedStream(
-							model,
-							[{ type: "text", text: "I'll systematically investigate the codebase" }],
-							{ errorMessage: "Anthropic stream envelope error: stream ended before message_stop" },
-							{ open: [0] },
-						)
+								model,
+								[{ type: "text", text: "I'll systematically investigate the codebase" }],
+								{ errorMessage: "Anthropic stream envelope error: stream ended before message_stop" },
+								{ open: [0] },
+							)
 						: { content: ["recovered after envelope retry"] },
 			});
 
@@ -1788,9 +1907,9 @@ describe("AgentSession retry delay cap", () => {
 				n > 2
 					? { content: ["must remain unused"] }
 					: scriptedStream(target, [{ type: "thinking", thinking: `reasoning attempt ${n}` }], {
-						errorMessage,
-						errorId: AIError.create(AIError.Flag.Transient),
-					}),
+							errorMessage,
+							errorId: AIError.create(AIError.Flag.Transient),
+						}),
 		});
 
 		expect(requested).toHaveLength(2);

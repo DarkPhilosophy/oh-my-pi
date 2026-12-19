@@ -5,6 +5,7 @@ import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { EventController } from "../src/modes/controllers/event-controller";
 import { usageRowBlock } from "../src/modes/controllers/event-blocks";
+import { USAGE_ITEMS } from "../src/modes/view-model/overlays/usage-row";
 import "../src/ui/styles";
 import "../src/ui/tools";
 import { defaultPresenter } from "../src/ui/tools/default";
@@ -276,11 +277,14 @@ const codeLines = Array.from({ length: 21 }, (_, i) => `const preview_${i} = 1;`
 
 describe("pending command and code previews", () => {
 	test.each(["bash", "eval"] as const)("animates a one-row %s preview only after execution starts", name => {
-		const args = name === "bash" ? { command: commandLines.join("\n") } : { language: "js", code: codeLines.join("\n") };
+		const args =
+			name === "bash" ? { command: commandLines.join("\n") } : { language: "js", code: codeLines.join("\n") };
 		let now = 0;
 		const call = new ToolCall({ id: name, name, args, now: () => now });
 		const term = createTestTerminal(() => ({ main: ToolBlock({ call }) }), {
-			columns: 80, rows: 1, spinnerInterval: () => 80,
+			columns: 80,
+			rows: 1,
+			spinnerInterval: () => 80,
 		});
 		try {
 			const waiting = term.screen();
@@ -454,6 +458,7 @@ test("keeps a blank row either side of request statistics when a live Edit squee
 			usageRowBlock({
 				usage: { input: 627, output: 419, cacheRead: 0, cacheWrite: 0 },
 				durationMs: 1000,
+				items: new Set(USAGE_ITEMS),
 			}),
 		);
 		shell.transcript.settle(usage);

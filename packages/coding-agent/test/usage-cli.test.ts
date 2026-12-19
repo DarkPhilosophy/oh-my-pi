@@ -191,11 +191,11 @@ function limitRows(text: string, raw = false): string[] {
 	return raw
 		? rows
 		: rows.map(line =>
-			line
-				.trim()
-				.replace(/\s+[█░·]+\s+/, " ")
-				.replace(/\s+/g, " "),
-		);
+				line
+					.trim()
+					.replace(/\s+[█░·]+\s+/, " ")
+					.replace(/\s+/g, " "),
+			);
 }
 
 describe("buildRedactionMap", () => {
@@ -896,7 +896,7 @@ describe("formatUsageBreakdown", () => {
 		const base = claudeResetReport({ "anthropic:5h": 0.6 }, [cedarGrant("cedar", 6 * HOUR)]);
 		const notice = (email: string) => claimResetExpiryNotice([{ ...base, metadata: { email } }], NOW, () => true)!;
 		expect(notice("evil\u001b[2J\n\tname@example.test")).toBe(
-			"Saved Claude reset on evil name@example.test expires in 6h · /usage",
+			"Saved Anthropic reset on evil name@example.test expires in 6h · /usage",
 		);
 		const long = notice(`${"a".repeat(78)}😀😀@example.test`);
 		expect(long.isWellFormed()).toBe(true);
@@ -1128,7 +1128,7 @@ describe("omp usage accounts", () => {
 		await authStorage.credentials.set("openai-codex", oauth("access-codex", { accountId: "acct-codex" }));
 		useUsageEnv(authStorage);
 		// The command closes the storage it discovered; keep it open to check the keys after.
-		vi.spyOn(authStorage, "close").mockImplementation(() => { });
+		vi.spyOn(authStorage, "close").mockImplementation(() => {});
 
 		try {
 			type Listed = { provider: string; identityKey: string; orgName?: string };
@@ -1228,67 +1228,74 @@ describe("omp usage account policy", () => {
 		{ json: true, redact: true, maskOrganizationNames: false },
 		{ json: false, redact: false, maskOrganizationNames: true },
 		{ json: true, redact: false, maskOrganizationNames: true },
-	])("shows active org policy rejections without usage or reserve policy (%p)", async ({
-		json,
-		redact,
-		maskOrganizationNames,
-	}) => {
-		const notFound = fakeFetch(async () => new Response("not found", { status: 404 }));
-		const authStorage = memoryAuthStorage({ usageFetch: notFound });
-		const now = Date.now();
-		const blockedUntilMs = now + HOUR;
-		const email = "shared@example.test";
-		const orgName = "Restricted Workspace";
-		await authStorage.credentials.set(
-			"anthropic",
-			["restricted-org", "expired-org", "meter-limited-org"].map(orgId =>
-				oauth(`token-for-${orgId}`, { email, orgId, ...(orgId === "restricted-org" ? { orgName } : {}) }),
-			),
-		);
-		for (const { id, credential } of authStorage.credentials.list("anthropic")) {
-			if (credential.type !== "oauth") throw new Error("Expected OAuth credential");
-			authStorage.blocks.upsert({
-				credentialId: id,
-				providerKey: "anthropic:oauth",
-				blockScope: credential.orgId === "meter-limited-org" ? "tier:fable" : OAUTH_ORG_POLICY_BLOCK_SCOPE,
-				blockedUntilMs: credential.orgId === "expired-org" ? now - 1 : blockedUntilMs,
-			});
-		}
-		useUsageEnv(authStorage, Settings.isolated({ "usage.maskAccountLabels": false, "usage.maskOrganizationNames": maskOrganizationNames }));
-		const out = captureOutput();
+	])(
+		"shows active org policy rejections without usage or reserve policy (%p)",
+		async ({ json, redact, maskOrganizationNames }) => {
+			const notFound = fakeFetch(async () => new Response("not found", { status: 404 }));
+			const authStorage = memoryAuthStorage({ usageFetch: notFound });
+			const now = Date.now();
+			const blockedUntilMs = now + HOUR;
+			const email = "shared@example.test";
+			const orgName = "Restricted Workspace";
+			await authStorage.credentials.set(
+				"anthropic",
+				["restricted-org", "expired-org", "meter-limited-org"].map(orgId =>
+					oauth(`token-for-${orgId}`, { email, orgId, ...(orgId === "restricted-org" ? { orgName } : {}) }),
+				),
+			);
+			for (const { id, credential } of authStorage.credentials.list("anthropic")) {
+				if (credential.type !== "oauth") throw new Error("Expected OAuth credential");
+				authStorage.blocks.upsert({
+					credentialId: id,
+					providerKey: "anthropic:oauth",
+					blockScope: credential.orgId === "meter-limited-org" ? "tier:fable" : OAUTH_ORG_POLICY_BLOCK_SCOPE,
+					blockedUntilMs: credential.orgId === "expired-org" ? now - 1 : blockedUntilMs,
+				});
+			}
+			useUsageEnv(
+				authStorage,
+				Settings.isolated({
+					"usage.maskAccountLabels": false,
+					"usage.maskOrganizationNames": maskOrganizationNames,
+				}),
+			);
+			const out = captureOutput();
 
-		await runUsageCommand({ json, redact, noExtensions: true });
+			await runUsageCommand({ json, redact, noExtensions: true });
 
-		const { stdout } = out;
-		expect(stdout.match(/rejected by org policy/g)).toHaveLength(1);
-		expect(stdout.includes(email)).toBe(!redact);
-		expect(stdout.includes(orgName)).toBe(!redact && !maskOrganizationNames);
-		expect(stdout).not.toContain("token-for-restricted-org");
-		const displayedOrg = maskOrganizationNames
-			? stdout.match(/\bOrg-[0-9a-f]{16}\b/)?.[0]
-			: redact ? "Re*" : orgName;
-		expect(displayedOrg).toBeDefined();
-		if (json) {
-			const payload = JSON.parse(stdout);
-			expect(payload.reports).toEqual([]);
-			expect(payload.orgPolicyRejectedAccounts).toEqual([
-				{
-					provider: "anthropic",
-					type: "oauth",
-					email: redact ? "sh*" : email,
-					orgId: redact ? "re*" : "restricted-org",
-					orgName: displayedOrg,
-					status: "rejected by org policy",
-					eligible: false,
-					blockedUntilMs,
-				},
-			]);
-		} else {
-			const text = stripVTControlCharacters(stdout);
-			expect(text).toContain("no usage data");
-			expect(text).toContain(`${redact ? "sh*" : email} · ${displayedOrg} — rejected by org policy`);
-		}
-	});
+			const { stdout } = out;
+			expect(stdout.match(/rejected by org policy/g)).toHaveLength(1);
+			expect(stdout.includes(email)).toBe(!redact);
+			expect(stdout.includes(orgName)).toBe(!redact && !maskOrganizationNames);
+			expect(stdout).not.toContain("token-for-restricted-org");
+			const displayedOrg = maskOrganizationNames
+				? stdout.match(/\bOrg-[0-9a-f]{16}\b/)?.[0]
+				: redact
+					? "Re*"
+					: orgName;
+			expect(displayedOrg).toBeDefined();
+			if (json) {
+				const payload = JSON.parse(stdout);
+				expect(payload.reports).toEqual([]);
+				expect(payload.orgPolicyRejectedAccounts).toEqual([
+					{
+						provider: "anthropic",
+						type: "oauth",
+						email: redact ? "sh*" : email,
+						orgId: redact ? "re*" : "restricted-org",
+						orgName: displayedOrg,
+						status: "rejected by org policy",
+						eligible: false,
+						blockedUntilMs,
+					},
+				]);
+			} else {
+				const text = stripVTControlCharacters(stdout);
+				expect(text).toContain("no usage data");
+				expect(text).toContain(`${redact ? "sh*" : email} · ${displayedOrg} — rejected by org policy`);
+			}
+		},
+	);
 });
 
 describe("omp usage reset", () => {
@@ -1449,9 +1456,9 @@ describe("omp usage reset", () => {
 		const { team, spare, claude } = credentialIds();
 		await reset();
 		const text = stripVTControlCharacters(out.stdout);
-		expect(text).toContain(`[Codex · openai-codex/${team}]: 2 saved, 2 usable now, expires ${soon}`);
-		expect(text).toContain(`spare@example.test [Codex · openai-codex/${spare}]: 0 saved, 0 usable now`);
-		expect(text).toContain(`dev@example.test · Acme Corp [Claude · anthropic/${claude}]: 1 saved, 1 usable now`);
+		expect(text).toContain(`[OpenAI Codex · openai-codex/${team}]: 2 saved, 2 usable now, expires ${soon}`);
+		expect(text).toContain(`spare@example.test [OpenAI Codex · openai-codex/${spare}]: 0 saved, 0 usable now`);
+		expect(text).toContain(`dev@example.test · Acme Corp [Anthropic · anthropic/${claude}]: 1 saved, 1 usable now`);
 		expect(text).toContain("omp usage reset <provider>/<credential id>");
 		expect(consumes()).toEqual([]);
 		expect(process.exitCode).toBe(0);
@@ -1504,8 +1511,8 @@ describe("omp usage reset", () => {
 	}
 
 	it.each([
-		["", false, "Reset applied for de* (Codex)"],
-		[" when the account's identity matches a provider id", true, "Reset applied for de* · co* (Codex)"],
+		["", false, "Reset applied for de* (OpenAI Codex)"],
+		[" when the account's identity matches a provider id", true, "Reset applied for de* · co* (OpenAI Codex)"],
 	])("spends on the stored account, not the masked label, under --redact%s", async (_case, matching, message) => {
 		if (matching) await storeIdentitiesMatchingIds();
 		await reset({ target: `codex/${credentialIds().team}`, redact: true });
@@ -1522,8 +1529,8 @@ describe("omp usage reset", () => {
 		const { team, claude } = credentialIds();
 		await reset({ redact: true });
 		const text = stripVTControlCharacters(out.stdout);
-		expect(text).toContain(`de* · co* [Codex · openai-codex/${team}]`);
-		expect(text).toContain(`de* · sa* [Claude · anthropic/${claude}]`);
+		expect(text).toContain(`de* · co* [OpenAI Codex · openai-codex/${team}]`);
+		expect(text).toContain(`de* · sa* [Anthropic · anthropic/${claude}]`);
 	});
 
 	it("keeps provider, credit and grant ids canonical in a --redact JSON listing when identities match them", async () => {
@@ -1624,13 +1631,13 @@ describe("omp usage reset", () => {
 		[
 			"the named Codex account's soonest-expiring credit",
 			"codex/team",
-			"Reset applied for dev@example.test (Codex)",
+			"Reset applied for dev@example.test (OpenAI Codex)",
 			["/backend-api/wham/rate-limit-reset-credits/consume", "Bearer codex-team", "credit-soon"],
 		],
 		[
 			"the listed Claude grant through the claude alias",
 			"claude/claude",
-			"Reset applied for dev@example.test · Acme Corp (Claude)",
+			"Reset applied for dev@example.test · Acme Corp (Anthropic)",
 			["/api/organizations/org-claude/reset_rate_limits", "Bearer claude-max", "saved-reset"],
 		],
 	])("spends %s", async (_name, target, message, request) => {
@@ -1656,12 +1663,12 @@ describe("omp usage reset", () => {
 	});
 
 	it.each<[string, Record<string, "unavailable" | "stall">, "team" | "spare", string]>([
-		["no usable reset", {}, "spare", "spare@example.test [Codex]: no saved resets usable right now"],
+		["no usable reset", {}, "spare", "spare@example.test [OpenAI Codex]: no saved resets usable right now"],
 		[
 			"a failed listing",
 			{ "Bearer codex-spare": "unavailable" },
 			"spare",
-			"spare@example.test [Codex]: saved resets unavailable (Failed to load saved resets)",
+			"spare@example.test [OpenAI Codex]: saved resets unavailable (Failed to load saved resets)",
 		],
 		[
 			"a listing that never answers",
@@ -1731,7 +1738,7 @@ describe("omp usage reset", () => {
 			useUsageEnv(clientStorage);
 			const [account] = clientStorage.oauth.accounts("openai-codex");
 			await reset({ target: `codex/${account?.credentialId}` });
-			expect(stripVTControlCharacters(out.stdout)).toContain("Reset applied for fleet@example.test (Codex)");
+			expect(stripVTControlCharacters(out.stdout)).toContain("Reset applied for fleet@example.test (OpenAI Codex)");
 			expect(consumes().map(request => [request.bearer, request.body?.credit_id])).toEqual([
 				["Bearer broker-codex", "credit-soon"],
 			]);

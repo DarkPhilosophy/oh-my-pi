@@ -826,6 +826,7 @@ describe("interactive /usage account visibility", () => {
 				modelRegistry: { authStorage },
 			},
 		} as unknown as InteractiveModeContext;
+		ctx.commandSession = () => ctx.session;
 		const result = new CommandController(ctx).handleAdvisorStatusCommand();
 		try {
 			expect(mounted()?.kind).toBe("overlay");

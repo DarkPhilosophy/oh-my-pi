@@ -61,9 +61,8 @@ export function showCodexResetFireworks(
 	event: CodexResetFireworksEvent,
 	onClose?: () => void,
 ): OverlayHandle {
-	let handle: OverlayHandle;
 	const dismiss = () => handle.close();
-	handle = shell.overlays.show(
+	const handle: OverlayHandle = shell.overlays.show(
 		() => {
 			const timer = setTimeout(dismiss, DISPLAY_MS);
 			const stopIntercepting = shell.interceptInput(event => {

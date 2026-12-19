@@ -8,7 +8,13 @@ import { createProjectDirScope, getActiveProfile } from "@oh-my-pi/pi-utils/dirs
 import { reset as resetCapabilities } from "../capability";
 import { cfgAdvisorEnabled } from "../advisor/settings";
 import { cfgEnabledModels } from "../config/model-settings";
-import { cfgColorBlindMode, cfgContinueShortcuts, cfgSymbolPreset, cfgThemeDark, cfgThemeLight } from "../modes/settings";
+import {
+	cfgColorBlindMode,
+	cfgContinueShortcuts,
+	cfgSymbolPreset,
+	cfgThemeDark,
+	cfgThemeLight,
+} from "../modes/settings";
 import { cfgHideThinkingBlock } from "../session/settings";
 import { cfgToolsApprovalMode } from "../tools/settings";
 import { type Args, parseArgs } from "../cli/args";
@@ -38,6 +44,7 @@ import { isRpcHostToolResult, isRpcHostToolUpdate, RpcHostToolBridge } from "../
 import { isRpcHostUriResult, RpcHostUriBridge } from "../modes/rpc/host-uris";
 import { resolveRequestedRpcModel, resolveRpcSessionPath } from "../modes/rpc/rpc-mode";
 import type { RpcCommand, RpcSessionState } from "../modes/rpc/rpc-types";
+import { sessionFeatures } from "../modes/rpc/session-features";
 import { submitInteractiveInput } from "../modes/submit-interactive-input";
 import { initTheme } from "../ui/theme/service";
 import { type AgentRegistry, createAgentRegistryScope } from "../registry/agent-registry";
@@ -264,6 +271,7 @@ function sessionState(
 		sessionId: session.sessionId ?? sessionId,
 		sessionName: session.sessionName,
 		autoCompactionEnabled: session.autoCompactionEnabled ?? true,
+		...sessionFeatures(result?.session ?? {}),
 		slowModeSupported: session.isSlowModeSupported?.() ?? false,
 		slowModeEnabled: session.isSlowModeEnabled?.() ?? false,
 		messageCount: messages?.length ?? 0,
@@ -499,8 +507,8 @@ async function createAgentSessionRuntimeInScope(
 		const processedFiles =
 			initialArgs.fileArgs.length > 0
 				? await processFileArguments(initialArgs.fileArgs, {
-					autoResizeImages: !cfgImagesNoAutoResize.get(result.session.settings),
-				})
+						autoResizeImages: !cfgImagesNoAutoResize.get(result.session.settings),
+					})
 				: undefined;
 		({ initialMessage, initialImages } = buildInitialMessage({
 			parsed: initialArgs,
@@ -694,12 +702,12 @@ async function createAgentSessionRuntimeInScope(
 	let terminalOutputBacklog = () => 0;
 	let hosted:
 		| {
-			attachmentId: string;
-			terminal: HostedTerminal;
-			mode: InteractiveMode;
-			startup: Promise<void>;
-			task: Promise<void>;
-		}
+				attachmentId: string;
+				terminal: HostedTerminal;
+				mode: InteractiveMode;
+				startup: Promise<void>;
+				task: Promise<void>;
+		  }
 		| undefined;
 	const requestClientExit = (): void => {
 		void hosted?.mode.detachHosted("exit");
@@ -1174,8 +1182,8 @@ export function createAgentSessionRuntime(options: CreateAgentSessionRuntimeOpti
 				session: runtime.session,
 				...(runtime.protectedJobCount
 					? {
-						protectedJobCount: () => runInScope(() => runtime.protectedJobCount?.() ?? 0),
-					}
+							protectedJobCount: () => runInScope(() => runtime.protectedJobCount?.() ?? 0),
+						}
 					: {}),
 				snapshot: () => runInScope(() => runtime.snapshot()),
 				command: (command: unknown, attachmentId?: string) =>

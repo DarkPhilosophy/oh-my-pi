@@ -5,6 +5,7 @@ import { createRoot, effect, type Host, isSettled, signal, type UiNode } from "@
 import type { InputEvent, TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { findNode } from "@oh-my-pi/pi-coding-agent/ui/node-tree";
 import { Overlays, Shell, Transcript, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
 import { createModeTerminal } from "../../helpers/mode-terminal";
 import { nativeShell } from "../../helpers/native-shell";
@@ -201,9 +202,14 @@ describe("terminal transcript packing", () => {
 		const shell = new Shell();
 		const { transcript } = shell;
 		const words = Array.from({ length: 20 }, (_, i) => `w${String(i).padStart(2, "0")}`);
-		const attach = (text: string) => transcript.settle(transcript.append(() => <text text={text} />, { compact: () => true }));
+		const attach = (text: string) =>
+			transcript.settle(transcript.append(() => <text text={text} />, { compact: () => true }));
 		try {
-			await shell.start({ theme: currentTheme, driver: { ...term.memory.options, resizeScrollback: "rebuild" }, native: false });
+			await shell.start({
+				theme: currentTheme,
+				driver: { ...term.memory.options, resizeScrollback: "rebuild" },
+				native: false,
+			});
 			attach("before");
 			attach(words.join(" "));
 			transcript.settle(transcript.append(() => <col />));
@@ -212,15 +218,26 @@ describe("terminal transcript packing", () => {
 			await term.settle();
 			expect(term.scrollback().map(row => row.trim())).toEqual(["before", "w00 w01 w02 w03 w04 w05 w06 w07"]);
 			expect(term.screen().map(row => row.trim())).toEqual([
-				"w08 w09 w10 w11 w12 w13 w14 w15", "w16 w17 w18 w19", "after",
+				"w08 w09 w10 w11 w12 w13 w14 w15",
+				"w16 w17 w18 w19",
+				"after",
 			]);
 			const beforeResize = term.memory.output.length;
 			term.resize(22, 3);
 			// A width replay must keep the original logical boundaries, not reinsert a seam.
 			await term.waitFor(() => term.memory.output.slice(beforeResize).some(bytes => bytes.includes("\x1b[3J")));
-			expect(term.text().split("\n").map(row => row.trim())).toEqual([
-				"before", "w00 w01 w02 w03 w04", "w05 w06 w07 w08 w09",
-				"w10 w11 w12 w13 w14", "w15 w16 w17 w18 w19", "after",
+			expect(
+				term
+					.text()
+					.split("\n")
+					.map(row => row.trim()),
+			).toEqual([
+				"before",
+				"w00 w01 w02 w03 w04",
+				"w05 w06 w07 w08 w09",
+				"w10 w11 w12 w13 w14",
+				"w15 w16 w17 w18 w19",
+				"after",
 			]);
 		} finally {
 			await shell.stop();
@@ -236,11 +253,17 @@ describe("terminal transcript packing", () => {
 		const { transcript } = shell;
 		const packed = signal(true);
 		try {
-			await shell.start({ theme: currentTheme, driver: { ...term.memory.options, resizeScrollback: "rebuild" }, native: false });
+			await shell.start({
+				theme: currentTheme,
+				driver: { ...term.memory.options, resizeScrollback: "rebuild" },
+				native: false,
+			});
 			const dock = shell.dock.slot("attachments");
 			dock.set(() => <text text="temporary dock row" />);
 			for (const text of ["first", "middle", "last"]) {
-				const block = transcript.append(() => <text text={text} />, { compact: text === "middle" ? packed : () => true });
+				const block = transcript.append(() => <text text={text} />, {
+					compact: text === "middle" ? packed : () => true,
+				});
 				transcript.settle(block);
 			}
 			shell.host?.renderNow();
@@ -256,7 +279,12 @@ describe("terminal transcript packing", () => {
 			packed.set(true);
 			shell.host?.renderNow();
 			await term.settle();
-			expect(term.text().split("\n").map(row => row.trim())).toEqual(["first", "", "middle", "last"]);
+			expect(
+				term
+					.text()
+					.split("\n")
+					.map(row => row.trim()),
+			).toEqual(["first", "", "middle", "last"]);
 			expect(term.memory.output.slice(beforeRepack).join("")).not.toContain("\x1b[3J");
 		} finally {
 			await shell.stop();
@@ -289,7 +317,10 @@ describe("Shell behind Herdr", () => {
 		const before = peer.output.length;
 		shell.transcript.append(() => <text text="next classic frame" />);
 		await shell.nextFrame();
-		const writes = peer.output.slice(before).join("").replace(/\x1b_tsp;[\s\S]*?\x1b\\/g, "");
+		const writes = peer.output
+			.slice(before)
+			.join("")
+			.replace(/\x1b_tsp;[\s\S]*?\x1b\\/g, "");
 		expect(Bun.stripANSI(writes)).toContain("next classic frame");
 	});
 });
@@ -405,6 +436,34 @@ describe("Overlays", () => {
 		toast.close();
 		toast.close();
 		expect(closed).toBe(1);
+	});
+
+	it("moves focus with its selector when the focused pick leaves the tree and comes back, unless focus moved away", () => {
+		const { focused, overlays } = setup();
+		const shown = signal(true);
+		// Built once and only re-inserted, like a draft field a dialog hides: leaving the tree does not dispose it.
+		const field = (<input key="field" />) as UiNode;
+		const sheet = overlays.show(
+			() => (
+				<overlay>
+					<col key="body">{() => shown() && field}</col>
+				</overlay>
+			),
+			{ focus: root => findNode(root, node => node.kind === "input") ?? root },
+		);
+		expect(focused()).toBe(field);
+
+		shown.set(false);
+		expect(field.disposed).toBe(false);
+		expect(focused()).toBe(sheet.node);
+		shown.set(true);
+		expect(focused()).toBe(field);
+
+		const elsewhere = (<editor />) as UiNode;
+		focused.set(elsewhere);
+		shown.set(false);
+		expect(focused()).toBe(elsewhere);
+		sheet.close();
 	});
 });
 

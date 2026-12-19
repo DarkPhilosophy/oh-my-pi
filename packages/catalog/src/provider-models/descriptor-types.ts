@@ -1,10 +1,9 @@
 import type { CompiledProviderDiscovery } from "../compat/types";
 import type { ModelManagerOptions } from "../model-manager";
 import type { Api, FetchImpl } from "../types";
-import type { AccountScope } from "../wire/factory-droid";
 
 /** Config passed to a provider's runtime model-manager factory. */
-export type ModelManagerConfig = AccountScope & {
+export type ModelManagerConfig = {
 	apiKey?: string;
 	/**
 	 * Resolves the discovery bearer at fetch time. Built-in OAuth providers are
@@ -16,6 +15,8 @@ export type ModelManagerConfig = AccountScope & {
 	cacheIdentity?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
+	/** Fetch for the shared models.dev catalog; defaults to `fetch`. */
+	catalogFetch?: FetchImpl;
 	/** The supplied fetch already applies provider-specific authentication. */
 	authenticated?: boolean;
 };

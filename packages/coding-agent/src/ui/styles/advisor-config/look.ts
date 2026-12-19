@@ -1,30 +1,32 @@
 /**
  * The advisor-configuration overlay's terminal look, drawn for its `prefs`
  * node (`term.role = "omp.advisor-config"`; natively the node stays a plain
- * settings page): two scoped rosters beside the highlighted entry's preview
- * or its active editor, over a dim key-hint footer.
+ * settings page): two scoped rosters beside the highlighted entry's page, over
+ * a dim key-hint footer.
+ *
+ * The page is one view for reading and editing: the advisor's fields, its
+ * instructions in full, and its usage. Focusing a field marks it; editing it
+ * opens in place (a text cell, an option list or the model browser under the
+ * field, the instructions as an editable block) instead of replacing the page.
  *
  * The program precomputes the facts (`AdvisorLookTerm`); the painter lays
  * them out and maps visible rows back to their scoped pointer actions.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
-import { inputLine, selectList, settingRow, windowStart } from "@oh-my-pi/pi-tui/term/painters/prefs";
+import { inputLine, selectList, windowStart } from "@oh-my-pi/pi-tui/term/painters/prefs";
 import { defineRoleWidget, nodeState } from "@oh-my-pi/pi-tui/term/widgets";
 import { padTo, sliceColumns, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
-import { bindingGlyph, keyGlyph } from "../panels/common";
 import type { AdvisorConfigScope } from "../../../advisor/advisor-config-types";
-import { appExternalEditorKeys, appFollowUpKeys } from "../../../config/keybindings/matchers";
-import { canonicalKeyId } from "../../../config/keybindings/key-id";
 
 export const ADVISOR_CONFIG_ROLE = "omp.advisor-config";
 
 /** The pointer action the look's widget emits. */
 export const ADVISOR_POINTER_ACT = "pointer";
 
-/** One preview line: `label` (dim) before `text`; `wrap` soft-wraps `text` to the pane. */
+/** One note line: `label` (dim) before `text`; `wrap` soft-wraps `text` to the pane. */
 export interface AdvisorPreviewLine {
 	readonly text: string;
 	readonly style?: string;
@@ -32,12 +34,10 @@ export interface AdvisorPreviewLine {
 	readonly wrap?: boolean;
 }
 
-/** One option of a list screen. */
+/** One option of a roster or of a field's option list. */
 export interface AdvisorListOption {
 	readonly label: string;
 	readonly detail?: string;
-	readonly warning?: boolean;
-	readonly changed?: boolean;
 }
 
 /** One row of the model browser: a model, or the rule between the recent and the other models. */
@@ -46,28 +46,62 @@ export type AdvisorModelRow =
 	| {
 			readonly sep?: false;
 			readonly id: string;
-			readonly provider: string;
+			readonly providerLabel: string;
 			readonly name: string;
 			readonly ctx: string;
 			readonly price: string;
 	  };
 
-/** What the body shows. */
-export type AdvisorScreenLook =
-	| { readonly k: "roster"; readonly preview: readonly AdvisorPreviewLine[] }
-	| { readonly k: "list" | "detail"; readonly options: readonly AdvisorListOption[]; readonly cursor: number }
+/** The model browser, open under the Model field. */
+export interface AdvisorModelsLook {
+	readonly k: "models";
+	readonly query: string;
+	readonly cursor: number;
+	readonly rows: readonly AdvisorModelRow[];
+	/** Selected model id (`provider/id`). */
+	readonly selected: string | undefined;
+	readonly warning?: string;
+	readonly detail: string;
+}
+
+/** The editor open on the focused field. */
+export type AdvisorFieldEditor =
 	| { readonly k: "input"; readonly text: string; readonly cursor: number }
+	| { readonly k: "options"; readonly options: readonly AdvisorListOption[]; readonly cursor: number }
+	| AdvisorModelsLook
+	| { readonly k: "text"; readonly text: string; readonly cursor: number };
+
+/** One field of a page. */
+export interface AdvisorPageField {
+	/** The setting it edits; its rows click as `field:<id>`. */
+	readonly id: string;
+	/** Glyph before the label (an icon or a status mark). */
+	readonly glyph: string;
+	readonly label: string;
+	readonly value?: string;
+	/** Theme color of the glyph and value (an action's label); unset values read as plain text. */
+	readonly tone?: string;
+	/** Text shown in full under the label (the instructions); "" reads as none. */
+	readonly block?: string;
+	/** An action, set apart below the fields: no value column. */
+	readonly action?: boolean;
+}
+
+/** What the right pane shows. */
+export type AdvisorScreenLook =
+	| { readonly k: "info"; readonly lines: readonly AdvisorPreviewLine[] }
 	| {
-			readonly k: "models";
-			readonly query: string;
-			readonly cursor: number;
-			readonly rows: readonly AdvisorModelRow[];
-			/** Selected model id (`provider/id`). */
-			readonly selected: string | undefined;
-			readonly warning?: string;
-			readonly detail: string;
-	  }
-	| { readonly k: "editor"; readonly title: string; readonly text: string; readonly cursor: number };
+			readonly k: "page";
+			/** Problems with the file, pinned above the fields. */
+			readonly notices: readonly AdvisorPreviewLine[];
+			readonly fields: readonly AdvisorPageField[];
+			/** The field the keys act on; unset while the roster holds the keys. */
+			readonly focus?: string;
+			/** The editor open on `focus`. */
+			readonly editor?: AdvisorFieldEditor;
+			/** Usage and quota after the fields. */
+			readonly footnotes: readonly AdvisorPreviewLine[];
+	  };
 
 /** The look's term facts. */
 export type AdvisorLookTerm = {
@@ -83,7 +117,7 @@ export type AdvisorLookTerm = {
 		readonly state: "ready" | "loading" | "failed";
 	}[];
 	readonly footer: string;
-	/** Changes whenever the preview's scroll resets (screen or roster selection change). */
+	/** The entry the page shows; its scroll position is kept per entry. */
 	readonly previewKey: string;
 	readonly screen: AdvisorScreenLook;
 };
@@ -98,17 +132,19 @@ const SIDEBAR_MAX = 42;
 const MODEL_ROWS = 10;
 /** Rows above the browser's list (search, blank). */
 const MODEL_LIST_TOP = 2;
-/** The instructions editor's key hint, in the user's bindings. */
-function editorHint(): string {
-	const glyphs = (keys: readonly string[]): string => keys.map(key => keyGlyph(canonicalKeyId(key))).join("/");
-	return `${glyphs(appFollowUpKeys())} submit  ${bindingGlyph("tui.select.cancel", "escape")} cancel  ${glyphs(appExternalEditorKeys())} external editor`;
-}
-const PREVIEW_SCROLL = "omp.advisor-config.preview";
+/** Rows an option list shows before it scrolls. */
+const OPTION_ROWS = 8;
+const PAGE_SCROLL = "omp.advisor-config.preview";
 
-interface PreviewScroll {
+/** The wheel's scroll of the page: `seq` counts wheel turns, so a paint tells them from its own clamping. */
+interface PageScroll {
 	readonly key: string;
 	readonly offset: number;
+	readonly seq: number;
 }
+
+/** What the last paint showed: the wheel scrolls from there, and the focus is only chased when it moves. */
+const painted = new WeakMap<UiNode, { key: string; offset: number; focus: number; seq: number }>();
 
 /** The look's facts (the program always sets them on a node with this role). */
 function lookTerm(node: UiNode): AdvisorLookTerm {
@@ -116,14 +152,18 @@ function lookTerm(node: UiNode): AdvisorLookTerm {
 	return props.term;
 }
 
-function previewScroll(node: UiNode) {
-	return nodeState<PreviewScroll>(node, PREVIEW_SCROLL, () => ({ key: "", offset: 0 }));
+function pageScroll(node: UiNode) {
+	return nodeState<PageScroll>(node, PAGE_SCROLL, () => ({ key: "", offset: 0, seq: 0 }));
 }
 
 /** The sidebar width at `width`, as the two-pane split sizes it. */
 function sidebarWidth(width: number): number {
 	const available = Math.max(0, width - 7);
 	return Math.max(0, Math.min(SIDEBAR_MAX, available, Math.max(SIDEBAR_MIN, Math.floor(width * SIDEBAR_RATIO))));
+}
+
+function arrows(theme: Theme): { up: string; down: string } {
+	return theme.symbols.preset === "ascii" ? { up: "^", down: "v" } : { up: "↑", down: "↓" };
 }
 
 // ─── Frame ──────────────────────────────────────────────────────────────────
@@ -170,7 +210,7 @@ function frameRow(theme: Theme, content: string, width: number): string {
 	return `${bar} ${width > 4 ? padTo(content, width - 4) : ""} ${bar}`;
 }
 
-// ─── Preview ────────────────────────────────────────────────────────────────
+// ─── Notes ──────────────────────────────────────────────────────────────────
 
 function previewLines(theme: Theme, lines: readonly AdvisorPreviewLine[], width: number): string[] {
 	const out: string[] = [];
@@ -190,24 +230,14 @@ function previewLines(theme: Theme, lines: readonly AdvisorPreviewLine[], width:
 }
 
 function overflowMarker(theme: Theme, remaining: number): string {
-	const down = theme.symbols.preset === "ascii" ? "v" : "↓";
-	return theme.fg("dim", remaining > 0 ? `  ${down} ${remaining} more` : "  (end)");
-}
-
-function previewWindow(theme: Theme, lines: readonly string[], rows: number, scroll: number): string[] {
-	const overflow = rows > 1 && lines.length > rows;
-	const capacity = overflow ? rows - 1 : rows;
-	const start = Math.min(scroll, Math.max(0, lines.length - capacity));
-	const window = lines.slice(start, start + capacity);
-	if (overflow) window.push(overflowMarker(theme, lines.length - start - capacity));
-	return window;
+	return theme.fg("dim", remaining > 0 ? `  ${arrows(theme).down} ${remaining} more` : "  (end)");
 }
 
 // ─── Model browser ──────────────────────────────────────────────────────────
 
 function modelRows(
 	theme: Theme,
-	screen: Extract<AdvisorScreenLook, { k: "models" }>,
+	screen: AdvisorModelsLook,
 	width: number,
 	height: number,
 ): { rows: string[]; ids: (string | undefined)[] } {
@@ -239,7 +269,7 @@ function modelRows(
 			continue;
 		}
 		const selected = row.id === screen.selected;
-		const label = `${theme.fg("dim", `${row.provider}/`)}${selected ? theme.fg("accent", row.name) : row.name}`;
+		const label = `${theme.fg("dim", `${row.providerLabel}/`)}${selected ? theme.fg("accent", row.name) : row.name}`;
 		const facts = `${theme.fg("dim", `${row.ctx.padStart(ctxWidth)} ◫`)}  ${theme.fg("dim", row.price.padEnd(priceWidth))} `;
 		const line = `  ${padTo(truncate(label, labelWidth), labelWidth)} ${facts}`;
 		rows.push(selected ? theme.bg("selectedBg", line) : line);
@@ -253,9 +283,9 @@ function modelRows(
 	return { rows, ids };
 }
 
-// ─── Instructions editor ────────────────────────────────────────────────────
+// ─── Text block ─────────────────────────────────────────────────────────────
 
-/** One visual row of the editor's text: `[start, textEnd)` drawn; the next row starts at `end`. */
+/** One visual row of a text block: `[start, textEnd)` drawn; the next row starts at `end`. */
 interface TextRow {
 	readonly start: number;
 	readonly textEnd: number;
@@ -268,7 +298,7 @@ interface TextRow {
  * break opportunities; blanks at a break vanish into it; a word wider than a
  * row breaks between graphemes.
  */
-function layoutEditorText(text: string, width: number): TextRow[] {
+function layoutText(text: string, width: number): TextRow[] {
 	const rows: TextRow[] = [];
 	let offset = 0;
 	const lines = text.split("\n");
@@ -333,49 +363,129 @@ function layoutEditorText(text: string, width: number): TextRow[] {
 	return rows;
 }
 
-function editorRows(theme: Theme, screen: Extract<AdvisorScreenLook, { k: "editor" }>, width: number): string[] {
-	const box = theme.symbols.box;
-	const bar = border(theme, box.vertical);
-	const inner = Math.max(1, width - 4);
-	const boxed = (content: string): string => `${bar} ${padTo(content, inner)} ${bar}`;
-	const out: string[] = [];
-	const head = titled(theme, screen.title, inner);
-	out.push(
-		border(theme, box.topLeft + box.horizontal) +
-			head.shown +
-			border(theme, box.horizontal.repeat(Math.max(0, width - 3 - head.width)) + box.topRight),
+// ─── Page ───────────────────────────────────────────────────────────────────
+
+/** The right pane's rows, each row's pointer item, and the row the keys act on (-1: none). */
+interface PaneLayout {
+	readonly rows: string[];
+	readonly items: (string | undefined)[];
+	focus: number;
+}
+
+function pageLayout(theme: Theme, page: Extract<AdvisorScreenLook, { k: "page" }>, width: number): PaneLayout {
+	const layout: PaneLayout = { rows: [], items: [], focus: -1 };
+	const push = (text: string, item?: string, focused = false): void => {
+		if (focused) layout.focus = layout.rows.length;
+		layout.rows.push(focused ? theme.bg("selectedBg", padTo(truncate(text, width), width)) : truncate(text, width));
+		layout.items.push(item);
+	};
+	for (const line of previewLines(theme, page.notices, width)) push(line);
+	if (page.notices.length > 0) push("");
+
+	const cursor = theme.symbols.symbol("nav.cursor") || ">";
+	const markerWidth = visibleWidth(cursor);
+	const blank = " ".repeat(markerWidth);
+	const glyphWidth = Math.max(0, ...page.fields.map(field => visibleWidth(field.glyph)));
+	const labelWidth = Math.max(
+		0,
+		...page.fields.filter(field => !field.action).map(field => visibleWidth(field.label)),
 	);
-	out.push(boxed(""));
-	// The field: a muted box whose last text row sits in its bottom rule; `▏` marks the caret.
-	const textWidth = Math.max(1, inner - 6);
-	const rows = layoutEditorText(screen.text, textWidth);
-	const frame = (text: string): string => theme.fg("borderMuted", text);
-	out.push(boxed(frame(`${box.topLeft}──${box.horizontal.repeat(Math.max(0, inner - 6))}──${box.topRight}`)));
-	for (let r = 0; r < rows.length; r++) {
-		const row = rows[r]!;
-		let text = screen.text.slice(row.start, row.textEnd);
-		const caretHere =
-			screen.cursor >= row.start && (screen.cursor < row.end || (screen.cursor === row.end && row.last));
-		if (caretHere) {
-			const at = Math.min(screen.cursor, row.textEnd) - row.start;
-			text = `${text.slice(0, at)}▏${text.slice(at)}`;
+	// The value column; option lists and the model browser open under it.
+	const valueAt = Math.min(markerWidth + 1 + glyphWidth + 1 + labelWidth + 2, Math.floor(width / 2));
+	const indent = " ".repeat(Math.max(0, valueAt - markerWidth - 1));
+
+	for (const field of page.fields) {
+		const focused = field.id === page.focus;
+		const editor = focused ? page.editor : undefined;
+		const item = `field:${field.id}`;
+		// An option list, the model browser and the text block carry the marker on their own active row.
+		const marked = focused && (editor === undefined || editor.k === "input");
+		if (field.action || field.block !== undefined) push("");
+		const glyph = theme.fg(focused ? "accent" : (field.tone ?? "dim"), padTo(field.glyph, glyphWidth));
+		const label = focused
+			? theme.style("strong", theme.fg("accent", field.label))
+			: theme.fg(field.action ? (field.tone ?? "muted") : "muted", field.label);
+		const head = `${marked ? theme.fg("accent", cursor) : blank} ${glyph} ${label}`;
+		let value = "";
+		if (editor?.k === "input") value = inputLine(editor.text, editor.cursor, Math.max(1, width - valueAt), "");
+		else if (field.value) value = field.tone ? theme.fg(field.tone, field.value) : field.value;
+		push(value ? `${padTo(truncate(head, valueAt - 1), valueAt)}${value}` : head, item, marked);
+
+		if (editor?.k === "options") {
+			const { options } = editor;
+			const budget = Math.min(OPTION_ROWS, options.length);
+			const first = windowStart(options.length, editor.cursor, budget);
+			if (first > 0) push(theme.fg("dim", `${indent}${blank} ${arrows(theme).up} ${first} more`));
+			for (let i = first; i < first + budget; i++) {
+				const option = options[i]!;
+				const active = i === editor.cursor;
+				const detail = option.detail ? theme.fg("dim", `  ${option.detail}`) : "";
+				const text = active ? theme.fg("accent", option.label) : option.label;
+				push(`${indent}${active ? theme.fg("accent", cursor) : blank} ${text}${detail}`, `row:${i}`, active);
+			}
+			const rest = options.length - first - budget;
+			if (rest > 0) push(theme.fg("dim", `${indent}${blank} ${arrows(theme).down} ${rest} more`));
+		} else if (editor?.k === "models") {
+			const models = modelRows(theme, editor, Math.max(1, width - 2), MODEL_LIST_TOP + MODEL_ROWS);
+			const selected = models.ids.indexOf(editor.selected);
+			for (const [r, row] of models.rows.entries()) {
+				if (r === Math.max(0, selected)) layout.focus = layout.rows.length;
+				const id = models.ids[r];
+				push(`  ${row}`, id === undefined ? undefined : `model:${id}`);
+			}
 		}
-		const shown = theme.fgResolved("text", text);
-		const fill = " ".repeat(Math.max(0, textWidth - visibleWidth(text)));
-		const last = r === rows.length - 1;
-		out.push(
-			boxed(
-				last
-					? `${frame(`${box.bottomLeft}─ `)}${shown}${fill}${frame(` ─${box.bottomRight}`)}`
-					: `${frame(`${box.vertical}  `)}${shown}${fill}${frame(`  ${box.vertical}`)}`,
-			),
-		);
+
+		if (field.block === undefined) continue;
+		const editing = editor?.k === "text" ? editor : undefined;
+		const text = editing ? editing.text : field.block;
+		const bar = theme.fg(editing ? "accent" : "borderMuted", theme.symbols.symbol("md.quoteBorder") || "|");
+		const lead = `${blank} ${" ".repeat(glyphWidth)}${bar} `;
+		if (!text && !editing) {
+			push(`${lead}${theme.fg("muted", "(none)")}`, item);
+			continue;
+		}
+		for (const row of layoutText(text, Math.max(1, width - visibleWidth(lead)))) {
+			let shown = text.slice(row.start, row.textEnd);
+			const caret =
+				editing !== undefined &&
+				editing.cursor >= row.start &&
+				(editing.cursor < row.end || (editing.cursor === row.end && row.last));
+			if (caret) {
+				// The caret inverts the cell it sits on (a blank past the row's end), like a text field's.
+				const at = Math.min(editing.cursor, row.textEnd) - row.start;
+				const under = [...segmentGraphemes(shown.slice(at))][0]?.segment ?? "";
+				shown = `${shown.slice(0, at)}${theme.style("inverse", under || " ")}${shown.slice(at + under.length)}`;
+				layout.focus = layout.rows.length;
+			}
+			push(`${lead}${shown}`, item);
+		}
 	}
-	out.push(boxed(""));
-	for (const line of Bun.wrapAnsi(editorHint(), inner).split("\n")) out.push(boxed(theme.fg("dim", line)));
-	out.push(boxed(""));
-	out.push(border(theme, box.bottomLeft + box.horizontal.repeat(Math.max(0, width - 2)) + box.bottomRight));
-	return out;
+
+	if (page.footnotes.length > 0) {
+		push("");
+		for (const line of previewLines(theme, page.footnotes, width)) push(line);
+	}
+	return layout;
+}
+
+/**
+ * The first shown row: where the wheel left it, else where the last paint did; a moved focus
+ * (keys, caret, option cursor) scrolls just enough to show it. A new entry starts at the top.
+ */
+function paneOffset(node: UiNode, key: string, layout: PaneLayout, capacity: number): number {
+	const scroll = pageScroll(node)();
+	const last = painted.get(node);
+	const same = last?.key === key;
+	let offset = 0;
+	if (scroll.key === key && (!same || scroll.seq !== last.seq)) offset = scroll.offset;
+	else if (same) offset = last.offset;
+	if (layout.focus >= 0 && (!same || last.focus !== layout.focus)) {
+		if (layout.focus < offset) offset = layout.focus;
+		else if (layout.focus >= offset + capacity) offset = layout.focus - capacity + 1;
+	}
+	offset = Math.max(0, Math.min(offset, layout.rows.length - capacity));
+	painted.set(node, { key, offset, focus: layout.focus, seq: scroll.seq });
+	return offset;
 }
 
 // ─── Painter ────────────────────────────────────────────────────────────────
@@ -386,35 +496,18 @@ function advisorList(
 	cursor: number,
 	width: number,
 	height: number,
-	mode: "menu" | "inactive" | "settings" = "menu",
+	active: boolean,
 ): { rows: string[]; first: number; count: number } {
 	const overflow = options.length > height && height > 1;
 	const budget = overflow ? height - 1 : height;
 	if (budget <= 0) return { rows: [], first: 0, count: 0 };
 	const first = windowStart(options.length, cursor, budget);
 	const visible = options.slice(first, first + budget);
-	const count = visible.length;
 	const rowWidth = Math.max(0, width - (options.length > budget ? 1 : 0));
-	const labelWidth = Math.min(30, Math.floor(rowWidth / 2), options.reduce((widest, option) => Math.max(widest, visibleWidth(option.label)), 0));
-	const rows =
-		mode === "settings"
-			? visible.map((option, index) =>
-				settingRow(theme, {
-					label: option.label,
-					value: option.detail ?? "",
-					warning: option.warning,
-					changed: option.changed,
-					selected: first + index === cursor,
-					labelWidth,
-					width: rowWidth,
-					dimmed: false,
-					hovered: false,
-				}),
-			)
-			: selectList(theme, visible, mode === "menu" ? cursor - first : -1, rowWidth, budget).rows;
+	const rows = selectList(theme, visible, active ? cursor - first : -1, rowWidth, budget).rows;
 	rows.length = Math.min(rows.length, height);
 	if (overflow) rows[budget] = overflowMarker(theme, options.length - first - budget);
-	return { rows, first, count };
+	return { rows, first, count: visible.length };
 }
 
 function paintAdvisorConfig(node: UiNode, cx: PaintContext): Block {
@@ -426,24 +519,20 @@ function paintAdvisorConfig(node: UiNode, cx: PaintContext): Block {
 	const at = sidebar + 5;
 	const pane = Math.max(0, width - sidebar - 7);
 	const screen = term.screen;
+	// The roster holds the keys until a field of the page has them.
+	const rosterKeys = screen.k === "info" || screen.focus === undefined;
 	const left: string[] = [];
 	const hits: Hit[] = [];
 	for (const [i, roster] of term.rosters.entries()) {
 		const start = left.length;
 		const size = i === 0 ? Math.ceil(body / 2) : body - start;
 		if (size === 0) continue;
-		left.push(theme.fg(roster.active && screen.k === "roster" ? "accent" : "dim", ` ${roster.label}`));
+		const keys = roster.active && rosterKeys;
+		left.push(theme.fg(keys ? "accent" : "dim", ` ${roster.label}`));
 		if (size > 1 && roster.state !== "ready") {
 			left.push(theme.fg("dim", roster.state === "loading" ? "  Loading…" : "  Unable to load configuration"));
 		} else if (roster.state === "ready") {
-			const list = advisorList(
-				theme,
-				roster.options,
-				roster.cursor,
-				sidebar,
-				size - 1,
-				roster.active && screen.k === "roster" ? "menu" : "inactive",
-			);
+			const list = advisorList(theme, roster.options, roster.cursor, sidebar, size - 1, keys);
 			hits.push({ row: start + 1, col: 2, width: sidebar, height: size, node, item: `roster-pane:${roster.scope}` });
 			for (let r = 0; r < list.count; r++) {
 				hits.push({
@@ -463,39 +552,22 @@ function paintAdvisorConfig(node: UiNode, cx: PaintContext): Block {
 	const room = Math.max(0, body - 1);
 	const right: string[] = [theme.style("strong", term.heading)];
 	if (room > 0) {
-		hits.push({ row: 1, col: at, width: pane, height: body, node, item: screen.k === "roster" ? "preview" : "pane" });
-		switch (screen.k) {
-			case "roster": {
-				const scroll = previewScroll(node)();
-				const offset = scroll.key === term.previewKey ? scroll.offset : 0;
-				right.push(...previewWindow(theme, previewLines(theme, screen.preview, pane), room, offset));
-				break;
-			}
-			case "detail":
-			case "list": {
-				const list = advisorList(theme, screen.options, screen.cursor, pane, room, screen.k === "detail" ? "settings" : "menu");
-				right.push(...list.rows);
-				for (let r = 0; r < list.count; r++) {
-					hits.push({ row: 2 + r, col: at, width: pane, height: 1, node, item: `row:${list.first + r}` });
-				}
-				break;
-			}
-			case "input":
-				right.push(inputLine(screen.text, screen.cursor, pane, "> "));
-				break;
-			case "models": {
-				const models = modelRows(theme, screen, pane, room);
-				right.push(...models.rows.slice(0, room));
-				for (let r = 0; r < models.ids.length && r < room; r++) {
-					const id = models.ids[r];
-					if (id !== undefined)
-						hits.push({ row: 2 + r, col: at, width: pane, height: 1, node, item: `model:${id}` });
-				}
-				break;
-			}
-			case "editor":
-				right.push(...editorRows(theme, screen, pane).slice(0, room));
-				break;
+		hits.push({ row: 1, col: at, width: pane, height: body, node, item: "page" });
+		const layout: PaneLayout =
+			screen.k === "page"
+				? pageLayout(theme, screen, pane)
+				: { rows: previewLines(theme, screen.lines, pane), items: [], focus: -1 };
+		const overflow = layout.rows.length > room && room > 1;
+		const capacity = overflow ? room - 1 : room;
+		const offset = paneOffset(node, term.previewKey, layout, capacity);
+		for (let r = 0; r < capacity && offset + r < layout.rows.length; r++) {
+			right.push(layout.rows[offset + r]!);
+			const item = layout.items[offset + r];
+			if (item) hits.push({ row: 2 + r, col: at, width: pane, height: 1, node, item });
+		}
+		if (overflow) {
+			while (right.length <= capacity) right.push("");
+			right.push(overflowMarker(theme, layout.rows.length - offset - capacity));
 		}
 	}
 
@@ -520,16 +592,6 @@ defineRoleWidget("prefs", ADVISOR_CONFIG_ROLE, {
 		const wheel = mouse.button === "wheel-up" ? -1 : mouse.button === "wheel-down" ? 1 : 0;
 		const emit = (value: string): void =>
 			cx.emit({ type: "action", key: cx.keypath, act: ADVISOR_POINTER_ACT, value, mods: [] });
-		if (item === "preview") {
-			if (wheel !== 0) {
-				const term = lookTerm(node);
-				const state = previewScroll(node);
-				const current = state();
-				const base = current.key === term.previewKey ? current.offset : 0;
-				state.set({ key: term.previewKey, offset: Math.max(0, base + wheel) });
-			} else if (mouse.action === "press" && mouse.button === "left") emit("detail:");
-			return true;
-		}
 		const roster = /^roster-(?:row|pane):(project|user)(?::(\d+))?$/.exec(item);
 		if (roster) {
 			if (wheel !== 0) emit(`roster-wheel:${roster[1]}:${wheel}`);
@@ -538,12 +600,19 @@ defineRoleWidget("prefs", ADVISOR_CONFIG_ROLE, {
 			}
 			return true;
 		}
+		// The wheel scrolls the page from where it shows now.
 		if (wheel !== 0) {
-			emit(`wheel:${wheel}`);
+			const key = lookTerm(node).previewKey;
+			const state = pageScroll(node);
+			const last = painted.get(node);
+			const base = last?.key === key ? last.offset : 0;
+			state.set({ key, offset: Math.max(0, base + wheel), seq: state().seq + 1 });
 			return true;
 		}
 		if (mouse.action !== "press" || mouse.button !== "left") return true;
-		if (item.startsWith("row:")) emit(`click:${item.slice(4)}`);
+		if (item === "page") emit("detail:");
+		else if (item.startsWith("field:")) emit(item);
+		else if (item.startsWith("row:")) emit(`click:${item.slice(4)}`);
 		else if (item.startsWith("model:")) emit(`pick:${item.slice(6)}`);
 		return true;
 	},

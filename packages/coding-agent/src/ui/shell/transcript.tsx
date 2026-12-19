@@ -194,7 +194,7 @@ export class Transcript {
 	readonly #byNode = new WeakMap<UiNode, TranscriptBlock>();
 	readonly #holds = new WeakMap<UiNode, BlockHolds>();
 	readonly #positions = computed(() => new Map(this.#shown.entries().map((block, i) => [block, i])));
-	/** Native wrappers of compact runs, keyed by the run's first member. */
+	/** Native wrappers of runs of like blocks, keyed by the run's first member. */
 	#wrappers = new Map<UiNode, CompactRun>();
 	/** Blocks a {@link commit} put aside: mounted, off-screen until {@link unpark} or {@link dropParked}. */
 	readonly #parked = new ViewList<TranscriptBlock>();
@@ -421,10 +421,9 @@ export class Transcript {
 
 	/** Mount a block at the end (before the insertion point while one is set); `factory` must build exactly one node. */
 	append(factory: () => JSXNode, options?: BlockOptions): TranscriptBlock {
+		if (this.#insertionPoint) return this.insertBefore(this.#insertionPoint, factory, options);
 		const block = this.#mount(factory, options);
-		const anchor = this.#insertionPoint;
-		if (anchor) this.#blocks.insertBefore(anchor, block);
-		else this.#blocks.push(block);
+		this.#blocks.push(block);
 		return block;
 	}
 
@@ -652,25 +651,33 @@ export class Transcript {
 			? mountNode(build, "A transcript block")
 			: mountNode(() => <col role="omp.block">{build()}</col>, "A transcript block");
 		this.#holds.set(entry.node, holds!);
+		const own: readonly UiNode[] = [entry.node];
 		const native: Accessor<readonly UiNode[]> = options?.spacedBelow
 			? options.inline
 				? () => entry.node.children()
-				: () => [entry.node]
+				: () => own
 			: () => entry.node.children();
 		// A `select` nothing inside the block took (a link label in Markdown) reaches the transcript,
 		// as does an action nothing inside it handled (a task card's agent row). Natively the
 		// block's own nodes are the top of the path: they carry the fallbacks too.
 		this.#fallback(entry.node);
+		let fallen: readonly UiNode[] | undefined;
+		// Every native region pass reads each block's packing: memoized, a change elsewhere in a block
+		// (a streaming tool's args) does not recompute it, nor make the region pass again.
+		const compact = options?.compact;
 		const block: TranscriptBlock = {
 			...entry,
-			compact: options?.compact ?? NOT_COMPACT,
+			compact: compact ? runWithOwner(holds!.owner, () => computed(() => compact())) : NOT_COMPACT,
 			join: options?.join,
 			spacedBelow: options?.spacedBelow === true,
 			head: options?.head === true,
 			...(options?.prompt ? { prompt: true } : {}),
 			native: () => {
 				const nodes = native();
-				for (const node of nodes) this.#fallback(node);
+				if (nodes !== fallen) {
+					fallen = nodes;
+					for (const node of nodes) this.#fallback(node);
+				}
 				return nodes;
 			},
 		};

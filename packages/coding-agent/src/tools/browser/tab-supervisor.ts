@@ -27,7 +27,6 @@ import { gracefulKillTreeOnce, isChromiumBrowserExecutable, pickElectronTarget }
 import type * as Cmux from "./cmux/cmux-tab";
 import { CmuxUnavailableError, mapWaitUntil } from "./cmux/rpc";
 import { browserConnection, DEFAULT_VIEWPORT, privateTargetId, targetIdForPage, targetIdForTarget } from "./launch";
-import { cfgComputerEnabled } from "../settings";
 import type { FrontTabSource, NativeTabWindow, PopupTab } from "./native-windows";
 import {
 	closeCdpTarget,
@@ -448,11 +447,11 @@ const WORKER_EXIT_REATTACH_TIMEOUT_MS = 10_000;
 // A replacement worker that exits on its own this soon after the previous exit closes the tab instead of looping.
 const WORKER_EXIT_RETRY_WINDOW_MS = 10_000;
 /** A Firefox selection left the shared worker's state uncertain before there was a tab to run. */
-class FirefoxSelectionCleanupError extends ToolError { }
+class FirefoxSelectionCleanupError extends ToolError {}
 /** A message from a tab worker failed to deserialize; the worker keeps running. */
-class WorkerMessageError extends ToolError { }
+class WorkerMessageError extends ToolError {}
 /** A worker `tab.goto` outlasted its budget; the page stays on what loaded. */
-class NavigationTimeoutError extends ToolError { }
+class NavigationTimeoutError extends ToolError {}
 /** The relay detach interrupted a call, but the same page is usable on a replacement worker. */
 class DebuggerReattachedError extends ToolError {
 	constructor(
@@ -463,7 +462,7 @@ class DebuggerReattachedError extends ToolError {
 	}
 }
 /** The page's renderer crashed; the run that reports it recycles the worker. */
-class RendererCrashedError extends ToolError { }
+class RendererCrashedError extends ToolError {}
 /** Chrome ended the debugger attachment of a relay tab; the worker runs nothing more and the tab is re-adopted. */
 class DebuggerDetachedError extends ToolError {
 	constructor(
@@ -826,36 +825,36 @@ async function acquireTabImpl(
 					? undefined
 					: existing.backend === "tern" || existing.backend === "webkit"
 						? {
-							callChain: [
-								{
-									method: "emulate",
-									args: [
-										{
-											viewport: {
-												width: opts.viewport.width,
-												height: opts.viewport.height,
-												scale: opts.viewport.deviceScaleFactor,
-												isMobile: opts.viewport.isMobile,
-												hasTouch: opts.viewport.hasTouch,
+								callChain: [
+									{
+										method: "emulate",
+										args: [
+											{
+												viewport: {
+													width: opts.viewport.width,
+													height: opts.viewport.height,
+													scale: opts.viewport.deviceScaleFactor,
+													isMobile: opts.viewport.isMobile,
+													hasTouch: opts.viewport.hasTouch,
+												},
 											},
-										},
-									],
-								},
-							],
-							timeoutMs: opts.timeoutMs,
-							signal: opts.signal,
-						}
+										],
+									},
+								],
+								timeoutMs: opts.timeoutMs,
+								signal: opts.signal,
+							}
 						: existing.backend === "worker"
 							? (() => {
-								// Only a hidden headless tab has an emulated scale to fall back on; other windows keep their own (0).
-								const ownScale = browser.kind.kind === "headless" && browser.kind.headless ? undefined : 0;
-								const dsf = opts.viewport.deviceScaleFactor ?? ownScale;
-								return {
-									code: `await page.setViewport({ width: ${opts.viewport.width}, height: ${opts.viewport.height}, deviceScaleFactor: ${dsf === undefined ? "undefined" : String(dsf)}, isMobile: ${opts.viewport.isMobile === true}, hasTouch: ${opts.viewport.hasTouch === true} });`,
-									timeoutMs: opts.timeoutMs,
-									signal: opts.signal,
-								};
-							})()
+									// Only a hidden headless tab has an emulated scale to fall back on; other windows keep their own (0).
+									const ownScale = browser.kind.kind === "headless" && browser.kind.headless ? undefined : 0;
+									const dsf = opts.viewport.deviceScaleFactor ?? ownScale;
+									return {
+										code: `await page.setViewport({ width: ${opts.viewport.width}, height: ${opts.viewport.height}, deviceScaleFactor: ${dsf === undefined ? "undefined" : String(dsf)}, isMobile: ${opts.viewport.isMobile === true}, hasTouch: ${opts.viewport.hasTouch === true} });`,
+										timeoutMs: opts.timeoutMs,
+										signal: opts.signal,
+									};
+								})()
 							: undefined;
 				const reuse = async (): Promise<string | undefined> => {
 					if (reuseViewportCall) {
@@ -1072,11 +1071,11 @@ async function acquireTabImpl(
 		connectionScoped,
 		openOptions: connectionScoped
 			? {
-				viewport: opts.viewport,
-				initScripts: opts.initScripts,
-				downloadsPath: opts.downloadsPath,
-				userAgent: opts.userAgent,
-			}
+					viewport: opts.viewport,
+					initScripts: opts.initScripts,
+					downloadsPath: opts.downloadsPath,
+					userAgent: opts.userAgent,
+				}
 			: undefined,
 	};
 	attachTabWorker(tab, worker);
@@ -1518,7 +1517,8 @@ export async function runInTab(name: string, opts: RunInTabOptions): Promise<Run
 		browserScreenshotDir: expandBrowserScreenshotDir(opts.session),
 		excludeWebP: webpExclusionForModel(model),
 		screenshotLimits: model && screenshotLimits(model),
-		computerWindows: cfgComputerEnabled.get(opts.session.settings),
+		// Only a registered prelude defines the `computer` global the notice names; the setting alone does not.
+		computerWindows: opts.session.getEvalPreludes?.().some(prelude => prelude.name === "computer") === true,
 	}).catch(error => {
 		// A worker's run reports this through its payload; an in-process (cmux, Tern) run throws the original.
 		if (isMissingPageGlobal(error)) addPageGlobalHint(error);
@@ -1780,19 +1780,19 @@ async function dispatchRun(
 			// resolve/reject are no-ops, so the tab-close error still wins the race.
 			const execution = opts.callChain
 				? callInProcessTab(targetTab, {
-					chain: opts.callChain,
-					timeoutMs: opts.timeoutMs,
-					signal: runSignal,
-					snapshot,
-				})
+						chain: opts.callChain,
+						timeoutMs: opts.timeoutMs,
+						signal: runSignal,
+						snapshot,
+					})
 				: runInProcessTab(targetTab, {
-					code: opts.code,
-					timeoutMs: opts.timeoutMs,
-					signal: runSignal,
-					session: pending.session,
-					snapshot,
-					tabName: name,
-				});
+						code: opts.code,
+						timeoutMs: opts.timeoutMs,
+						signal: runSignal,
+						session: pending.session,
+						snapshot,
+						tabName: name,
+					});
 			execution.then(pending.resolve, pending.reject);
 			return await boundInProcessRun(promise, closeAc, name, opts.timeoutMs, opts.signal).catch((error: unknown) => {
 				// A worker's timed-out run says how to raise the budget; so does an in-process one.
@@ -2303,7 +2303,7 @@ async function releaseTabInner(tab: TabSession, name: string, opts: ReleaseTabOp
 		if (tab.backend === "worker") {
 			try {
 				tab.worker.send({ type: "abort", id, expectedCleanup: true });
-			} catch { }
+			} catch {}
 		}
 		for (const ctrl of pending.toolCalls.values()) ctrl.abort(closeError);
 		// Propagate the closure into the in-process run's abort signal so
@@ -3168,7 +3168,9 @@ export async function selectFirefoxWorkerTab(
 		} else if (msg.type === "select-failed" && msg.id === id) {
 			acknowledged.resolve();
 			const error = errorFromPayload(msg.error);
-			selected.reject(msg.error.recoverTab ? new FirefoxSelectionCleanupError(error.message, { cause: error }) : error);
+			selected.reject(
+				msg.error.recoverTab ? new FirefoxSelectionCleanupError(error.message, { cause: error }) : error,
+			);
 		}
 	});
 	const unlistenError = worker.onError(error => {
@@ -4049,7 +4051,7 @@ async function spawnInlineWorker(browser?: BrowserHandle): Promise<WorkerHandle>
 			workerListeners.add(typed);
 			return () => workerListeners.delete(typed);
 		},
-		close: () => { },
+		close: () => {},
 	};
 	const { WorkerCore } = await import("./tab-worker");
 	const core = new WorkerCore(workerTransport, false);
@@ -4072,8 +4074,8 @@ async function spawnInlineWorker(browser?: BrowserHandle): Promise<WorkerHandle>
 			hostListeners.add(handler);
 			return () => hostListeners.delete(handler);
 		},
-		onError: () => () => { },
-		onExit: () => () => { },
+		onError: () => () => {},
+		onExit: () => () => {},
 		terminate() {
 			if (termination) return termination;
 			termination = raceWithTimeout(closed.promise, GRACE_MS, "Timed out closing inline browser worker")

@@ -491,6 +491,7 @@ describe("daemon session runtime", () => {
 						subscribe: () => () => {},
 						subscribeCommandMetadataChanged: () => () => {},
 						setSlashCommands: () => {},
+						isSpotlightCompactionAvailable: () => false,
 						refreshSkills: async () => {
 							refreshProjectDir = getProjectDir();
 							refreshSettingsCwd = options.settings?.getCwd();

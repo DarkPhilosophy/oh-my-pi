@@ -113,12 +113,11 @@ export function frameRow(theme: Theme, width: number, row: string, border = "dim
 	return `${v} ${padTo(row, frameInner(width))} ${v}`;
 }
 
-/** A row filled with a background that survives the row's own resets. */
-function fillRow(theme: Theme, key: string | undefined, row: string, width: number): string {
-	const padded = padTo(row, width);
-	if (!key) return padded;
+/** A row as wide as its frame, filled with a background that survives the row's own resets. */
+function fillRow(theme: Theme, key: string | undefined, row: string): string {
+	if (!key) return row;
 	const fill = (theme as { bgFill?: (color: string, text: string) => string }).bgFill;
-	return fill ? fill.call(theme, key, padded) : theme.bg(key, padded);
+	return fill ? fill.call(theme, key, row) : theme.bg(key, row);
 }
 
 /** The rows of a rounded frame: lines wrap at the inner width. */
@@ -139,7 +138,10 @@ export function paintFrame(
 	let sourceWidth = width;
 	if (spec.stage) {
 		const source = spec.sections[0];
-		sourceWidth = Math.min(width, Math.max(source ? bodyWidth([source]) : 0, edgeWidth(spec.head), spec.stage.sourceWidth ?? 0));
+		sourceWidth = Math.min(
+			width,
+			Math.max(source ? bodyWidth([source]) : 0, edgeWidth(spec.head), spec.stage.sourceWidth ?? 0),
+		);
 	} else if (spec.fitToContent) {
 		let natural = Math.max(bodyWidth(spec.sections), edgeWidth(spec.head), edgeWidth(spec.foot, spec.footAction));
 		for (const section of spec.sections) natural = Math.max(natural, edgeWidth(section.label, section.action));
@@ -187,16 +189,14 @@ export function paintFrame(
 	const rows: string[] = [];
 	let border = baseBorder;
 	let bg = spec.bg;
+	// Content rows are padded to the inner width between one-cell rules: from 4 columns on they
+	// take exactly their row's width and need no cutting or padding below.
+	const narrowRule = visibleWidth(box.vertical) === 1;
+	const contentExact = (): boolean => rowWidth >= 4 && narrowRule;
 	let tag: string | undefined;
-	const push = (row: string): void => {
-		rows.push(
-			fillRow(
-				theme,
-				spec.band !== undefined && tag === spec.band ? "selectedBg" : bg,
-				truncate(row, rowWidth, ""),
-				rowWidth,
-			),
-		);
+	const push = (row: string, fits = false): void => {
+		const key = spec.band !== undefined && tag === spec.band ? "selectedBg" : bg;
+		rows.push(fillRow(theme, key, fits ? row : padTo(truncate(row, rowWidth, ""), rowWidth)));
 		rowTags?.push(tag);
 	};
 	const tone = (value: FrameTone | undefined): void => {
@@ -206,7 +206,8 @@ export function paintFrame(
 	push(edgeRow(theme, rowWidth, box.topLeft, box.topRight, spec.head, border));
 	const content = (line: string): void => {
 		const wrapped = wrap(line.trimEnd(), Math.max(1, frameInner(rowWidth)));
-		for (const part of wrapped.length > 0 ? wrapped : [""]) push(frameRow(theme, rowWidth, part, border));
+		for (const part of wrapped.length > 0 ? wrapped : [""])
+			push(frameRow(theme, rowWidth, part, border), contentExact());
 	};
 	spec.sections.forEach((section, index) => {
 		tag = undefined;
@@ -261,8 +262,10 @@ export function paintFrame(
 	const footFits = foot === undefined || edgeWidth(foot) <= rowWidth;
 	if (foot !== undefined && !footFits)
 		for (const wrapped of wrap(foot, Math.max(1, frameInner(rowWidth))))
-			push(frameRow(theme, rowWidth, wrapped, border));
-	push(edgeRow(theme, rowWidth, box.bottomLeft, box.bottomRight, footFits ? foot : undefined, border, spec.footAction));
+			push(frameRow(theme, rowWidth, wrapped, border), contentExact());
+	push(
+		edgeRow(theme, rowWidth, box.bottomLeft, box.bottomRight, footFits ? foot : undefined, border, spec.footAction),
+	);
 	return { rows, sourceRows, sourceWidth, liveWidth };
 }
 
@@ -354,6 +357,11 @@ export function statusLine(theme: Theme, line: StatusLine): string {
 	const meta = (line.meta ?? []).map(headerText).filter(part => part.trim().length > 0);
 	if (meta.length > 0) out += ` ${theme.fg("dim", meta.join(theme.symbols.symbol("sep.dot")))}`;
 	return out;
+}
+
+/** The glyph of theme icon `name` (e.g. from `opIcon`), the extension tool icon when the preset has none. */
+export function toolIcon(theme: Theme, name: string): string {
+	return theme.symbols.icon(name) || theme.symbols.icon("icon.extensionTool");
 }
 
 /** A status glyph by name, styled as tool headers draw it (`running` is the spinner). */

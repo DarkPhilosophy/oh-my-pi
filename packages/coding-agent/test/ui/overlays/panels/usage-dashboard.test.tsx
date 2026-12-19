@@ -13,6 +13,7 @@ import {
 } from "../../../../src/ui/overlays/panels/usage-dashboard-model";
 import { UsageDashboard } from "../../../../src/ui/overlays/panels/usage-dashboard";
 import { UsageRow, type UsageRowProps } from "../../../../src/ui/overlays/panels/usage-row";
+import { USAGE_ITEMS } from "../../../../src/modes/view-model/overlays/usage-row";
 import { type Driver, type Mounted, nodeAtKeypath, panelSuite } from "./harness";
 
 process.env.TZ = "UTC";
@@ -77,7 +78,7 @@ const DASHBOARDS: Record<string, Partial<Options>> = {
 		refresh: async () => ({ reports: reports().slice(0, 2), unavailableAccounts: missing }),
 		unavailableAccounts: missing,
 	},
-	loading: { loadActivity: () => new Promise(() => { }) },
+	loading: { loadActivity: () => new Promise(() => {}) },
 	empty: { reports: [], loadActivity: async push => push([]) },
 	failed: { loadActivity: () => Promise.reject(new Error(`database locked at ${process.env.HOME}/x.db.`)) },
 	stale: {
@@ -90,6 +91,7 @@ const DASHBOARDS: Record<string, Partial<Options>> = {
 	"refresh-error": { refresh: () => Promise.reject(new Error("net\ndown")) },
 };
 
+const ALL_USAGE = new Set(USAGE_ITEMS);
 const ROWS: Record<string, UsageRowProps> = {};
 {
 	const usage = (input: number, output: number, cacheRead = 0, cacheWrite = 0) => ({
@@ -99,17 +101,24 @@ const ROWS: Record<string, UsageRowProps> = {};
 		cacheWrite,
 	});
 	const stamp = new Date(2026, 0, 1, 18, 5, 9).getTime();
-	ROWS["row-bare"] = { usage: usage(0, 0) };
-	ROWS["row-fast"] = { usage: usage(100, 500), durationMs: 50 };
+	ROWS["row-bare"] = { usage: usage(0, 0), items: ALL_USAGE };
+	ROWS["row-fast"] = { usage: usage(100, 500), durationMs: 50, items: ALL_USAGE };
 	ROWS["row-full"] = {
 		usage: usage(123_456, 7_890, 12_000, 4_000),
 		durationMs: 2000,
 		ttftMs: 900,
 		timestamp: stamp,
 		turnElapsedMs: 6_200,
+		items: ALL_USAGE,
 	};
-	ROWS["row-no-throughput"] = { usage: usage(1, 0, 5), durationMs: 2000, ttftMs: 0, timestamp: stamp };
-	ROWS["row-elapsed-only"] = { usage: usage(10, 10), turnElapsedMs: 347.2838 };
+	ROWS["row-no-throughput"] = {
+		usage: usage(1, 0, 5),
+		durationMs: 2000,
+		ttftMs: 0,
+		timestamp: stamp,
+		items: ALL_USAGE,
+	};
+	ROWS["row-elapsed-only"] = { usage: usage(10, 10), turnElapsedMs: 347.2838, items: ALL_USAGE };
 }
 
 const settle = () => Bun.sleep(1);
@@ -118,7 +127,7 @@ function mountRow(props: UsageRowProps): Mounted {
 	return {
 		view: () => <UsageRow {...props} />,
 		// The recording described with its own clock both times (the steps' contexts never reached it).
-		steps: { "hour12 true": () => { }, "hour12 false": () => { } },
+		steps: { "hour12 true": () => {}, "hour12 false": () => {} },
 	};
 }
 
@@ -127,7 +136,7 @@ function mountDashboard(options: Partial<Options>): Mounted {
 		reports: reports(),
 		renderDetail: (width, data) => `Detail ${width} ${data.reports.length}\n${"row\n".repeat(40)}end`,
 		loadActivity: async push => push(activity),
-		onClose: () => { },
+		onClose: () => {},
 		terminalRows: () => 30,
 		now: () => NOW,
 		...options,
@@ -173,7 +182,7 @@ it("returns the mounted terminal Details view to its first row on Home", async (
 		reports: [],
 		renderDetail: () => Array.from({ length: 40 }, (_, index) => `report row ${index}`).join("\n"),
 		loadActivity: async push => push([]),
-		onClose: () => { },
+		onClose: () => {},
 		terminalRows: () => 20,
 	});
 	const surface = createSurface(() => ({ main: <UsageDashboard model={model} /> }));
@@ -209,7 +218,7 @@ it("masks accounts and organizations in both native overview and details", async
 		mergeAccounts: false,
 		renderDetail: () => "",
 		loadActivity: async push => push([]),
-		onClose: () => { },
+		onClose: () => {},
 		terminalRows: () => 30,
 		now: () => NOW,
 	});
@@ -248,15 +257,22 @@ it("keeps scoped quotas separate and uses the same opaque aliases in Overview an
 			resetCredits: { availableCount: 2 },
 		}),
 		report("anthropic", email, [scoped("private-routing-B", "p-a", 0.7)], { metadata }),
-		report("anthropic", email, [{ ...scoped("private-routing-A", "p-a", 0.3), id: "another-quota", label: "Daily" }], {
-			metadata,
-		}),
+		report(
+			"anthropic",
+			email,
+			[{ ...scoped("private-routing-A", "p-a", 0.3), id: "another-quota", label: "Daily" }],
+			{
+				metadata,
+			},
+		),
 	];
 	const dashboard = new UsageDashboardModel({
 		reports: source,
 		refresh: async () => ({
 			reports: source.map((entry, index) =>
-				index === 0 ? { ...entry, metadata: { ...metadata, accountId: "private-routing-A", projectId: "p-b" } } : entry,
+				index === 0
+					? { ...entry, metadata: { ...metadata, accountId: "private-routing-A", projectId: "p-b" } }
+					: entry,
 			),
 		}),
 		maskAccountLabels: true,
@@ -264,7 +280,7 @@ it("keeps scoped quotas separate and uses the same opaque aliases in Overview an
 		mergeAccounts: false,
 		renderDetail: () => "",
 		loadActivity: async push => push([]),
-		onClose: () => { },
+		onClose: () => {},
 		terminalRows: () => 30,
 		now: () => NOW,
 	});
@@ -295,7 +311,9 @@ it("keeps scoped quotas separate and uses the same opaque aliases in Overview an
 		dashboard.setView("overview");
 		dashboard.key("m");
 		const quotas = nodeAtKeypath(surface.main()[0]!, "overview/quotas");
-		const cardWithResets = quotas?.children().map(node => JSON.stringify(describeTree(node, env)))
+		const cardWithResets = quotas
+			?.children()
+			.map(node => JSON.stringify(describeTree(node, env)))
 			.find(node => node.includes("2 resets banked"));
 		expect(cardWithResets).toContain("sha*** (2) (Org-");
 	} finally {
@@ -317,8 +335,8 @@ it("applies temporary privacy and merge controls to the live mounted dashboard w
 		mergeAccounts: true,
 		renderDetail: (_width, _reports, display) =>
 			`${display.maskAccountLabels ? "fir***" : "first@example.test"} · ${display.maskOrganizationNames ? "Org-hidden" : "Synthetic Team"}`,
-		loadActivity: async () => { },
-		onClose: () => { },
+		loadActivity: async () => {},
+		onClose: () => {},
 		terminalRows: () => 30,
 		now: () => NOW,
 	};
@@ -356,7 +374,7 @@ it.each(["moving", "right"] as const)("places the percentage once per quota with
 		labelPlacement,
 		renderDetail: () => "",
 		loadActivity: async push => push([]),
-		onClose: () => { },
+		onClose: () => {},
 		terminalRows: () => 30,
 		now: () => NOW,
 	});
@@ -394,7 +412,7 @@ it("preserves distinguishing narrow account headings and organization aliases ac
 			reports: source.map(r => ({ ...r, metadata: { ...r.metadata, orgName: "Renamed Example Team" } })),
 		}),
 		loadActivity: async push => push([]),
-		onClose: () => { },
+		onClose: () => {},
 		terminalRows: () => 30,
 		now: () => NOW,
 	});
@@ -423,17 +441,22 @@ it("updates the native request clock without synthesizing throughput for a fast 
 	const usage = { input: 100, output: 500, cacheRead: 0, cacheWrite: 0 };
 	const surface = createSurface(() => ({
 		main: [
-			<UsageRow usage={usage} durationMs={50} />,
-			<UsageRow usage={usage} durationMs={2000} timestamp={timestamp.getTime()} hour12={hour12} />,
+			<UsageRow usage={usage} durationMs={50} items={ALL_USAGE} />,
+			<UsageRow usage={usage} durationMs={2000} timestamp={timestamp.getTime()} hour12={hour12} items={ALL_USAGE} />,
 		],
 	}));
 	const env = staticEnvironment(PLAIN_THEME);
 	const views = () => surface.main().map(node => JSON.stringify(describeTree(node, env)));
-	expect(views()[0]).not.toContain('"k":"rate"');
-	expect(views()[1]).toContain('"unit":"tok/s","value":250');
+	expect(views()[0]).not.toContain("tok/s");
+	expect(views()[1]).toContain("250.0 tok/s");
 	expect(views()[1]).toContain("2026-01-01 18:05:09");
 	hour12.set(true);
-	const localized = timestamp.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: true });
+	const localized = timestamp.toLocaleTimeString([], {
+		hour: "2-digit",
+		minute: "2-digit",
+		second: "2-digit",
+		hour12: true,
+	});
 	expect(views()[1]).toContain(`2026-01-01 ${localized}`);
 	hour12.set(false);
 	expect(views()[1]).toContain("2026-01-01 18:05:09");

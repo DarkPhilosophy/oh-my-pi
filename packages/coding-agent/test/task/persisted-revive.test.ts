@@ -73,10 +73,10 @@ function makeTempDir(): string {
 function fakeMcpManager(getTools: () => Array<{ name: string; label: string; mcpServerName?: string }>): MCPManager {
 	return {
 		getTools,
-		addToolsChangedListener: () => () => { },
+		addToolsChangedListener: () => () => {},
 		openToolScope: () => true,
 		closeToolScope: () => [],
-		grantToolScope: () => { },
+		grantToolScope: () => {},
 	} as unknown as MCPManager;
 }
 
@@ -154,7 +154,7 @@ function createRevivedSession(activeToolNames: string[][], extensionRunner?: unk
 		setActiveToolsByName: async (names: string[]) => {
 			activeToolNames.push(names);
 		},
-		subscribe: () => () => { },
+		subscribe: () => () => {},
 		setIrcWakeTurnObserver: (next: IrcWakeObserver | undefined) => {
 			observer = next;
 		},
@@ -327,7 +327,7 @@ async function reviveRegistered(eventBus?: EventBus): Promise<{ ref: AgentRef; h
 /** Drives one wake turn; `during` runs between the wake and the turn's end. */
 async function runWake(
 	handle: RevivedSessionHandle,
-	during: () => unknown = () => { },
+	during: () => unknown = () => {},
 	{ record = wakeRecord("Main"), error }: { record?: CustomMessage; error?: unknown } = {},
 ): Promise<void> {
 	const finish = handle.observer()?.([record]);
@@ -600,7 +600,7 @@ describe("persisted subagent revival", () => {
 	const stubRegistry = (models: Model[]) =>
 		({
 			authStorage: {},
-			awaitBackgroundRefresh: async () => { },
+			awaitBackgroundRefresh: async () => {},
 			getAvailable: () => models,
 			getAll: () => models,
 		}) as unknown as ModelRegistry;
@@ -980,7 +980,9 @@ describe("persisted subagent revival", () => {
 			return { session: createRevivedSession([]).session } as CreateAgentSessionResult;
 		});
 		const ref = { ...createRef(sessionFile), parentId: parkedParent ? "parked-parent" : "revived-parent" };
-		await (await reviverFor(cwd, ref))(ref);
+		await (
+			await reviverFor(cwd, ref)
+		)(ref);
 		expect(capturedOptions?.advisorScope).toBe(parentScope);
 		const descendantScope = new AdvisorScope(capturedOptions?.advisorScope);
 		expect(descendantScope.suppressed).toBe(true);
@@ -1305,8 +1307,8 @@ describe("cold revival replays the system prompt the last request sent", () => {
 			} as never,
 			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
 			extensionRunner: {
-				initialize: () => { },
-				onError: () => () => { },
+				initialize: () => {},
+				onError: () => () => {},
 				hasHandlers: () => false,
 				emit: async (event: { type: string }) => {
 					if (event.type === "session_start") hooks.sessionStart?.();
@@ -1362,7 +1364,7 @@ describe("cold revival replays the system prompt the last request sent", () => {
 			index: 0,
 			id: "prompt-blocks",
 			settings: Settings.isolated(),
-			modelRegistry: { refresh: async () => { } } as unknown as ModelRegistry,
+			modelRegistry: { refresh: async () => {} } as unknown as ModelRegistry,
 			enableLsp: false,
 			...extra,
 		});
@@ -1486,14 +1488,14 @@ describe("cold revival replays the system prompt the last request sent", () => {
 		const spawned = await spawn(makeTempDir(), subagentPrompt);
 		expect(spawned.requests.at(-1)!.join("\n")).toContain("(no other agents)");
 		registerPeer();
-		await spawned.session.refreshBaseSystemPrompt(() => false);
+		await spawned.session.proposeHeadRefresh(() => false);
 		expect(spawned.session.systemPrompt.join("\n")).not.toContain("`Peer`");
 		const { live, warm } = await parkAndRevive(subagentPrompt);
 		await promptIdle(live, "next");
 		expect(warm.requests[0]).toEqual(spawned.requests.at(-1)!);
 		// A rebuild after the revive keeps the roster too: a live one would rewrite the cached conversation.
 		const revivedPrompt = [...live.systemPrompt];
-		await live.refreshBaseSystemPrompt();
+		await live.proposeHeadRefresh();
 		expect(live.systemPrompt).toEqual(revivedPrompt);
 	});
 
@@ -1507,7 +1509,7 @@ describe("cold revival replays the system prompt the last request sent", () => {
 		expect(sentPrompt.join("\n")).toContain("`Peer` — Peer (sub, running): reading a.ts");
 
 		AgentRegistry.global().setActivity("Peer", "editing b.ts");
-		await spawned.session.refreshBaseSystemPrompt();
+		await spawned.session.proposeHeadRefresh();
 		await promptIdle(spawned.session, "next");
 		expect(spawned.requests.at(-1)).toEqual(sentPrompt);
 
@@ -1540,7 +1542,7 @@ describe("cold revival replays the system prompt the last request sent", () => {
 				if (!rebuildInWindow) return;
 				rebuildInWindow = false;
 				batch = 2;
-				await session.refreshBaseSystemPrompt();
+				await session.proposeHeadRefresh();
 			},
 		});
 		rebuildInWindow = true;
@@ -1587,7 +1589,7 @@ describe("cold revival replays the system prompt the last request sent", () => {
 		);
 		const childrenDir = path.join(cwd, "parent");
 		fs.mkdirSync(childrenDir);
-		let appendState = () => { };
+		let appendState = () => {};
 		// A session_start extension that records its own state on startup.
 		nextRecordingSession(
 			() => ["base"],
@@ -1669,7 +1671,7 @@ describe("fail-closed revival", () => {
 		const originalReadText = FileSessionStorage.prototype.readText;
 		if (!inSnapshotRead) await fs.promises.rm(sessionFile);
 		else {
-			vi.spyOn(FileSessionStorage.prototype, "readText").mockImplementationOnce(async function(
+			vi.spyOn(FileSessionStorage.prototype, "readText").mockImplementationOnce(async function (
 				this: FileSessionStorage,
 				p: string,
 			) {

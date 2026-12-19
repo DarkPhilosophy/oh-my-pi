@@ -6,6 +6,7 @@ import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { hyperlinkTarget } from "@oh-my-pi/pi-tui/text/osc";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { usageRowBlock } from "../../src/modes/controllers/event-blocks";
+import { USAGE_ITEMS } from "../../src/modes/view-model/overlays/usage-row";
 import type { EvalCellResult } from "../../src/tools/details/eval";
 import "../../src/ui/styles";
 import "../../src/ui/tools";
@@ -135,9 +136,13 @@ describe("Eval cell terminal preview", () => {
 					// height-only resize, it must rebuild the already-published tail in order.
 					call.setExpanded(true);
 					await term.waitFor(() => clearCount() > clears && term.text().includes("CELL_LINE_0"));
-					const sourceRows = term.text().split("\n").filter(row => row.includes("CELL_LINE_"));
-					expect(sourceRows.map(row => /CELL_LINE_(\d+)/u.exec(row)?.[1]))
-						.toEqual(Array.from({ length: 10 }, (_, n) => String(n)));
+					const sourceRows = term
+						.text()
+						.split("\n")
+						.filter(row => row.includes("CELL_LINE_"));
+					expect(sourceRows.map(row => /CELL_LINE_(\d+)/u.exec(row)?.[1])).toEqual(
+						Array.from({ length: 10 }, (_, n) => String(n)),
+					);
 					return;
 				}
 				call.updateResult(
@@ -149,7 +154,12 @@ describe("Eval cell terminal preview", () => {
 				shell.transcript.settle(block);
 				await term.waitFor(rows => rows.some(row => row.includes("SEALED_EVAL_RESULT")));
 				expect(term.scrollback().find(row => row.includes(marker))).toBe(published);
-				expect(term.text().split("\n").filter(row => row.includes(marker))).toHaveLength(1);
+				expect(
+					term
+						.text()
+						.split("\n")
+						.filter(row => row.includes(marker)),
+				).toHaveLength(1);
 				expect(clearCount()).toBe(clears);
 			} finally {
 				await shell.stop();
@@ -158,60 +168,66 @@ describe("Eval cell terminal preview", () => {
 		},
 	);
 
-	it.each([0, 50])("keeps every finished Eval frame and usage row in order with %i earlier history blocks", async prefill => {
-		const term = createModeTerminal({ columns: 100, rows: 30 });
-		const { shell } = term.frame;
-		const historyLine = (index: number) => `PRIOR_EVAL_${String(index).padStart(2, "0")}`;
-		try {
-			await term.start();
-			for (let i = 0; i < prefill; i++) {
-				const block = shell.transcript.append(() => jsx("text", { text: historyLine(i) }));
-				shell.transcript.settle(block);
-			}
-			if (prefill) await term.waitFor(() => term.scrollback().some(row => row.includes(historyLine(0))));
-			const start = term.memory.output.length;
-			const table = Array.from({ length: 20 }, (_, i) => `output table row ${i + 1}`).join("\n");
-			const completed: { title: string; tail: string }[] = [];
-			for (const [i, output] of ["first result", table, "third result", "final result"].entries()) {
-				const title = `EVAL_TURN_${i}`;
-				const code = `print("result for turn ${i}")`;
-				const call = new ToolCall({ name: "eval", id: title, args: { language: "python", title, code } });
-				const block = shell.transcript.append(() => ToolBlock({ call }));
-				await term.waitFor(() => term.text().includes(title));
-				call.setArgsComplete();
-				const usage = shell.transcript.append(() => usageRowBlock({
-					usage: { input: 627, output: 419, cacheRead: 0, cacheWrite: 0 },
-					durationMs: 1000,
-				}));
-				shell.transcript.settle(usage);
-				call.setExecutionStarted();
-				call.updateResult(frame([cell(code, { language: "python", title, status: "running" })]), true);
-				await term.waitFor(() => /Output.*Running/.test(term.text()));
-				const tail = output.split("\n").at(-1)!;
-				call.updateResult(frame([cell(code, { language: "python", title, output, durationMs: 287 })]), false);
-				shell.transcript.settle(block);
-				await term.waitFor(() => term.text().includes(tail));
-				completed.push({ title, tail });
-				const rows = term.text().split("\n");
-				for (const item of completed) {
-					const head = rows.findIndex(row => row.startsWith("╭") && row.includes(item.title));
-					const end = rows.findIndex(row => row.includes(item.tail));
-					const foot = rows.findIndex((row, at) => at > end && row.startsWith("╰"));
-					expect(head).toBeGreaterThanOrEqual(0);
-					expect(end).toBeGreaterThan(head);
-					expect(foot).toBeGreaterThan(end);
-					expect(rows[foot + 2]).toContain("627");
-					expect(rows.filter(row => row.includes(item.tail))).toHaveLength(1);
+	it.each([0, 50])(
+		"keeps every finished Eval frame and usage row in order with %i earlier history blocks",
+		async prefill => {
+			const term = createModeTerminal({ columns: 100, rows: 30 });
+			const { shell } = term.frame;
+			const historyLine = (index: number) => `PRIOR_EVAL_${String(index).padStart(2, "0")}`;
+			try {
+				await term.start();
+				for (let i = 0; i < prefill; i++) {
+					const block = shell.transcript.append(() => jsx("text", { text: historyLine(i) }));
+					shell.transcript.settle(block);
 				}
+				if (prefill) await term.waitFor(() => term.scrollback().some(row => row.includes(historyLine(0))));
+				const start = term.memory.output.length;
+				const table = Array.from({ length: 20 }, (_, i) => `output table row ${i + 1}`).join("\n");
+				const completed: { title: string; tail: string }[] = [];
+				for (const [i, output] of ["first result", table, "third result", "final result"].entries()) {
+					const title = `EVAL_TURN_${i}`;
+					const code = `print("result for turn ${i}")`;
+					const call = new ToolCall({ name: "eval", id: title, args: { language: "python", title, code } });
+					const block = shell.transcript.append(() => ToolBlock({ call }));
+					await term.waitFor(() => term.text().includes(title));
+					call.setArgsComplete();
+					const usage = shell.transcript.append(() =>
+						usageRowBlock({
+							usage: { input: 627, output: 419, cacheRead: 0, cacheWrite: 0 },
+							durationMs: 1000,
+							items: new Set(USAGE_ITEMS),
+						}),
+					);
+					shell.transcript.settle(usage);
+					call.setExecutionStarted();
+					call.updateResult(frame([cell(code, { language: "python", title, status: "running" })]), true);
+					await term.waitFor(() => /Output.*Running/.test(term.text()));
+					const tail = output.split("\n").at(-1)!;
+					call.updateResult(frame([cell(code, { language: "python", title, output, durationMs: 287 })]), false);
+					shell.transcript.settle(block);
+					await term.waitFor(() => term.text().includes(tail));
+					completed.push({ title, tail });
+					const rows = term.text().split("\n");
+					for (const item of completed) {
+						const head = rows.findIndex(row => row.startsWith("╭") && row.includes(item.title));
+						const end = rows.findIndex(row => row.includes(item.tail));
+						const foot = rows.findIndex((row, at) => at > end && row.startsWith("╰"));
+						expect(head).toBeGreaterThanOrEqual(0);
+						expect(end).toBeGreaterThan(head);
+						expect(foot).toBeGreaterThan(end);
+						expect(rows[foot + 2]).toContain("627");
+						expect(rows.filter(row => row.includes(item.tail))).toHaveLength(1);
+					}
+				}
+				expect(term.memory.output.slice(start).join("")).not.toContain("\x1b[3J");
+				const kept = Array.from(term.text().matchAll(/PRIOR_EVAL_\d+/g), match => match[0]);
+				expect(kept).toEqual(Array.from({ length: prefill }, (_, i) => historyLine(i)));
+			} finally {
+				await shell.stop();
+				term.dispose();
 			}
-			expect(term.memory.output.slice(start).join("")).not.toContain("\x1b[3J");
-			const kept = Array.from(term.text().matchAll(/PRIOR_EVAL_\d+/g), match => match[0]);
-			expect(kept).toEqual(Array.from({ length: prefill }, (_, i) => historyLine(i)));
-		} finally {
-			await shell.stop();
-			term.dispose();
-		}
-	});
+		},
+	);
 
 	it("keeps the same bounded source tail before and after the result, until expanded", () => {
 		const code = Array.from({ length: 60 }, (_, i) => `const value_${i} = ${i};`).join("\n");

@@ -4,7 +4,9 @@
  * Blocks are separated by one blank row (none inside list items); paragraphs
  * keep the source's line breaks; code fences keep their fence lines; lists
  * hang wrapped rows under the item text; quotes draw a border and the quote
- * style; tables are fitted grids; display math is typeset in rows. With
+ * style; tables are fitted grids; display math is typeset in rows. Rich
+ * blocks are emulated: callouts draw a toned bar, folds stay open, tab groups
+ * flatten into labelled panels, columns sit side by side when they fit. With
  * `textSizing`, a top-level H1 that fits draws at double size (OSC 66) over
  * its row and the blank row reserved below it.
  */
@@ -22,15 +24,21 @@ import { padTo, pieces, spaces, truncate, visibleWidth, widthEpoch, wrap, wrapCh
 import { closedFenceEnd, fenceDelimiter, FenceSource, normalizeMarkdownSource } from "./fence-source";
 import { FORMATTING_TAGS, type InlineContext, type InlineEnvironment, PLAIN_CONTEXT, renderInline } from "./inline";
 import {
+	DIRECTIVES,
+	type DirectiveName,
+	type DirectiveToken,
+	isDirective,
 	lexInline,
 	lexMarkdown,
 	lexWithPriorDefinitions,
 	type MathToken,
+	type RichTone,
 	type RuleToken,
 	type Token,
 	type Tokens,
 	type TokensList,
 } from "./lexer";
+import { type DiffLine, diffSections, isDiffLanguage } from "./diff-fence";
 import { EXTENSION_LINK_ID, extensionLinkTest } from "./links";
 import { mermaidRows } from "./mermaid";
 import { markdownLook } from "./look";
@@ -132,6 +140,16 @@ function prefixRows(rows: readonly Row[], first: string, rest: string): Row[] {
 const MAX_RULE = 80;
 /** Cells a nested list is indented by under its item. */
 const NESTED_LIST_INDENT = 2;
+/** Cells a fold's body is indented by under its summary. */
+const FOLD_INDENT = 2;
+/** Blank cells between columns drawn side by side. */
+const COLUMN_GUTTER = 2;
+/** Narrowest a column draws side by side; narrower columns stack. */
+const MIN_COLUMN_WIDTH = 30;
+/** Narrowest a card's box draws, however little it holds. */
+const MIN_CARD_WIDTH = 20;
+/** Ends every style a column's row left open, so none paints the gutter or the next column. */
+const SGR_RESET = "\x1b[0m";
 
 interface Renderer {
 	readonly options: MarkdownOptions;
@@ -250,6 +268,8 @@ function renderBlock(r: Renderer, token: Token, width: number, ctx: InlineContex
 			return renderHtmlBlock(r, (token as Tokens.HTML).raw.replace(/\n+$/, ""), width, ctx);
 		case "math":
 			return renderDisplayMath(r, (token as unknown as MathToken).text, width, ctx);
+		case "directive":
+			return renderDirective(r, token as unknown as DirectiveToken, width, ctx);
 		default:
 			return token.raw.trim() ? wrap(ctx.text(token.raw.replace(/\n+$/, "")), width) : [];
 	}
@@ -292,9 +312,505 @@ function renderHeading(r: Renderer, token: Tokens.Heading, ctx: InlineContext): 
 	const { styles } = r;
 	const color = (text: string): string => styles.heading(token.depth, text);
 	const inner = renderInline(r.inline, token.tokens, ctx);
-	if (token.depth === 1) return color(styles.bold(styles.underline(inner)));
-	if (token.depth === 2) return color(styles.bold(inner));
-	return color(styles.bold(`${"#".repeat(token.depth)} ${inner}`));
+	switch (token.depth) {
+		case 1:
+			return color(styles.bold(styles.underline(inner)));
+		case 2:
+			return color(styles.bold(inner));
+		case 3:
+			return color(styles.bold(styles.italic(inner)));
+		case 4:
+			return color(styles.italic(inner));
+		case 5:
+			return styles.faint(color(styles.bold(inner)));
+		default:
+			return styles.faint(color(styles.italic(inner)));
+	}
+}
+
+/** Inline content drawn in `style`, which re-opens after a nested styled run closed. */
+function styledInline(r: Renderer, tokens: readonly Token[], style: (text: string) => string): string {
+	return style(renderInline(r.inline, tokens, { text: text => text, restore: stylePrefix(style) }));
+}
+
+function renderDirective(r: Renderer, token: DirectiveToken, width: number, ctx: InlineContext): Row[] {
+	switch (DIRECTIVES[token.name].kind) {
+		case "callout":
+			return renderCallout(r, token, width, ctx);
+		case "fold":
+			return renderFold(r, token, width, ctx);
+		case "tabs":
+			return renderTabs(r, token, "tab", width, ctx);
+		case "columns":
+			return renderColumns(r, token, "column", width, ctx);
+		// A `tab` or `column` outside a group body is lexed into an implicit group; inside one, its group draws it.
+		case "tab":
+			return renderTabs(r, token, undefined, width, ctx);
+		case "column":
+			return renderColumns(r, token, undefined, width, ctx);
+		case "cards":
+			return renderCards(r, token, "card", width, ctx);
+		case "card":
+			return renderCards(r, token, undefined, width, ctx);
+		case "steps":
+		case "stats":
+		case "tree":
+			return renderListBlock(r, token, width, ctx);
+	}
+}
+
+/** A toned bar on every row; the first row the kind's icon and its title (or label) in bold, the body after it. */
+function renderCallout(r: Renderer, token: DirectiveToken, width: number, ctx: InlineContext): Row[] {
+	const { styles, options } = r;
+	const spec = DIRECTIVES[token.name];
+	const tone = (text: string): string => styles.tone(spec.tone, text);
+	const headStyle = (text: string): string => tone(styles.bold(text));
+	const bar = tone(`${options.theme.symbols.symbol("md.calloutBar") || "┃"} `);
+	const inner = Math.max(1, width - visibleWidth(bar));
+	const icon = options.theme.symbols.symbol(`md.${token.name}`);
+	const label = token.title ? styledInline(r, token.titleTokens, headStyle) : headStyle(spec.label);
+	const rows: Row[] = wrap(icon ? `${headStyle(icon)} ${label}` : label, inner);
+	for (const row of renderBlocks(r, token.tokens, inner, ctx, false)) rows.push(row);
+	return rows.map(row => (typeof row === "string" ? bar + row : row));
+}
+
+/** Always open: `▾ Summary` in bold, then the body indented under it. */
+function renderFold(r: Renderer, token: DirectiveToken, width: number, ctx: InlineContext): Row[] {
+	const { styles, options } = r;
+	const chevron = options.theme.symbols.symbol("md.fold") || "▾";
+	const summary = token.title
+		? styledInline(r, token.titleTokens, styles.bold)
+		: styles.bold(DIRECTIVES.details.label);
+	const rows: Row[] = wrap(`${styles.bold(chevron)} ${summary}`, width);
+	const body = renderBlocks(r, token.tokens, Math.max(1, width - FOLD_INDENT), ctx, false);
+	const pad = spaces(FOLD_INDENT);
+	for (const row of prefixRows(body, pad, pad)) rows.push(row);
+	return rows;
+}
+
+/** One tab or column of a group: the member block and the blocks of the group's body that join it. */
+interface Panel {
+	readonly member: DirectiveToken;
+	readonly blocks: Token[];
+}
+
+/**
+ * The panels of a group: each `member` child with the blocks after it (blocks
+ * before the first join the first). A lone member (`member` undefined) is a
+ * group of one. Undefined when the body holds no member.
+ */
+function groupPanels(token: DirectiveToken, member: DirectiveName | undefined): Panel[] | undefined {
+	if (member === undefined) return [{ member: token, blocks: token.tokens }];
+	const panels: Panel[] = [];
+	const leading: Token[] = [];
+	for (const child of token.tokens) {
+		if (isDirective(child) && child.name === member) panels.push({ member: child, blocks: child.tokens.slice() });
+		else if (panels.length > 0) panels[panels.length - 1]!.blocks.push(child);
+		else leading.push(child);
+	}
+	if (panels.length === 0) return undefined;
+	if (leading.length > 0) panels[0]!.blocks.unshift(...leading);
+	return panels;
+}
+
+/** A panel's head row: its label as a chip; undefined for an untitled column. */
+function panelHead(r: Renderer, panel: Panel, index: number): string | undefined {
+	const { chip } = r.styles;
+	if (panel.member.title) {
+		return chip(
+			` ${renderInline(r.inline, panel.member.titleTokens, { text: text => text, restore: stylePrefix(chip) })} `,
+		);
+	}
+	return panel.member.name === "tab" ? chip(` Tab ${index + 1} `) : undefined;
+}
+
+/** Flattened: every panel in source order under its label. */
+function renderTabs(
+	r: Renderer,
+	token: DirectiveToken,
+	member: DirectiveName | undefined,
+	width: number,
+	ctx: InlineContext,
+): Row[] {
+	const panels = groupPanels(token, member);
+	if (!panels) return renderBlocks(r, token.tokens, width, ctx, false);
+	const out: Row[] = [];
+	panels.forEach((panel, index) => {
+		if (index > 0) out.push("");
+		const head = panelHead(r, panel, index);
+		if (head !== undefined) out.push(...wrap(head, width));
+		out.push(...renderBlocks(r, panel.blocks, width, ctx, false));
+	});
+	return out;
+}
+
+/**
+ * Side by side when every column gets {@link MIN_COLUMN_WIDTH} cells beside
+ * {@link COLUMN_GUTTER}-cell gutters, rows padded by visible width; otherwise
+ * stacked like flattened tabs.
+ */
+function renderColumns(
+	r: Renderer,
+	token: DirectiveToken,
+	member: DirectiveName | undefined,
+	width: number,
+	ctx: InlineContext,
+): Row[] {
+	const panels = groupPanels(token, member);
+	if (!panels) return renderBlocks(r, token.tokens, width, ctx, false);
+	const count = panels.length;
+	const columnWidth = Math.floor((width - COLUMN_GUTTER * (count - 1)) / count);
+	if (count === 1 || columnWidth < MIN_COLUMN_WIDTH) return renderTabs(r, token, member, width, ctx);
+	const inColumn = boxedRenderer(r);
+	const titled = panels.some(panel => panel.member.title !== "");
+	const cells = panels.map((panel, index) => {
+		const rows: string[] = [];
+		if (titled) rows.push(...wrap(panelHead(r, panel, index) ?? "", columnWidth));
+		for (const row of renderBlocks(inColumn, panel.blocks, columnWidth, ctx, false)) rows.push(rowText(row));
+		return rows;
+	});
+	return sideBySide(cells, columnWidth);
+}
+
+/** The renderer of blocks drawn beside others or inside a box: literal code rows (column 0 of the full row) take their indented form. */
+function boxedRenderer(r: Renderer): Renderer {
+	return r.options.codeIndent === 0 ? { ...r, options: { ...r.options, codeIndent: 2 } } : r;
+}
+
+/** A row's text (a literal row's, for blocks a {@link boxedRenderer} drew, has none). */
+function rowText(row: Row): string {
+	return typeof row === "string" ? row : row.literal;
+}
+
+/** Rows of `cells` side by side, each but the last padded to `cellWidth` and its styles ended, {@link COLUMN_GUTTER} apart. */
+function sideBySide(cells: readonly (readonly string[])[], cellWidth: number): string[] {
+	let height = 0;
+	for (const rows of cells) height = Math.max(height, rows.length);
+	const gutter = spaces(COLUMN_GUTTER);
+	const out: string[] = [];
+	for (let line = 0; line < height; line++) {
+		let row = "";
+		cells.forEach((rows, index) => {
+			const text = rows[line] ?? "";
+			if (index === cells.length - 1) {
+				row += text;
+				return;
+			}
+			const fitted = padTo(text, cellWidth);
+			row += (fitted.includes("\x1b") ? fitted + SGR_RESET : fitted) + gutter;
+		});
+		out.push(row);
+	}
+	return out;
+}
+
+/**
+ * Cards in rounded boxes, the title in the top border: two per row when each
+ * box gets {@link MIN_COLUMN_WIDTH} cells beside a {@link COLUMN_GUTTER}-cell
+ * gutter, otherwise stacked. Every box of a group is as wide as the group's
+ * widest content needs (at least {@link MIN_CARD_WIDTH}), up to what the
+ * layout leaves it: short cards stay compact instead of stretching across the row.
+ */
+function renderCards(
+	r: Renderer,
+	token: DirectiveToken,
+	member: DirectiveName | undefined,
+	width: number,
+	ctx: InlineContext,
+): Row[] {
+	const panels = groupPanels(token, member);
+	if (!panels) return renderBlocks(r, token.tokens, width, ctx, false);
+	const { styles } = r;
+	const pairWidth = Math.floor((width - COLUMN_GUTTER) / 2);
+	const perRow = panels.length > 1 && pairWidth >= MIN_COLUMN_WIDTH ? 2 : 1;
+	const limit = perRow === 2 ? pairWidth : width;
+	const inColumn = boxedRenderer(r);
+	const titleStyle = (text: string): string => styles.tone("accent", styles.bold(text));
+	let natural = MIN_CARD_WIDTH;
+	const cards = panels.map(panel => {
+		const body = renderBlocks(inColumn, panel.blocks, Math.max(1, limit - 4), ctx, false).map(rowText);
+		const title = panel.member.title ? styledInline(r, panel.member.titleTokens, titleStyle) : "";
+		for (const row of body) natural = Math.max(natural, visibleWidth(row) + 4);
+		if (title) natural = Math.max(natural, visibleWidth(title) + 6);
+		return { title, body };
+	});
+	const boxWidth = Math.min(limit, natural);
+	const boxes = cards.map(card => cardBox(r, card.title, card.body, boxWidth));
+	const out: Row[] = [];
+	for (let index = 0; index < boxes.length; index += perRow) {
+		if (index > 0) out.push("");
+		const row = boxes.slice(index, index + perRow);
+		let height = 0;
+		for (const box of row) height = Math.max(height, box.body.length);
+		const cells = row.map(box => {
+			const rows = [box.top, ...box.body];
+			while (rows.length <= height) rows.push(box.blank);
+			rows.push(box.bottom);
+			return rows;
+		});
+		out.push(...sideBySide(cells, boxWidth));
+	}
+	return out;
+}
+
+/** A card's box `width` cells wide: its top border (with the styled `title`), body rows, an empty body row, and bottom border. */
+function cardBox(
+	r: Renderer,
+	title: string,
+	rows: readonly string[],
+	width: number,
+): { top: string; body: string[]; blank: string; bottom: string } {
+	const { styles, options } = r;
+	const box = options.theme.symbols.box;
+	const span = Math.max(0, width - 2);
+	const inner = Math.max(1, width - 4);
+	const side = styles.dim(box.vertical);
+	const line = (text: string): string => {
+		const fitted = padTo(text, inner);
+		return `${side} ${fitted.includes("\x1b") ? fitted + SGR_RESET : fitted} ${side}`;
+	};
+	let top = styles.dim(`${box.topLeft}${box.horizontal.repeat(span)}${box.topRight}`);
+	if (title && width >= 7) {
+		// `╭─ Title ─╮`: at least one rule cell after the title.
+		const fitted = truncate(title, width - 6, "…");
+		const rest = width - 5 - visibleWidth(fitted);
+		top = `${styles.dim(`${box.topLeft}${box.horizontal}`)} ${fitted}${SGR_RESET} ${styles.dim(`${box.horizontal.repeat(rest)}${box.topRight}`)}`;
+	}
+	return {
+		top,
+		body: rows.map(line),
+		blank: line(""),
+		bottom: styles.dim(`${box.bottomLeft}${box.horizontal.repeat(span)}${box.bottomRight}`),
+	};
+}
+
+/**
+ * `steps`, `stats` and `tree`: each list directly in the body drawn as the
+ * block's steps, tiles or nodes; other blocks as usual, in source order.
+ */
+function renderListBlock(r: Renderer, token: DirectiveToken, width: number, ctx: InlineContext): Row[] {
+	const out: Row[] = [];
+	// Steps are numbered through the whole block.
+	let total = 0;
+	if (token.name === "steps") {
+		for (const child of token.tokens) if (child.type === "list") total += (child as Tokens.List).items.length;
+	}
+	let number = 0;
+	for (const child of token.tokens) {
+		if (isBlank(child)) continue;
+		let rows: Row[];
+		if (child.type !== "list") rows = renderBlock(r, child, width, ctx);
+		else if (token.name === "steps") {
+			const items = (child as Tokens.List).items;
+			rows = renderSteps(r, items, number, total, width, ctx);
+			number += items.length;
+		} else if (token.name === "stats") rows = renderStats(r, child as Tokens.List, width);
+		else rows = renderTree(r, child as Tokens.List, "", width, ctx);
+		if (rows.length === 0) continue;
+		if (out.length > 0) out.push("");
+		out.push(...rows);
+	}
+	return out;
+}
+
+type StepStatus = "done" | "failed" | "pending";
+
+const STEP_MARKER = /^(✓|✔|\[[xX]\]|✗|✘|\[!\]|○|\[ \])\s+/;
+const STEP_STATUS: Readonly<Record<string, StepStatus>> = {
+	"✓": "done",
+	"✔": "done",
+	"[x]": "done",
+	"[X]": "done",
+	"✗": "failed",
+	"✘": "failed",
+	"[!]": "failed",
+	"○": "pending",
+	"[ ]": "pending",
+};
+
+/** A step's status and its blocks without the status marker (a GFM task box counts as one). */
+function stepOf(item: Tokens.ListItem): { status: StepStatus; blocks: Token[] } {
+	if (item.task) return { status: item.checked ? "done" : "pending", blocks: item.tokens };
+	const index = item.tokens.findIndex(child => !isBlank(child));
+	const first = item.tokens[index] as Tokens.Text | Tokens.Paragraph | undefined;
+	const lead = first?.tokens?.[0];
+	const marker = lead?.type === "text" ? STEP_MARKER.exec((lead as Tokens.Text).text) : null;
+	if (!first || !lead || !marker) return { status: "pending", blocks: item.tokens };
+	const text = lead as Tokens.Text;
+	const length = marker[0].length;
+	const stripped: Tokens.Text = {
+		...text,
+		text: text.text.slice(length),
+		raw: text.raw.startsWith(marker[0]) ? text.raw.slice(length) : text.raw,
+	};
+	const blocks = item.tokens.slice();
+	blocks[index] = { ...first, tokens: [stripped, ...first.tokens!.slice(1)] } as Token;
+	return { status: STEP_STATUS[marker[1]!]!, blocks };
+}
+
+const STEP_LOOK: Readonly<
+	Record<StepStatus, { readonly symbol: string; readonly fallback: string; readonly tone: RichTone | "muted" }>
+> = {
+	done: { symbol: "md.stepDone", fallback: "✓", tone: "success" },
+	failed: { symbol: "md.stepFailed", fallback: "✗", tone: "error" },
+	pending: { symbol: "md.stepPending", fallback: "○", tone: "muted" },
+};
+
+/**
+ * Steps numbered from `start + 1`: the status glyph and number in the status's
+ * tone, then the content; continuation rows hang under it, a dim connector in
+ * the gutter leading to the next step.
+ */
+function renderSteps(
+	r: Renderer,
+	items: readonly Tokens.ListItem[],
+	start: number,
+	total: number,
+	width: number,
+	ctx: InlineContext,
+): Row[] {
+	const { styles, options } = r;
+	const digits = String(total).length;
+	const connector = styles.dim(options.theme.symbols.symbol("md.vertical") || "│");
+	const out: Row[] = [];
+	items.forEach((item, index) => {
+		const number = start + index + 1;
+		const { status, blocks } = stepOf(item);
+		const look = STEP_LOOK[status];
+		const tone = (text: string): string =>
+			look.tone === "muted" ? styles.muted(text) : styles.tone(look.tone, text);
+		const glyph = options.theme.symbols.symbol(look.symbol) || look.fallback;
+		const head = `${tone(`${glyph} ${String(number).padStart(digits)}.`)} `;
+		const gutter = visibleWidth(head);
+		const rows = renderBlocks(r, blocks, Math.max(1, width - gutter), ctx, true);
+		const hang = (number < total ? connector : " ") + spaces(gutter - 1);
+		out.push(...(rows.length > 0 ? prefixRows(rows, head, hang) : [head]));
+	});
+	return out;
+}
+
+/** Plain text of inline tokens (what a stat's numbers and a tree node's `/` are read from). */
+function inlinePlain(tokens: readonly Token[]): string {
+	let text = "";
+	for (const token of tokens) {
+		const nested = (token as Tokens.Generic).tokens;
+		if (Array.isArray(nested) && token.type !== "text") text += inlinePlain(nested);
+		else text += typeof (token as Tokens.Generic).text === "string" ? (token as Tokens.Generic).text : token.raw;
+	}
+	return text;
+}
+
+/** A stat's value as a number and its units (the trimmed rest). */
+const STAT_NUMBER = /^([-+]?\d+(?:\.\d+)?)(.*)$/s;
+
+/**
+ * The change from `before` to `after` in percent, rounded: only when both
+ * start with a number, their units match and `before` is not 0; undefined
+ * when it rounds to 0.
+ */
+function statDelta(before: string, after: string): number | undefined {
+	const from = STAT_NUMBER.exec(before.trim());
+	const to = STAT_NUMBER.exec(after.trim());
+	if (!from || !to || from[2]!.trim() !== to[2]!.trim()) return undefined;
+	const base = Number(from[1]);
+	if (base === 0) return undefined;
+	const pct = Math.round(((Number(to[1]) - base) / base) * 100);
+	return pct === 0 ? undefined : pct;
+}
+
+/** One tile: `before → **after** (delta) label`, the value alone without an arrow. */
+function statTile(r: Renderer, item: Tokens.ListItem): string {
+	const { styles, options } = r;
+	const source = item.text.replace(/\s*\n\s*/g, " ").trim();
+	const cut = source.lastIndexOf(" · ");
+	const value = cut < 0 ? source : source.slice(0, cut);
+	const label = cut < 0 ? "" : source.slice(cut + 3);
+	const arrow = /\s(?:→|->)\s/.exec(value);
+	const draw = (text: string, style: (text: string) => string): string => styledInline(r, lexInline(text), style);
+	const parts: string[] = [];
+	if (arrow) {
+		const before = lexInline(value.slice(0, arrow.index));
+		const after = lexInline(value.slice(arrow.index + arrow[0].length));
+		parts.push(styledInline(r, before, styles.dim));
+		parts.push(styles.dim(options.theme.symbols.symbol("md.arrow") || "→"));
+		parts.push(styledInline(r, after, styles.bold));
+		const delta = statDelta(inlinePlain(before), inlinePlain(after));
+		if (delta !== undefined) {
+			const minus = options.theme.symbols.symbol("md.minus") || "−";
+			parts.push(styles.dim(`(${delta < 0 ? minus : "+"}${Math.abs(delta)}%)`));
+		}
+	} else parts.push(draw(value, styles.bold));
+	if (label) parts.push(draw(label, styles.muted));
+	return parts.join(" ");
+}
+
+/** Stat tiles in rows `width` wide, separated by a dim ` │ `, wrapping by whole tiles. */
+function renderStats(r: Renderer, list: Tokens.List, width: number): string[] {
+	const { styles, options } = r;
+	const separator = styles.dim(` ${options.theme.symbols.symbol("md.vertical") || "│"} `);
+	const separatorWidth = visibleWidth(separator);
+	const out: string[] = [];
+	let row = "";
+	let rowWidth = 0;
+	for (const item of list.items) {
+		const tile = statTile(r, item);
+		const tileWidth = visibleWidth(tile);
+		if (row !== "" && rowWidth + separatorWidth + tileWidth <= width) {
+			row += separator + tile;
+			rowWidth += separatorWidth + tileWidth;
+			continue;
+		}
+		if (row !== "") out.push(row);
+		row = "";
+		rowWidth = 0;
+		if (tileWidth > width) out.push(...wrap(tile, width));
+		else {
+			row = tile;
+			rowWidth = tileWidth;
+		}
+	}
+	if (row !== "") out.push(row);
+	return out;
+}
+
+/**
+ * Tree nodes under `prefix`: `├── ` before each node and `└── ` before the
+ * last, `│   ` (blank under the last) before what hangs under a node: its
+ * label's wrapped rows, its other blocks and its children. A directory (a
+ * label ending in `/`, or a node with children) is bold in the accent tone.
+ */
+function renderTree(r: Renderer, list: Tokens.List, prefix: string, width: number, ctx: InlineContext): Row[] {
+	const { styles, options } = r;
+	const { symbols } = options.theme;
+	const vertical = symbols.symbol("md.vertical") || "│";
+	const prefixWidth = visibleWidth(prefix);
+	const inner = Math.max(1, width - prefixWidth - 4);
+	const out: Row[] = [];
+	list.items.forEach((item, index) => {
+		const last = index === list.items.length - 1;
+		const branch = styles.dim(`${symbols.symbol(last ? "md.treeLast" : "md.treeBranch") || (last ? "└──" : "├──")} `);
+		const under = prefix + (last ? spaces(4) : `${styles.dim(vertical)}${spaces(3)}`);
+		const children: Tokens.List[] = [];
+		const others: Token[] = [];
+		let label: readonly Token[] | undefined;
+		for (const child of item.tokens) {
+			if (isBlank(child)) continue;
+			if (child.type === "list") children.push(child as Tokens.List);
+			else if (label === undefined && (child.type === "text" || child.type === "paragraph"))
+				label = (child as Tokens.Text).tokens ?? [];
+			else others.push(child);
+		}
+		const directory = children.length > 0 || (label !== undefined && inlinePlain(label).trimEnd().endsWith("/"));
+		const drawn = label
+			? directory
+				? styledInline(r, label, text => styles.tone("accent", styles.bold(text)))
+				: renderInline(r.inline, label, ctx)
+			: "";
+		out.push(...prefixRows(wrap(drawn, inner), prefix + branch, under));
+		if (others.length > 0) out.push(...prefixRows(renderBlocks(r, others, inner, ctx, true), under, under));
+		for (const child of children) out.push(...renderTree(r, child, under, width, ctx));
+	});
+	return out;
 }
 
 /** Scale of a sized H1: rows tall, and cells per cell of its text. */
@@ -420,8 +936,17 @@ function renderCode(r: Renderer, token: Tokens.Code, width: number, progress?: F
 		if (art) return art.map(row => (visibleWidth(row) > width ? truncate(row, width, "") : row));
 	}
 	const closed = isClosedFence(token);
+	const diff = isDiffLanguage(lang) ? diffSections(token.text, token.lang) : undefined;
 	let lines: string[];
-	if (r.openCode === token && !closed && token.codeBlockStyle !== "indented") {
+	/** Line index → the path of the file section that starts there (sections after the first). */
+	let sections: Map<number, string> | undefined;
+	if (diff) {
+		lines = [];
+		for (const [index, section] of diff.entries()) {
+			if (index > 0) (sections ??= new Map()).set(lines.length, section.path ?? "diff");
+			for (const line of section.lines) lines.push(diffLine(r.styles, line));
+		}
+	} else if (r.openCode === token && !closed && token.codeBlockStyle !== "indented") {
 		const plain = token.text.split("\n");
 		const complete = completeFenceLines(token.raw, plain.length);
 		if (progress) progress.lines = complete;
@@ -431,7 +956,14 @@ function renderCode(r: Renderer, token: Tokens.Code, width: number, progress?: F
 	const body = r.fenceBodies?.get(token);
 	if (options.boxedCode && closed) return boxedCode(r, lang, linked, width, body);
 	const delimiter = fenceDelimiter(token) ?? (options.boxedCode ? undefined : "```");
-	return unboxedCode(r, delimiter, lang, linked, width, body, progress);
+	const frame = diff ? { named: diff[0]?.path, sections } : undefined;
+	return unboxedCode(r, delimiter, lang, linked, width, body, progress, frame);
+}
+
+/** A diff fence's file: named in its opener, each later file section under a frame bar of its own. */
+interface DiffFrame {
+	readonly named: string | undefined;
+	readonly sections: ReadonlyMap<number, string> | undefined;
 }
 
 function unboxedCode(
@@ -442,6 +974,7 @@ function unboxedCode(
 	width: number,
 	body?: string,
 	complete?: FenceProgress,
+	diff?: DiffFrame,
 ): Row[] {
 	const { styles, options } = r;
 	const framed = !options.boxedCode && options.codeFrame === true;
@@ -452,9 +985,19 @@ function unboxedCode(
 		const rows = wrap(text, borderWidth);
 		return indent > 0 ? rows : rows.map(literal => ({ literal }));
 	};
-	const open = framed ? frameBar(options.theme, barWidth, lang) : delimiter ? `${delimiter}${lang ?? ""}` : "";
+	// A diff's frame names the file it changes.
+	const label = diff ? (diff.named ?? "diff") : lang;
+	const named = diff?.named ? ` ${diff.named}` : "";
+	const open = framed
+		? frameBar(options.theme, barWidth, label)
+		: delimiter
+			? `${delimiter}${lang ?? ""}${named}`
+			: "";
 	const out: Row[] = open ? border(styles.codeBorder(open)) : [];
 	for (const [index, line] of lines.entries()) {
+		const section = diff?.sections?.get(index);
+		if (section !== undefined && framed)
+			out.push(...border(styles.codeBorder(frameBar(options.theme, barWidth, section))));
 		if (complete && index === complete.lines) complete.rows = out.length;
 		if (indent > 0) out.push(...wrap(spaces(indent) + line, width));
 		else if (line === "") out.push({ literal: "" });
@@ -472,13 +1015,33 @@ function unboxedCode(
 		body !== undefined && borderWidth >= chipWidth + (framed ? 1 : delimiter.length)
 			? options.codeCopyTarget?.(body)
 			: undefined;
-	const footer = framed ? frameBar(options.theme, Math.min(barWidth, borderWidth - (target ? chipWidth : 0))) : delimiter;
+	const footer = framed
+		? frameBar(options.theme, Math.min(barWidth, borderWidth - (target ? chipWidth : 0)))
+		: delimiter;
 	const close = styles.codeBorder(footer);
 	out.push(...border(target ? `${close} ${hyperlink(styles.codeBorder(COPY_CHIP), target)}` : close));
 	return out;
 }
 
 const COPY_CHIP = "[copy]";
+
+/** A diff fence's line in its class's tone. */
+function diffLine(styles: MarkdownStyles, line: DiffLine): string {
+	switch (line.kind) {
+		case "header":
+			return styles.diffHeader(line.text);
+		case "hunk":
+			return styles.tone("accent", line.text);
+		case "add":
+			return styles.tone("success", line.text);
+		case "del":
+			return styles.tone("error", line.text);
+		case "note":
+			return styles.dim(line.text);
+		case "context":
+			return line.text;
+	}
+}
 
 /** Fit a closed fence to its container without splitting code graphemes or dropping indentation. */
 function boxedCode(
@@ -552,7 +1115,7 @@ const CLOSERS: Readonly<Record<string, string>> = { ")": "(", "]": "[", "}": "{"
 /** `url` without trailing punctuation and closing brackets it did not open. */
 function trimUrl(url: string): string {
 	let end = url.length;
-	for (; ;) {
+	for (;;) {
 		const last = url[end - 1]!;
 		if (/[.,;:!?'"]/.test(last)) {
 			end--;
@@ -691,6 +1254,7 @@ function lastLeaf(tokens: readonly Token[]): Token | undefined {
 			return item ? (lastLeaf(item.tokens) ?? token) : token;
 		}
 		if (token.type === "blockquote") return lastLeaf((token as Tokens.Blockquote).tokens) ?? token;
+		if (isDirective(token)) return lastLeaf(token.tokens) ?? token;
 		return token;
 	}
 	return undefined;
@@ -720,12 +1284,12 @@ function createRenderer(tokens: readonly Token[], fullWidth: number, options: Ma
 		header:
 			colorful && options.textStyle
 				? proseContext(
-					options.theme,
-					options.textStyle
-						.split(" ")
-						.filter(token => ATTRIBUTE_TOKENS[token])
-						.join(" "),
-				)
+						options.theme,
+						options.textStyle
+							.split(" ")
+							.filter(token => ATTRIBUTE_TOKENS[token])
+							.join(" "),
+					)
 				: prose,
 		growing: growingTable(leaf),
 		openCode: open ? leaf : undefined,
@@ -787,12 +1351,17 @@ function renderPart(
 		const table = tables && token.type === "table" ? (token as Tokens.Table) : undefined;
 		const tableIndex = table ? tables!.index++ : -1;
 		const existing = tables?.layout.get(tableIndex);
-		const known = existing && token.raw.startsWith(existing.anchor) &&
-			(token.raw.length === existing.anchor.length || token.raw[existing.anchor.length] === "\n") ? existing : undefined;
+		const known =
+			existing &&
+			token.raw.startsWith(existing.anchor) &&
+			(token.raw.length === existing.anchor.length || token.raw[existing.anchor.length] === "\n")
+				? existing
+				: undefined;
 		const anchor = table && open && out.length === 0 && i === uncachedAt ? tableAnchor(table.raw) : undefined;
-		r.tableStream = table && (known || anchor !== undefined)
-			? { locked: known?.widths.get(contentWidth), finished: anchor === undefined ? 0 : finishedTableRows(table) }
-			: undefined;
+		r.tableStream =
+			table && (known || anchor !== undefined)
+				? { locked: known?.widths.get(contentWidth), finished: anchor === undefined ? 0 : finishedTableRows(table) }
+				: undefined;
 		// A reference definition draws nothing but still ends the block before it with a blank row.
 		let rows: readonly string[];
 		if (token.type === "def") rows = [];
@@ -825,7 +1394,8 @@ function renderPart(
 				stable: out.length + stable,
 				lock() {
 					const current = tables.layout.get(tableIndex);
-					const entry = current?.anchor === anchor ? current : { anchor, widths: new Map<number, readonly number[]>() };
+					const entry =
+						current?.anchor === anchor ? current : { anchor, widths: new Map<number, readonly number[]>() };
 					if (!entry.widths.has(contentWidth)) entry.widths.set(contentWidth, columns);
 					if (entry !== current) tables.layout.set(tableIndex, entry);
 				},
@@ -901,23 +1471,26 @@ function settledCount(tokens: readonly Token[], source: string): number {
 	let next = 0;
 	for (let i = 0; i < last; i++) {
 		const token = tokens[i]!;
-		if (token.type !== "math" && token.type !== "code" && OPEN_DISPLAY_MATH.test(token.raw)) {
+		// A closed rich block bounds its body: a math opener inside pairs with nothing after it.
+		const bounded = token.type === "math" || token.type === "code" || (isDirective(token) && token.closed);
+		if (!bounded && OPEN_DISPLAY_MATH.test(token.raw)) {
 			cut = i;
 			break;
 		}
 		next += token.raw.length;
 	}
-	for (; ;) {
+	for (;;) {
 		let settled = cut;
 		while (settled > 0 && tokens[settled - 1]!.type === "space") settled--;
 		if (settled === 0) return 0;
 		const before = tokens[settled - 1]!;
-		// A fence that interrupts a paragraph ends it as surely as a blank line.
+		// A fence or directive opener that interrupts a paragraph ends it as surely as a blank line.
 		const separated =
 			settled < cut ||
 			SELF_TERMINATING[before.type] === true ||
 			isClosedFence(before) ||
-			(before.type === "paragraph" && opensFence(tokens[settled]));
+			(isDirective(before) && before.closed) ||
+			(before.type === "paragraph" && (opensFence(tokens[settled]) || opensDirective(tokens[settled])));
 		if (!separated) return 0;
 		// What the block after the head (past the blank lines) may still turn into decides: a block it may
 		// still join stays out of the head too.
@@ -927,12 +1500,21 @@ function settledCount(tokens: readonly Token[], source: string): number {
 	}
 }
 
+/** A `:::` directive whose opener line has ended: later text cannot turn the line back into prose. */
+function opensDirective(token: Token | undefined): boolean {
+	return isDirective(token) && /^ {0,3}:/.test(token.raw) && token.raw.includes("\n");
+}
+
 /**
  * Whether text from `next` on can still join the block `before` it, after
  * blank lines: a same-marker item or an indented line continues a list
- * (`1. a\n\n2`, then `2.`), an indented line continues indented code.
+ * (`1. a\n\n2`, then `2.`), an indented line continues indented code, and a
+ * `:::tab` (`:::column`) opener still being written joins the group of tabs
+ * (columns) before it.
  */
 function joinsAt(before: Token, source: string, next: number): boolean {
+	if (isDirective(before) && before.implicit)
+		return !source.includes("\n", next) && /^ {0,3}(?::|$)/.test(source.slice(next));
 	if (before.type === "list")
 		return !LIST_ENDED.test(source.slice(next, next + 1)) || listMayContinueAt(source, next, before.raw);
 	if (before.type === "code" && (before as Tokens.Code).codeBlockStyle === "indented")
@@ -1127,7 +1709,13 @@ function streamingFence(
 	if (options.codeFigure && isFigureFence(fence, options.codeFigure.language)) return undefined;
 	const lang = fenceLanguage(fence);
 	// A bare fence can turn out to be an orphan close. Boxed mode retains its prior streaming look.
-	if ((!options.boxedCode && !lang) || lang === "svg" || (lang === "mermaid" && options.mermaid !== false))
+	// A diff's frame label and line classes depend on lines still to come (its `+++ ` header, a `+++ ` after `--- `).
+	if (
+		(!options.boxedCode && !lang) ||
+		lang === "svg" ||
+		isDiffLanguage(lang) ||
+		(lang === "mermaid" && options.mermaid !== false)
+	)
 		return undefined;
 	const r = createRenderer([fence], width, options, true);
 	const complete = { lines: 0, rows: 0 };
@@ -1185,8 +1773,12 @@ function streamingProseRows(tokens: readonly Token[], start: number, inner: numb
 	}
 	// A single intraword underscore (such as in an identifier) cannot open or
 	// close emphasis. Other underscores can still pair with text that arrives later.
-	if (!paragraph || /[\\`*[\]$<>|\x1b]|(?<![\p{L}\p{N}])_|_(?![\p{L}\p{N}])/u.test(paragraph.raw) ||
-		TREE_BRANCH_GLYPH.test(paragraph.raw)) return 0;
+	if (
+		!paragraph ||
+		/[\\`*[\]$<>|\x1b]|(?<![\p{L}\p{N}])_|_(?![\p{L}\p{N}])/u.test(paragraph.raw) ||
+		TREE_BRANCH_GLYPH.test(paragraph.raw)
+	)
+		return 0;
 	if (paragraph.raw.endsWith("\n")) return rows;
 	const unfinished = /\S+$/u.exec(paragraph.raw)?.[0];
 	return Math.max(0, rows - (!unfinished || visibleWidth(unfinished) > inner ? 1 : 2));
@@ -1246,9 +1838,8 @@ export function renderMarkdownFrame(source: string, width: number, given: Markdo
 	const paddingY = options.paddingY ?? 0;
 	const copy =
 		options.hyperlinks && options.codeCopyTarget && /`{3,}|~{3,}/.test(source) ? new FenceSource(source) : undefined;
-	const tables: TablePart | undefined = options.tableLayout && normalized.includes("|")
-		? { layout: options.tableLayout, index: 0 }
-		: undefined;
+	const tables: TablePart | undefined =
+		options.tableLayout && normalized.includes("|") ? { layout: options.tableLayout, index: 0 } : undefined;
 	if (!stream) {
 		const tokens = lexMarkdown(repairOrphanClosingFence(normalized));
 		const key = blockKey(width, options, linksKey(tokens));
@@ -1279,7 +1870,8 @@ export function renderMarkdownFrame(source: string, width: number, given: Markdo
 			(defined
 				? renderPriorDefinitions(tokens, 0, inner, width, options, true, copy, tables)
 				: renderPart(tokens, inner, width, options, key, true, copy, tables));
-		const ready = liveBlock?.stable ?? (options.streamProseRows ? streamingProseRows(tokens, 0, inner, rows.length) : 0);
+		const ready =
+			liveBlock?.stable ?? (options.streamProseRows ? streamingProseRows(tokens, 0, inner, rows.length) : 0);
 		const stable = ready > 0 ? paddingY + ready : 0;
 		return {
 			rows: paddingY > 0 ? padVertically(rows, width, paddingY, []) : rows,

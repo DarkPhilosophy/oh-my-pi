@@ -21,6 +21,7 @@ import {
 	findReusableCdp,
 	gracefulKillTreeOnce,
 	normalizeAppArgs,
+	ownedChromiumProfile,
 	waitForCdp,
 } from "./attach";
 import { type CmuxKind, CmuxUnavailableError } from "./cmux/rpc";
@@ -33,6 +34,7 @@ import {
 	launchHeadlessBrowser,
 	loadPuppeteer,
 	removeUserDataDir,
+	seedOwnedProfilePreferences,
 	type StealthState,
 } from "./launch";
 import { launchObscuraHost, type ObscuraHost } from "./obscura/host";
@@ -54,11 +56,11 @@ import type { WebKitKind } from "./webkit/kind";
 
 export type PuppeteerBrowserKind =
 	| {
-		kind: "headless";
-		headless: boolean;
-		/** Process-local launch flag; shared browsers use the tab-scoped CDP override instead. */
-		insecure?: boolean;
-	}
+			kind: "headless";
+			headless: boolean;
+			/** Process-local launch flag; shared browsers use the tab-scoped CDP override instead. */
+			insecure?: boolean;
+	  }
 	| { kind: "spawned"; path: string; args?: string[] }
 	| { kind: "connected"; cdpUrl: string }
 	| { kind: "obscura"; path: string }
@@ -286,7 +288,7 @@ function isConnected(handle: BrowserHandle): boolean {
 export async function acquireBrowser(kind: BrowserKind, opts: AcquireBrowserOptions): Promise<BrowserHandle> {
 	if (kind.kind === "spawned") kind = { ...kind, args: normalizeAppArgs(kind.path, kind.args, opts.cwd) };
 	const key = browserKey(kind);
-	for (; ;) {
+	for (;;) {
 		const existing = browsers.get(key);
 		if (existing) {
 			if (isConnected(existing)) return existing;
@@ -450,6 +452,8 @@ async function openSpawnedHandle(
 	} else {
 		const port = await findFreeCdpPort();
 		const launchArgs = [...buildSpawnArgs(exe, appArgs), `--remote-debugging-port=${port}`];
+		const owned = ownedChromiumProfile(exe, appArgs);
+		if (owned !== null) await seedOwnedProfilePreferences(owned);
 		const child = Bun.spawn([exe, ...launchArgs], {
 			cwd: opts.cwd,
 			stdout: "ignore",
@@ -651,10 +655,10 @@ async function openSharedHeadlessHandle(
 			browserWSEndpoint: shared.wsEndpoint,
 			defaultViewport: kind.headless
 				? {
-					width: vp.width,
-					height: vp.height,
-					deviceScaleFactor: vp.deviceScaleFactor ?? DEFAULT_VIEWPORT.deviceScaleFactor,
-				}
+						width: vp.width,
+						height: vp.height,
+						deviceScaleFactor: vp.deviceScaleFactor ?? DEFAULT_VIEWPORT.deviceScaleFactor,
+					}
 				: null,
 			protocolTimeout: BROWSER_PROTOCOL_TIMEOUT_MS,
 		});

@@ -26,6 +26,7 @@ import { darkFromColorFgBg, rawBackspaceIsCtrl, synchronizedOutputOverride } fro
 import type { InputEvent, TerminalCapabilities } from "../contract";
 import { type Clock, systemClock } from "../input/clock";
 import { GLYPH_CONFIRMATION_CODEPOINT, GLYPH_SUPPORT_QUERY, glyphRegistrations, parseGlyphReply } from "../glyphs";
+import { kittyFilesProbeable, kittyQueryFile } from "../images/kitty";
 import { InputDecoder, type InputDecoderOptions } from "../input/decoder";
 import type { TerminalReply } from "../input/replies";
 import type {
@@ -197,6 +198,8 @@ const MAC_APPEARANCE_RETRIES_MS = [25, 50, 100, 250, 500, 1000] as const;
 const MAC_APPEARANCE_RECONCILE_MS = 1100;
 
 const DA1 = "\x1b[c";
+/** Image id of the kitty file query (`a=q` keeps nothing under it). */
+const KITTY_FILE_QUERY_ID = 1;
 /** Bound a shutdown drain even on a silent terminal. After the barrier, wait out one quiet input window. */
 const DRAIN_MAX_MS = 1000;
 const DRAIN_IDLE_MS = 50;
@@ -313,7 +316,7 @@ export class ProcessTerminalInput implements TerminalInput {
 	/** A genuine local Windows Terminal: its settings give the displayed cell aspect. */
 	readonly #windowsTerminal: boolean;
 	readonly #readWindowsTerminalCell: (env: Env, platform: NodeJS.Platform) => Promise<number | null>;
-	readonly #baseline: TerminalCapabilities;
+	#baseline: TerminalCapabilities;
 	readonly #inputListeners = new Set<(event: InputEvent) => void>();
 	readonly #resizeListeners = new Set<(columns: number, rows: number) => void>();
 	readonly #capabilityListeners = new Set<(capabilities: TerminalCapabilities) => void>();
@@ -328,6 +331,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	/** The `hello` went out during this start. */
 	#helloSent = false;
 	readonly #helloReader = new TspChunkReader();
+	/** The batch carrying the `hello` settled without its reply: no TSP terminal reads this pane. */
+	#helloUnanswered = false;
 	#size: { columns: number; rows: number };
 	#sentinels: Sentinel[] = [];
 	/** Counts sent queries until the actual reply, even if its probe owner already timed out. */
@@ -373,6 +378,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	// OSC 99 capability query id while it is pending.
 	#notifyProbe: string | null = null;
 	// Graphics.
+	/** The pending kitty file query's answer. */
+	#kittyFileQuery: { ok: boolean } | null = null;
 	#sixelAdvertised = false;
 	#sixelGeometry = false;
 	#forcedImages: boolean;
@@ -508,7 +515,7 @@ export class ProcessTerminalInput implements TerminalInput {
 	}
 
 	get tspExpected(): boolean {
-		return this.#started && this.#helloSent && isTernPane(this.#env);
+		return this.#started && this.#helloSent && !this.#helloUnanswered && isTernPane(this.#env);
 	}
 
 	onHelloSettled(listener: () => void): () => void {
@@ -603,10 +610,10 @@ export class ProcessTerminalInput implements TerminalInput {
 		const finish = (): void => {
 			finished = true;
 			cancelIdle?.();
-			cancelDeadline();
+			cancelDeadline?.();
 			resolve();
 		};
-		const cancelDeadline = this.#clock.schedule(DRAIN_MAX_MS, finish);
+		let cancelDeadline: (() => void) | undefined;
 		const activity = (): void => {
 			if (!flushed || finished || pending > 0) return;
 			cancelIdle?.();
@@ -623,6 +630,9 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#quiesce();
 		if (fence) this.#port.write(DA1);
 		void flush().then(() => {
+			if (finished) return;
+			// The driver bounds the flush. Only now can the last DA1 have reached the terminal.
+			cancelDeadline = this.#clock.schedule(DRAIN_MAX_MS, finish);
 			flushed = true;
 			activity();
 		}, reject);
@@ -824,6 +834,27 @@ export class ProcessTerminalInput implements TerminalInput {
 		void request.promise.then(cancel);
 		this.#port.write(query);
 		return request.promise;
+	}
+
+	/**
+	 * Ask whether the terminal loads kitty images from our files (`t=f`), naming `path` (a PNG):
+	 * true when it answers OK ahead of the query's DA1 sentinel. Unanswered (a terminal that ignores
+	 * the query answers DA1 alone), refused, or not asked (see `kittyFilesProbeable`; nothing is
+	 * written then): false. Bounded by the startup probe wait.
+	 */
+	queryKittyFile(path: string): Promise<boolean> {
+		const query = kittyQueryFile(path, KITTY_FILE_QUERY_ID);
+		const probeable = kittyFilesProbeable(this.#env, { images: this.#capabilities.images, ssh: this.#identity.ssh });
+		if (!this.#started || !probeable || query === null || this.#kittyFileQuery) return Promise.resolve(false);
+		const answer = { ok: false };
+		this.#kittyFileQuery = answer;
+		const { promise: timeout, resolve } = Promise.withResolvers<void>();
+		const cancel = this.#schedule(this.#probeTimeoutMs, resolve);
+		return Promise.race([this.#probe(query, () => {}), timeout]).then(() => {
+			cancel();
+			if (this.#kittyFileQuery === answer) this.#kittyFileQuery = null;
+			return answer.ok;
+		});
 	}
 
 	passthrough(sequence: string): string {
@@ -1182,6 +1213,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		if (!this.#capabilities.tsp) {
 			this.#helloSent = false;
 			this.#helloReader.clear();
+			this.#onHelloUnanswered();
 		}
 		this.#helloSettled();
 	}
@@ -1194,6 +1226,27 @@ export class ProcessTerminalInput implements TerminalInput {
 		const pollable = this.#platform === "win32" && Boolean(this.#env.WT_SESSION);
 		if (pollable && !this.#colorSchemeReports) this.#pollAppearance();
 		if (this.#emojiProbeNeeded()) this.#probeEmojiWidth();
+	}
+
+	/**
+	 * No Tern reads this pane: a `TERM_PROGRAM=tern` here was inherited by an
+	 * emulator launched from a Tern shell (an editor's xterm.js terminal), which
+	 * must not get Tern's profile (Kitty Unicode placeholders, OSC 99). Identify
+	 * it without that name; what the probes reported stands.
+	 */
+	#onHelloUnanswered(): void {
+		this.#helloUnanswered = true;
+		if (this.#identity.id !== "tern") return;
+		const detected = detectTerminal(this.#env, {
+			platform: this.#platform,
+			conpty: this.#conpty,
+			tmux: this.#tmux,
+			inheritedProgram: true,
+		});
+		this.#identity = { ...detected.identity, version: this.#identity.version };
+		this.#baseline = detected.capabilities;
+		const { truecolor, colors, hyperlinks, textSizing, images, styledUnderlines } = detected.capabilities;
+		this.#update({ truecolor, colors, hyperlinks, textSizing, images, styledUnderlines });
 	}
 
 	/** Whether to measure the U+FE0F advance: an unknown profile that 2027 did not settle, still in startup. */
@@ -1565,6 +1618,9 @@ export class ProcessTerminalInput implements TerminalInput {
 				if (!anchor) this.#settleCursor(position);
 				return;
 			}
+			case "kittyGraphics":
+				if (this.#kittyFileQuery && reply.id === KITTY_FILE_QUERY_ID) this.#kittyFileQuery.ok = reply.ok;
+				return;
 			case "da2":
 			case "dsr":
 				return;

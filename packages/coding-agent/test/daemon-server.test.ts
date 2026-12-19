@@ -25,6 +25,7 @@ import type {
 import * as sdk from "../src/sdk";
 import type { AgentSessionEventListener } from "../src/session/agent-session";
 import { RemoteSessionHandle } from "../src/session/session-handle";
+import { NO_SESSION_FEATURES } from "../src/modes/rpc/session-features";
 
 async function flushMicrotasks(): Promise<void> {
 	for (let i = 0; i < 6; i++) await Promise.resolve();
@@ -117,6 +118,10 @@ function fakeFactory(protectedJobCount = 0) {
 					isSettled: true,
 					goal: null,
 					todoPhases: [],
+
+					continueShortcuts: [],
+
+					...NO_SESSION_FEATURES,
 				},
 				cwd,
 				entries: [],
@@ -1723,6 +1728,10 @@ describe("daemon server and registry", () => {
 								isSettled: true,
 								goal: null,
 								todoPhases: [],
+
+								continueShortcuts: [],
+
+								...NO_SESSION_FEATURES,
 							},
 							cwd,
 							entries: [],
@@ -1860,6 +1869,8 @@ describe("daemon server and registry", () => {
 				hasPendingAsyncWork: false,
 				isSettled: true,
 				todoPhases: current.todoPhases,
+				continueShortcuts: [],
+				...NO_SESSION_FEATURES,
 			});
 			return {
 				sessionId: id,

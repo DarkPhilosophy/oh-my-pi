@@ -9,6 +9,7 @@
 import { DaemonServer } from "../../src/session-daemon/server";
 import type { DaemonSessionRuntime, DaemonSessionSnapshot } from "../../src/session-daemon/session-runtime";
 import type { AgentSessionEventListener } from "../../src/session/agent-session";
+import { NO_SESSION_FEATURES } from "../../src/modes/rpc/session-features";
 
 const [runtimeDir, token] = Bun.argv.slice(2);
 if (!runtimeDir || !token) {
@@ -66,6 +67,10 @@ const runtimeFactory = async ({
 				isSettled: true,
 				goal: null,
 				todoPhases: [],
+
+				continueShortcuts: [],
+
+				...NO_SESSION_FEATURES,
 			},
 			cwd,
 			entries: [],

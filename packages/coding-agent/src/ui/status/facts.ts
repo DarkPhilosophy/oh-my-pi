@@ -13,6 +13,7 @@ import type { PromptCacheStatus, SessionTreePosition } from "../../modes/view-mo
 import type { AdvisorStatusOverviewEntry } from "../../session/session-advisors";
 import type { AiuTotals } from "../../session/aiu-billing";
 import type { SessionSpend } from "../../session/session-entries";
+import type { ComposerDraftMode, ComposerPendingCompaction } from "../composer/composer";
 
 export type { StatusLineSettings };
 
@@ -28,7 +29,7 @@ export interface StatusModel {
 	readonly id: string;
 	/** Display name (`Claude Opus`); the id stands in when absent. */
 	readonly name?: string;
-	/** Provider id, shown before the model under `segmentOptions.model.showProvider`. */
+	/** Canonical provider ID; the renderer formats it according to the display mode. */
 	readonly provider?: string;
 	/** The model accepts a thinking level. */
 	readonly thinking: boolean;
@@ -141,6 +142,13 @@ export interface StatusFacts {
 	readonly autoCompact: boolean;
 	/** Where auto-compaction fires and where its background summary starts (percent of the window). */
 	readonly compaction?: { readonly thresholdPercent: number; readonly speculationPercent: number | null };
+	/**
+	 * Compaction queued for the next send (the composer's): the context line marks its target and
+	 * the share it cuts, natively the meter, in the terminal the gauge or the context segment.
+	 */
+	readonly pendingCompaction?: ComposerPendingCompaction;
+	/** The draft's mode (the composer's): the terminal bar shows it in the brand's place. */
+	readonly draft?: ComposerDraftMode;
 	/** Background speculative compaction. */
 	readonly speculation?: "idle" | "running" | "armed";
 	/** Working directory; `home` shortens it to `~`. */
@@ -170,6 +178,7 @@ export interface StatusFacts {
 		readonly showBudget?: boolean;
 	};
 	readonly vibe?: boolean;
+	readonly precise?: boolean;
 	readonly loop?: {
 		readonly state: "waiting" | "running" | "paused";
 		readonly limit?: LoopLimitRuntime;

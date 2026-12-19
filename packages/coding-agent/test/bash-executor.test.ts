@@ -15,8 +15,15 @@ import {
 } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import * as direnvModule from "@oh-my-pi/pi-coding-agent/exec/direnv";
 import { cfgBashDirenvLoadTimeoutMs, cfgShellPath } from "@oh-my-pi/pi-coding-agent/exec/settings";
+import {
+	cfgToolsArtifactHeadBytes,
+	cfgToolsArtifactSpillThreshold,
+	cfgToolsArtifactTailBytes,
+	cfgToolsArtifactTailLines,
+} from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { evaluateLoopCondition } from "@oh-my-pi/pi-coding-agent/modes/loop-condition";
 import {
+	attachedShellVisualization,
 	defaultShellVizPreferences,
 	persistedShellTrace,
 	readShellPresentation,
@@ -28,7 +35,7 @@ import { encodeTerminalImage } from "@oh-my-pi/pi-coding-agent/utils/terminal-gr
 import type { Shell, ShellRunResult } from "@oh-my-pi/pi-natives";
 import * as piNatives from "@oh-my-pi/pi-natives";
 import { $which, removeSyncWithRetries } from "@oh-my-pi/pi-utils";
-import { isShellTrace } from "@oh-my-pi/pi-wire";
+import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
 
 // Schema default for `tools.artifactHeadBytes` (20 KB) used by the output sink.
 const ARTIFACT_HEAD_BYTES_DEFAULT = 20 * 1024;
@@ -65,7 +72,7 @@ function killPid(pid: number | undefined): void {
 	if (pid === undefined) return;
 	try {
 		process.kill(pid, "SIGKILL");
-	} catch { }
+	} catch {}
 }
 
 async function waitForPid(file: string): Promise<number> {
@@ -168,8 +175,60 @@ describe("executeBash", () => {
 		if (fs.existsSync(tempDir)) removeSyncWithRetries(tempDir);
 	});
 
+	it("does not resend a snapshot newer than the polled revision", async () => {
+		const started = path.join(tempDir, "started");
+		const release = path.join(tempDir, "release");
+		const nativeVersion = piNatives.RunTrace.prototype.version;
+		let probes = 0;
+		vi.spyOn(piNatives.RunTrace.prototype, "version").mockImplementation(function (this: piNatives.RunTrace) {
+			const seq = nativeVersion.call(this);
+			if (fs.existsSync(started)) {
+				// Simulate a native event landing after the first revision probe.
+				if (++probes === 1) return seq - 1;
+				if (probes === 2) queueMicrotask(() => fs.writeFileSync(release, ""));
+			}
+			return seq;
+		});
+		const frames: ShellTrace[] = [];
+		const result = await run(`/bin/sh -c ${shellQuote(awaitRelease(release, started))}`, {
+			onTrace: trace => frames.push(trace),
+		});
+		expect(result.exitCode).toBe(0);
+		expect(frames.some(frame => frame.status === undefined)).toBe(true);
+		expect(new Set(frames.map(frame => frame.seq)).size).toBe(frames.length);
+		expect(frames.at(-1)).toBe(result.trace);
+		expect(result.trace?.status).toBe(0);
+	});
+
+	it("keeps live replay frames exact and independent across coalesced output and journal eviction", async () => {
+		const releases = ["one", "two", "three"].map(name => path.join(tempDir, name));
+		const first = `printf first; ${awaitRelease(releases[0]!)}; printf second; ${awaitRelease(releases[1]!)}`;
+		const next = `printf third; ${awaitRelease(releases[2]!)}`;
+		const frames: { trace: ShellTrace; full: string | undefined }[] = [];
+		const result = await run(
+			`for i in $(seq 1 3400); do echo "$i"; done; /bin/sh -c ${shellQuote(first)}; /bin/sh -c ${shellQuote(next)}`,
+			{
+				minimize: false,
+				onTrace: trace => {
+					const tail = trace.history?.at(-1);
+					if (tail?.kind !== "Output" || tail.text !== ["first", "firstsecond", "third"][frames.length]) return;
+					// The shell is blocked on this release, so the full model is at the same revision.
+					const full = attachedShellVisualization(trace)?.snapshot();
+					fs.writeFileSync(releases[frames.length]!, "");
+					frames.push({ trace, full });
+				},
+			},
+		);
+		expect(result.exitCode).toBe(0);
+		expect(result.trace?.historyTruncated).toBe(true);
+		expect(frames).toHaveLength(3);
+		for (const { trace, full } of frames) {
+			expect(JSON.parse(JSON.stringify(trace))).toEqual(JSON.parse(full!));
+		}
+	});
+
 	it("keeps tracing and restores a run whose values are not UTF-8", async () => {
-		const result = await run("v=$(printf '\\377'); : \"$v\"; echo done", { onTrace: () => { } });
+		const result = await run("v=$(printf '\\377'); : \"$v\"; echo done", { onTrace: () => {} });
 		expect(result.output.trim()).toBe("done");
 		expect(result.trace?.status).toBe(0);
 		const history = result.trace?.history ?? [];
@@ -189,6 +248,10 @@ describe("executeBash", () => {
 	it.each([
 		["argv", 'v=$(cat token.txt); printf %s "$v" | wc -c'],
 		["a here-string redirect target", 'v=$(cat token.txt); wc -c <<< "$v"'],
+		[
+			"an external command's argv",
+			`v=$(cat token.txt); ${shellQuote(process.execPath)} -e 'process.stdout.write(process.argv.at(-1))' "$v" | wc -c`,
+		],
 	])("persists a trace without the values the run expanded into %s, still restorable", async (_, command) => {
 		const token = "sk-test-0123456789abcdef";
 		fs.writeFileSync(path.join(tempDir, "token.txt"), token);
@@ -320,6 +383,30 @@ describe("executeBash", () => {
 		expect(result.output).not.toContain("\x1bP");
 	});
 
+	it("keeps binary output that contains graphics introducers as text, without phantom images", async () => {
+		// A binary dump (e.g. a PNG written to stdout) contains `ESC P … q` and `ESC _ G`
+		// with non-ASCII bytes before the next ST; the Sixel decoder turned such bodies into images.
+		const binPath = path.join(tempDir, "dump.bin");
+		const ascii = (text: string) => [...text].map(char => char.charCodeAt(0));
+		await Bun.write(
+			binPath,
+			new Uint8Array([
+				...ascii("before\x1bP1q"),
+				0xff,
+				0xfe,
+				...ascii("~~~~~~\x1b\\middle\x1b_Ga=T,f=100;"),
+				0x80,
+				...ascii("AAAA\x1b\\after"),
+			]),
+		);
+		const result = await run(`cat ${shellQuote(binPath)}`);
+		expect(result.images).toBeUndefined();
+		expect(savedImagePaths(result.output)).toEqual([]);
+		expect(result.output).toContain("before");
+		expect(result.output).toContain("middle");
+		expect(result.output).toContain("after");
+	});
+
 	it("keeps images emitted before a timeout", async () => {
 		const frame = await encodeTerminalImage(IMAGE);
 		// The deadline must land after the image is out, even when a loaded runner is slow to start the shell.
@@ -392,16 +479,19 @@ describe("executeBash", () => {
 		expect(result.workingDir).toBe(linkDir);
 	});
 
-	it.skipIf(!unix || !$which("git"))("makes Git prefer the noninteractive sequence editor to repo config", async () => {
-		const result = await run("git init -q -b main --template=");
-		expect(result.exitCode).toBe(0);
-		const config = path.join(tempDir, ".git", "config");
-		await Bun.write(config, `${await Bun.file(config).text()}\n[sequence]\n\teditor = false\n`);
+	it.skipIf(!unix || !$which("git"))(
+		"makes Git prefer the noninteractive sequence editor to repo config",
+		async () => {
+			const result = await run("git init -q -b main --template=");
+			expect(result.exitCode).toBe(0);
+			const config = path.join(tempDir, ".git", "config");
+			await Bun.write(config, `${await Bun.file(config).text()}\n[sequence]\n\teditor = false\n`);
 
-		// Git uses this resolved editor for an interactive rebase. No history rewrite is needed.
-		const editor = await run("git var GIT_SEQUENCE_EDITOR");
-		expect(editor).toMatchObject({ exitCode: 0, output: "true\n" });
-	});
+			// Git uses this resolved editor for an interactive rebase. No history rewrite is needed.
+			const editor = await run("git var GIT_SEQUENCE_EDITOR");
+			expect(editor).toMatchObject({ exitCode: 0, output: "true\n" });
+		},
+	);
 
 	itUnix(
 		"runs non-bash shellPath commands through the configured shell, keeping cd shortcuts in-process",
@@ -535,7 +625,7 @@ describe("executeBash", () => {
 					timeout: 15000,
 					sessionKey: "zsh-query",
 					useUserShell: true,
-					pty: { cols: 80, rows: 24, onChunk: () => { } },
+					pty: { cols: 80, rows: 24, onChunk: () => {} },
 				},
 			);
 			expect(result.cancelled).toBe(false);
@@ -564,11 +654,11 @@ describe("executeBash", () => {
 		const originalRun = piNatives.Shell.prototype.run;
 		let runCalls = 0;
 		const dispatched = Promise.withResolvers<void>();
-		vi.spyOn(piNatives.Shell.prototype, "run").mockImplementation(function(this: Shell, options, onChunk) {
+		vi.spyOn(piNatives.Shell.prototype, "run").mockImplementation(function (this: Shell, options, onChunk) {
 			if (++runCalls > 1) return originalRun.call(this, options, onChunk);
 			onChunk?.(null, "started\n");
 			dispatched.resolve();
-			return new Promise(() => { });
+			return new Promise(() => {});
 		});
 		const abortSpy = vi.spyOn(piNatives.Shell.prototype, "abort").mockResolvedValue();
 		const controller = new AbortController();
@@ -850,6 +940,24 @@ describe("executeBash", () => {
 		},
 		15_000,
 	);
+
+	itUnix("bounds spilled output to the configured inline windows (#23172)", async () => {
+		cfgToolsArtifactSpillThreshold.set(Settings.instance, 12);
+		cfgToolsArtifactHeadBytes.set(Settings.instance, 4);
+		cfgToolsArtifactTailBytes.set(Settings.instance, 6);
+		cfgToolsArtifactTailLines.set(Settings.instance, 50);
+		const result = await run(`seq 1 3000 | awk '{print "line " $1 " xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}'`, {
+			timeout: 10_000,
+		});
+		// The 4 KiB head and 6 KiB tail are each held to 50 lines, around the elision marker.
+		const lines = result.output.trimEnd().split("\n");
+		expect(lines).toHaveLength(101);
+		expect(lines[0]).toStartWith("line 1 ");
+		expect(lines[49]).toStartWith("line 50 ");
+		expect(lines[50]).toContain("elided");
+		expect(lines[51]).toStartWith("line 2951 ");
+		expect(lines[100]).toStartWith("line 3000 ");
+	});
 
 	it.skipIf(!unix || !fs.existsSync(snapshotBash))(
 		"sources snapshot env vars and compound aliases across session commands (#3234)",

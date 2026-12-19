@@ -1,5 +1,5 @@
 import { errorMessage } from "@oh-my-pi/pi-utils";
-import type { TodoItem, TodoPhase } from "../../tools/details/todo";
+import type { TodoItem, TodoPhase, TodoStatus } from "../../tools/details/todo";
 import {
 	applyOpsToPhases,
 	getLatestTodoPhasesFromEntries,
@@ -159,7 +159,9 @@ async function handleTodoStartCommand(restArgs: string, runtime: SlashCommandRun
 	const current = currentPhases(runtime);
 	const hit = findTaskFuzzy(current, tokenize(restArgs).join(" ") || restArgs);
 	if (!hit) return usage(`No task matched "${restArgs}". Use /todo to list current tasks.`, runtime);
-	runtime.session.commitTodoPhases(applyOpsToPhases(current, [{ op: "start", task: hit.task.content }]).phases);
+	const { phases, errors } = applyOpsToPhases(current, [{ op: "start", task: hit.task.content }]);
+	if (errors.length > 0) return usage(errors.join("; "), runtime);
+	runtime.session.commitTodoPhases(phases);
 	await runtime.output(`Started: ${hit.task.content}`);
 }
 
@@ -185,29 +187,32 @@ async function handleTodoMutationCommand(
 	const current = currentPhases(runtime);
 	const labels = MUTATION_LABELS[verb];
 	const target = restArgs.trim();
-	const commit = async (phases: TodoPhase[], message: string): Promise<undefined> => {
+	const commit = async (
+		{ phases, errors }: { phases: TodoPhase[]; errors: string[] },
+		message: string,
+	): Promise<SlashCommandResult> => {
+		if (errors.length > 0) return usage(errors.join("; "), runtime);
 		runtime.session.commitTodoPhases(phases);
 		await runtime.output(message);
 	};
 	if (!target || isAllTodoTarget(target)) {
-		if (verb === "rm") return commit([], labels.all);
+		if (verb === "rm") return commit({ phases: [], errors: [] }, labels.all);
 		// Model calls must name concrete tasks. The slash command's explicit
 		// bulk action addresses every row, even across repeated phase names.
-		const status = verb === "done" ? "completed" : "abandoned";
-		return commit(
-			current.map(phase => ({ ...phase, tasks: phase.tasks.map(task => ({ ...task, status })) })),
-			labels.all,
-		);
+		const status: TodoStatus = verb === "done" ? "completed" : "abandoned";
+		const phases = current.map(phase => ({ ...phase, tasks: phase.tasks.map(task => ({ ...task, status })) }));
+		return commit({ phases, errors: [] }, labels.all);
 	}
 	const taskHit = findTaskFuzzy(current, target);
 	if (taskHit) {
-		const { phases } = applyOpsToPhases(current, [{ op: verb, task: taskHit.task.content }]);
-		return commit(phases, `${labels.task}: ${taskHit.task.content}`);
+		return commit(
+			applyOpsToPhases(current, [{ op: verb, task: taskHit.task.content }]),
+			`${labels.task}: ${taskHit.task.content}`,
+		);
 	}
 	const phaseHit = findPhaseFuzzy(current, target);
 	if (phaseHit) {
-		const { phases } = applyOpsToPhases(current, [{ op: verb, phase: phaseHit.name }]);
-		return commit(phases, labels.phase(phaseHit.name));
+		return commit(applyOpsToPhases(current, [{ op: verb, phase: phaseHit.name }]), labels.phase(phaseHit.name));
 	}
 	return usage(`No task or phase matched "${target}".`, runtime);
 }

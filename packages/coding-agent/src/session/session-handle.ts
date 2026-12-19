@@ -26,6 +26,7 @@ import type {
 	RpcHostUriSchemeDefinition,
 	RpcSessionState,
 } from "../modes/rpc/rpc-types";
+import { NO_SESSION_FEATURES, sessionFeatures } from "../modes/rpc/session-features";
 import { cfgContinueShortcuts } from "../modes/settings";
 import { buildAvailableSlashCommands, getClientOwnedBuiltinSlashCommands } from "../slash-commands/available-commands";
 import type { TodoPhase } from "../tools/details/todo";
@@ -37,16 +38,16 @@ export type DaemonTerminalEvent =
 	| { type: "terminal_output"; data: string }
 	| { type: "terminal_cwd"; cwd: string }
 	| {
-		type: "terminal_closed";
-		reason: "detach" | "exit" | "error";
-		error?: string;
-		// Persisted session identity at close time. The client's cached state
-		// can predate the transcript's materialization (state frames are only
-		// emitted at attach and on rare state-carrying events), so the resume
-		// hint must read the identity from here instead of stale cached state.
-		sessionId?: string;
-		sessionFile?: string;
-	};
+			type: "terminal_closed";
+			reason: "detach" | "exit" | "error";
+			error?: string;
+			// Persisted session identity at close time. The client's cached state
+			// can predate the transcript's materialization (state frames are only
+			// emitted at attach and on rare state-carrying events), so the resume
+			// hint must read the identity from here instead of stale cached state.
+			sessionId?: string;
+			sessionFile?: string;
+	  };
 export type SessionHandleEvent = AgentSessionEvent | DaemonTerminalEvent;
 export interface SessionHandleSnapshot {
 	readonly state: RpcSessionState;
@@ -59,8 +60,8 @@ export type SessionHandleConnectionState = "connecting" | "connected" | "reconne
 
 export type SessionHandleCommand = RpcCommand extends infer C
 	? C extends { id?: string }
-	? Omit<C, "id">
-	: never
+		? Omit<C, "id">
+		: never
 	: never;
 type ExtensionUIListener = (request: RpcExtensionUIRequest) => void;
 type HostToolListener = (request: RpcHostToolCallRequest | RpcHostToolCancelRequest) => void;
@@ -178,6 +179,7 @@ function defaultState(sessionId: string): RpcSessionState {
 		hasPendingAsyncWork: false,
 		isSettled: true,
 		todoPhases: [],
+		...NO_SESSION_FEATURES,
 	};
 }
 
@@ -200,6 +202,7 @@ function stateFromLocal(session: AgentSession): RpcSessionState {
 		sessionId: session.sessionId,
 		sessionName: session.sessionName,
 		autoCompactionEnabled: session.autoCompactionEnabled,
+		...sessionFeatures(session),
 		slowModeSupported: session.isSlowModeSupported(),
 		slowModeEnabled: session.isSlowModeEnabled(),
 		messageCount: session.state.messages.length,

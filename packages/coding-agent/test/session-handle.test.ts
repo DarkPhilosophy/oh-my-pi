@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { DaemonClient } from "../src/session-daemon/client";
 import type { DaemonEvent, DaemonSnapshotFrame } from "../src/session-daemon/protocol";
-import type { DaemonConnectionSnapshot } from "@oh-my-pi/pi-tui/chrome/daemon-status";
+import type { DaemonConnectionSnapshot } from "../src/session-daemon/status";
+import { Settings } from "../src/config/settings";
 import type { AgentSession } from "../src/session/agent-session";
 import type { SessionEntry } from "../src/session/session-entries";
 import { LocalSessionHandle, RemoteSessionHandle } from "../src/session/session-handle";
@@ -640,6 +641,7 @@ describe("LocalSessionHandle", () => {
 			wakeSources: undefined,
 			isRunActive: false,
 			model,
+			settings: Settings.isolated({}),
 			thinkingLevel: "medium",
 			getGoalModeState: () => null,
 			isSlowModeSupported: () => false,

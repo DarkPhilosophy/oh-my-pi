@@ -133,7 +133,6 @@ describe("layout", () => {
 		]);
 		expect(rows.every(row => visibleWidth(row) === 30)).toBe(true);
 	});
-
 });
 
 describe("tree guides in prose", () => {
@@ -215,7 +214,6 @@ describe("lists", () => {
 		expect(plain("| a | b | c |\n|---|---|---|\n| 1 | 2 | 3 |", 9)[0]).toBe("| a | b |");
 		expect(plain("| A |\n| --- |\n| x<hr>y |", 20)).toContain("│ y │");
 	});
-
 });
 
 describe("code fences", () => {
@@ -258,6 +256,14 @@ describe("styles", () => {
 	it("highlights known code languages and leaves unknown ones plain", () => {
 		expect(cells("```ts\nconst a = 1;\n```")[1]![2]!.fg).not.toBe("");
 		expect(cells("```madeup\nconst a = 1;\n```")[1]![2]!.fg).toBe("");
+	});
+
+	it("draws a commit chip in link color and other code spans in code color", () => {
+		const row = cells("[l](https://x) `f474651040` `abcdefg`", 60)[0]!;
+		const link = row[0]!.fg;
+		// `l (https://x) ` is 14 cells; the chip's glyph and no-break space come before the hash.
+		expect([row[16]!.fg, row[27]!.fg]).toEqual([link, cells("`abcdefg`")[0]![0]!.fg]);
+		expect(link).not.toBe(row[27]!.fg);
 	});
 
 	it("strikes GFM `~~` spans, paints hex swatches, marks and the prose style", () => {

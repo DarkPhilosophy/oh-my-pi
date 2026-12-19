@@ -24,6 +24,7 @@ import { DaemonServer } from "../src/session-daemon/server";
 import type { DaemonSessionRuntime, DaemonSessionSnapshot } from "../src/session-daemon/session-runtime";
 import type { AgentSessionEventListener } from "../src/session/agent-session";
 import { RemoteSessionHandle } from "../src/session/session-handle";
+import { NO_SESSION_FEATURES } from "../src/modes/rpc/session-features";
 
 // Generous ceilings that only trip on real starvation: the live incident
 // class is seconds-per-heartbeat, not milliseconds.
@@ -97,6 +98,10 @@ async function startHarness(): Promise<Harness> {
 					isSettled: true,
 					goal: null,
 					todoPhases: [],
+
+					continueShortcuts: [],
+
+					...NO_SESSION_FEATURES,
 				},
 				cwd: sessionCwd,
 				entries: [],

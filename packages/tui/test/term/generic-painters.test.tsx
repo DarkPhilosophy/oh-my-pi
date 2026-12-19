@@ -139,7 +139,7 @@ test("json limits: deeper wide containers preview, multi-line strings continue u
 		"  • ok: true",
 	]);
 	const cut = jsonRows(theme, { code: "1\n2\n3\n4", ok: true }, { rows: 3 });
-	expect(cut.rows.map(stripEscapes)).toEqual(['└ • code: "1', "           2", '           …(2 more lines)']);
+	expect(cut.rows.map(stripEscapes)).toEqual(['└ • code: "1', "           2", "           …(2 more lines)"]);
 	expect(cut.cut).toBe(true);
 });
 
@@ -163,8 +163,20 @@ test("centers a sanitized, cell-bounded caption in the frame and leaves the bott
 
 test("reduced motion holds the first spinner frame at a nonzero cadence", () => {
 	const env = staticEnvironment(theme, { now: DEFAULT_SPINNER_INTERVAL_MS * 3, reduceMotion: true });
-	const rows = renderBlock(<spinner /> as UiNode, 10, { env }).rows.map(stripEscapes);
+	const rows = renderBlock((<spinner />) as UiNode, 10, { env }).rows.map(stripEscapes);
 	expect(rows).toEqual([theme.symbols.spinnerFrames[0]!]);
+});
+
+test("code drops the source's own escape sequences: a file cannot write the clipboard or move the cursor", () => {
+	const raw = renderBlock(
+		(<code text={"a\x1b]52;c;ZXZpbA==\x07b\n\x1b[2Jc\x1b]8;;https://x.test\x07d"} />) as UiNode,
+		20,
+		{
+			env: staticEnvironment(theme, { now: 0 }),
+		},
+	).rows;
+	expect(raw.join("\n")).not.toMatch(/\]52;|\[2J|\]8;/);
+	expect(raw.map(row => stripEscapes(row).trimEnd())).toEqual(["ab", "cd"]);
 });
 
 test("elapsed counts on from the age it first painted", () => {
