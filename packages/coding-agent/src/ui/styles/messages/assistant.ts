@@ -75,7 +75,6 @@ interface ProseTerm {
 }
 
 interface SectionTerm {
-	hidden?: boolean;
 	spaceAfter?: boolean;
 }
 
@@ -346,7 +345,6 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 			rendered ||= frame.rows.length > 0;
 		} else if (child.kind === "section" && role.startsWith("omp.thinking")) {
 			const term = termOf<SectionTerm>(child);
-			if (term.hidden) continue;
 			const body = child.children().find(c => c.kind === "md");
 			if (body) {
 				const frame = markdownRows(body, cx, true);

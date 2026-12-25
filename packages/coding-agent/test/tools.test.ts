@@ -48,7 +48,7 @@ const PNG_1X1 = Buffer.from(
 function reportStat(filePath: string, stat: () => fs.Stats): void {
 	const prototype: Bun.BunFile = Object.getPrototypeOf(Bun.file(filePath));
 	const realStat = prototype.stat;
-	vi.spyOn(prototype, "stat").mockImplementation(function(this: Bun.BunFile) {
+	vi.spyOn(prototype, "stat").mockImplementation(function (this: Bun.BunFile) {
 		return this.name === filePath ? Promise.resolve(stat()) : realStat.call(this);
 	});
 }
@@ -200,7 +200,7 @@ function createTestToolContext(toolNames: string[]): AgentToolContext {
 		model: undefined,
 		isIdle: () => true,
 		hasQueuedMessages: () => false,
-		abort: () => { },
+		abort: () => {},
 		toolNames,
 	} as AgentToolContext;
 }
@@ -947,7 +947,7 @@ describe("Coding Agent Tools", () => {
 		});
 
 		/** Reads `alpha.txt` from a fresh zip, rewrites it in place as a same-size `bravo.txt`, and expects the change seen. */
-		async function expectSameSizeRewriteSeen(archivePath: string, afterRewrite: () => void = () => { }) {
+		async function expectSameSizeRewriteSeen(archivePath: string, afterRewrite: () => void = () => {}) {
 			expect(await read(archivePath)).toContain("alpha.txt");
 			await writeArchive(archivePath, "zip", [["bravo.txt", "other\n"]]);
 			afterRewrite();
@@ -1308,7 +1308,10 @@ describe("Coding Agent Tools", () => {
 		it.each([false, true])("forwards simple grep with an explicit cd wrapper: %s", async withCd => {
 			const name = withCd ? "nested/cd-forward.txt" : "simple-forward.txt";
 			await Bun.write(path.join(testDir, name), "keep this line\nneedle result\n");
-			const settings = Settings.isolated({ "bashInterceptor.enabled": true, "bashInterceptor.forwardSimpleCommands": true });
+			const settings = Settings.isolated({
+				"bashInterceptor.enabled": true,
+				"bashInterceptor.forwardSimpleCommands": true,
+			});
 			const grep = new GrepTool(createTestToolSession(testDir, settings));
 			const forwardingSession = createTestToolSession(testDir, settings, {
 				getToolByName: tool => (tool === "grep" ? (grep as AgentTool) : undefined),
@@ -1516,6 +1519,17 @@ describe("Coding Agent Tools", () => {
 			expect(result.details?.timeoutDisabled).toBeUndefined();
 			expect(result.details?.timeoutSeconds).toBe(7);
 			expect(getTextOutput(result)).toContain("[timeout clamped: 0s → 7s]");
+		});
+
+		// #24003: every call without `timeout` claimed the caller had requested the 300s default.
+		it("reports no clamp when the default timeout is capped by tools.maxTimeout", async () => {
+			const cappedBash = toolWith(BashTool, { "tools.maxTimeout": 7 });
+			const result = await cappedBash.execute("bash", { command: "echo ok" });
+
+			expect(getTextOutput(result)).toContain("ok");
+			expect(getTextOutput(result)).not.toContain("timeout clamped");
+			expect(result.details?.timeoutSeconds).toBe(7);
+			expect(result.details?.requestedTimeoutSeconds).toBeUndefined();
 		});
 
 		// #21328: the schema names the configured ceiling so the model can request an attainable timeout.

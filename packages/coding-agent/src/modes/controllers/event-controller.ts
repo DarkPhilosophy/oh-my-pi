@@ -17,6 +17,7 @@ import { compactionLabel } from "../../session/compaction/labels";
 import { completedCompactionMethod, getCompactionPresentation } from "../../session/compaction/presentation";
 import { journalCompletion } from "../../session/model-usage-journal";
 import type { RequestTrace } from "../../session/request-trace";
+import { describeFallbackApplied } from "../../session/retry-fallback-reason";
 import type { WakeSources } from "../../session/agent-session-events";
 import {
 	type CustomMessage,
@@ -73,7 +74,7 @@ import { SpeechEnhancer } from "../../tts/speech-enhancer";
 import { vocalizer } from "../../tts/vocalizer";
 import type { TranscriptBlock } from "../../ui/shell";
 import { toolEditMode } from "../../ui/tools/edit";
-import { PREVIEW_LIMITS, previewLine, TRUNCATE_LENGTHS } from "../../utils/render-utils";
+import { previewLine, TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import type { RunFlowStatus } from "../../utils/run-status";
 import { reportProgramResume } from "../../utils/program-resume";
 import {
@@ -680,6 +681,8 @@ export class EventController {
 			ttsr_triggered: e => this.#handleTtsrTriggered(e),
 			todo_reminder: e => this.#handleTodoReminder(e),
 			todo_auto_clear: e => this.#handleTodoAutoClear(e),
+			// The panel refreshes itself: from `todo` and `eval` tool results, and directly on `/todo`.
+			todo_updated: async () => {},
 			irc_message: e => this.#handleIrcMessage(e),
 			notice: e => this.#handleNotice(e),
 			model_changed: async () => {
@@ -798,9 +801,9 @@ export class EventController {
 		if (tool?.group) this.#settleClosedReadGroup(tool);
 	}
 
-	/** A rebuild may replace settled read groups while preserving groups with in-flight reads. */
-	reconcileReadGroupAfterRebuild(): void {
-		if (this.#lastReadGroup && !this.ctx.shell.transcript.blocks().includes(this.#lastReadGroup.block)) {
+	/** A rebuild replays settled read groups closed; only a group among its `live` blocks takes further reads. */
+	reconcileReadGroupAfterRebuild(live: ReadonlySet<TranscriptBlock>): void {
+		if (this.#lastReadGroup && !live.has(this.#lastReadGroup.block)) {
 			this.#resetReadGroup();
 		}
 	}
@@ -1971,7 +1974,7 @@ export class EventController {
 		this.#orphanedToolCompletions.clear();
 		this.#postToolAssistantComponents.clear();
 		// A new loop must not inherit a tool intent or a wait label.
-		if (this.#workingIntentCallId !== undefined || this.#waitPhase !== undefined) this.ctx.setWorkingMessage();
+		if (this.#workingIntent !== undefined || this.#waitPhase !== undefined) this.ctx.setWorkingMessage();
 		this.#waitPhase = undefined;
 		this.#resetToolIntents();
 		this.#readToolCallArgs.clear();
@@ -2031,7 +2034,11 @@ export class EventController {
 			) {
 				// The optimistic `/skill:` row painted at submit time (issue #8895):
 				// swap it for the canonical message instead of appending a duplicate.
+				// The swap can append the card below the reply view mounted when the
+				// request went out, so keep that view below it (#22861).
 				this.ctx.reconcileOptimisticSkillMessage(event.message);
+				this.#closeOpenWait();
+				this.#repositionPendingReply();
 			} else if (taskJobToast) {
 				// Native: the task call's `agent` nodes already settled in place
 				// (its terminal async update); the agent's receipt (with the tray), else
@@ -2090,7 +2097,7 @@ export class EventController {
 				// links via the synchronous putBlobSync fallback, so no await is needed here.
 				this.ctx.addMessageToChat(event.message);
 			}
-			// A request can mount its reply before either the canonical card or its matching preview.
+			// A request can mount its reply before the canonical card, its replacement (#23910) or its matching preview.
 			this.#repositionPendingReply();
 
 			// Never clear the editor here. A local submission (optimistic or
@@ -2283,6 +2290,16 @@ export class EventController {
 		if (!previous) return undefined;
 		this.#displaceablePollComponent = undefined;
 		return settleOpenWait(previous, nextToolName, this.ctx.shell.transcript);
+	}
+
+	/**
+	 * Track `tool`, a `wait` card its result left open, as the one the next block settles. The card
+	 * tracked before it (a parallel `wait` of the same message) seals in place: an untracked open
+	 * card would stay live and hold every later block out of terminal scrollback.
+	 */
+	#adoptOpenWait(tool: PendingTool): void {
+		this.#resolveDisplaceablePoll();
+		this.#displaceablePollComponent = tool;
 	}
 
 	/** Something visible landed below the open wait block: it closes unless it is a bare waiting poll. */
@@ -2728,13 +2745,20 @@ export class EventController {
 				if (closed) component?.finalized.set(true);
 			}
 
-			// Update working message with the intent of the LAST intent-bearing
-			// streamed tool call. Scanning in reverse skips the redundant
+			// Update working message with the LAST intent-bearing streamed tool
+			// call or thinking title. Scanning in reverse skips the redundant
 			// intermediate setWorkingMessage calls a forward pass would make
 			// (only the last one survives the flush anyway).
 			const blocks = this.ctx.streamingMessage.content;
 			for (let index = blocks.length - 1; index >= 0; index--) {
 				const block = blocks[index];
+				if (block?.type === "thinking" && block.titles) {
+					const titles = block.thinking.trimEnd();
+					const title = normalizeIntent(titles.slice(titles.lastIndexOf("\n") + 1));
+					if (!title) continue;
+					this.#setWorkingToolIntent(undefined, title);
+					break;
+				}
 				if (block?.type !== "toolCall" || this.#hasToolCompletion(block.id)) continue;
 				const args = block.arguments;
 				if (!args || typeof args !== "object") continue;
@@ -3131,8 +3155,12 @@ export class EventController {
 		this.#forgetToolIntent(event.toolCallId);
 		if (read) this.clearReadToolCall(event.toolCallId);
 		// Mirrors the displacement bookkeeping in `#handleToolExecutionEnd`:
-		// a successful snapshot supersedes the previous live panel.
-		if (event.toolName === "todo" && displaceableBy(component) === "todo") {
+		// an open wait is tracked until the next block settles it, and a
+		// successful snapshot supersedes the previous live panel.
+		const displaceable = displaceableBy(component);
+		if (displaceable === "wait" && event.toolName === "wait") {
+			this.#adoptOpenWait(component);
+		} else if (displaceable === "todo" && event.toolName === "todo") {
 			this.#adoptTodoSnapshot(component, event.toolCallId);
 		}
 	}
@@ -3252,8 +3280,7 @@ export class EventController {
 				this.#applyToolCompletion(component, event);
 				const displaceable = displaceableBy(component);
 				if (displaceable === "wait" && event.toolName === "wait") {
-					// Remember the waiting poll so the next `wait` call can displace it.
-					this.#displaceablePollComponent = component;
+					this.#adoptOpenWait(component);
 				} else if (displaceable === "todo" && event.toolName === "todo") {
 					// Successful todo update supersedes the prior live snapshot. A failed
 					// follow-up never reaches this branch (errored results are not
@@ -3722,7 +3749,7 @@ export class EventController {
 			}
 		} else if (event.result) {
 			this.ctx.lastAssistantUsage = undefined;
-			this.ctx.rebuildChatFromMessages({ sessionContext });
+			this.ctx.rebuildChatFromMessages({ sessionContext, reuseRows: true });
 			this.ctx.statusLine.refresh();
 			if (event.errorMessage) this.ctx.showWarning(event.errorMessage);
 			else if (!event.skipped) this.ctx.showStatus(label("done"), feedback.state);
@@ -3887,10 +3914,7 @@ export class EventController {
 	async #handleRetryFallbackApplied(
 		event: Extract<AgentSessionEvent, { type: "retry_fallback_applied" }>,
 	): Promise<void> {
-		const reason = event.reason
-			? `\n${previewLine(sanitizeText(event.reason), TRUNCATE_LENGTHS.LINE * PREVIEW_LIMITS.COLLAPSED_LINES)}`
-			: "";
-		this.ctx.showWarning(`Fallback: ${event.from} -> ${event.to}${reason}`);
+		this.ctx.showWarning(describeFallbackApplied(event));
 	}
 
 	async #handleTtsrTriggered(event: Extract<AgentSessionEvent, { type: "ttsr_triggered" }>): Promise<void> {

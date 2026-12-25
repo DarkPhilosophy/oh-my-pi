@@ -7,7 +7,8 @@ import { getSkillSlashCommandName, type Skill } from "../extensibility/skills";
 import { type FileSlashCommand, loadSlashCommands } from "../extensibility/slash-commands";
 import { ACP_BUILTIN_RESERVED_NAMES, isAcpBuiltinShadowedName } from "./acp-builtins";
 import { compactInputHint } from "./builtin-lifecycle";
-import { BUILTIN_SLASH_COMMANDS_INTERNAL } from "./builtin-registry";
+import { BUILTIN_SLASH_COMMANDS_INTERNAL, builtinSlashCommandOwner } from "./builtin-registry";
+import type { SlashCommandHostFeature } from "./types";
 
 export type AvailableSlashCommandSource = "builtin" | "skill" | "extension" | "custom" | "mcp_prompt" | "file";
 
@@ -34,42 +35,36 @@ export interface AvailableCommandsSession {
 	/** Whether Spotlight may serve the session; `/compact` advertises its `spotlight` mode only then. */
 	isSpotlightCompactionAvailable(): boolean;
 }
-export interface BuildAvailableSlashCommandsOptions {
-	/**
-	 * Include builtins that only have a TUI handler. ACP/RPC callers leave this
-	 * disabled because those commands require client-owned UI state.
-	 */
-	includeClientOwnedBuiltins?: boolean;
-}
+/** Features of a host that runs builtins without plan, loop or goal controllers (the session daemon). */
+export const NO_HOST_FEATURES: Readonly<Record<SlashCommandHostFeature, boolean>> = {
+	plan: false,
+	loop: false,
+	goal: false,
+};
 
 /** Return client-owned builtin metadata for merging into a daemon palette. */
 export function getClientOwnedBuiltinSlashCommands(): InternalAvailableSlashCommand[] {
-	return BUILTIN_SLASH_COMMANDS_INTERNAL.filter(
-		command => (command.owner ?? (command.handle ? "daemon" : "client")) === "client",
-	).map(command => ({
-		name: command.name,
-		aliases: command.aliases,
-		description: command.description,
-		input: command.inlineHint ? { hint: command.inlineHint } : undefined,
-		subcommands: command.subcommands,
-		source: "builtin",
-		owner: "client",
-	}));
+	return BUILTIN_SLASH_COMMANDS_INTERNAL.filter(command => builtinSlashCommandOwner(command) === "client").map(
+		command => ({
+			name: command.name,
+			aliases: command.aliases,
+			description: command.description,
+			input: command.inlineHint ? { hint: command.inlineHint } : undefined,
+			subcommands: command.subcommands,
+			source: "builtin",
+			owner: "client",
+		}),
+	);
 }
 
-/** Build the complete local palette for a remote TUI (daemon + client-owned builtins). */
-export async function buildRemoteAvailableSlashCommands(
-	session: AvailableCommandsSession,
-	loadFileCommands: (cwd: string) => Promise<FileSlashCommand[]> = cwd => loadSlashCommands({ cwd }),
-): Promise<InternalAvailableSlashCommand[]> {
-	return buildAvailableSlashCommands(session, loadFileCommands, { includeClientOwnedBuiltins: true });
-}
-
+/**
+ * @param hostFeatures what the calling host can run; a builtin needing another feature is not listed
+ */
 export async function buildAvailableSlashCommands(
 	session: AvailableCommandsSession,
+	hostFeatures: Readonly<Record<SlashCommandHostFeature, boolean>>,
 	loadFileCommands: (cwd: string) => Promise<FileSlashCommand[]> = cwd =>
 		loadSlashCommands({ cwd, extensionRoots: session.effectiveExtensionRoots }),
-	options: BuildAvailableSlashCommandsOptions = {},
 ): Promise<InternalAvailableSlashCommand[]> {
 	const commands: InternalAvailableSlashCommand[] = [];
 	const seenNames = new Set<string>();
@@ -80,7 +75,12 @@ export async function buildAvailableSlashCommands(
 	};
 
 	for (const command of BUILTIN_SLASH_COMMANDS_INTERNAL) {
-		if (!command.handle && !options.includeClientOwnedBuiltins) continue;
+		if (!command.handle) continue;
+		if (command.hostFeature && !hostFeatures[command.hostFeature]) {
+			// Still dispatched as a builtin, so no other command may be listed under its names.
+			for (const name of [command.name, ...(command.aliases ?? [])]) seenNames.add(name);
+			continue;
+		}
 		let { subcommands } = command;
 		let hint = command.acpInputHint ?? command.inlineHint;
 		// As in its TUI completions, `/compact` names `spotlight` only where Spotlight may serve the session.
@@ -95,7 +95,7 @@ export async function buildAvailableSlashCommands(
 			input: hint ? { hint } : undefined,
 			subcommands: subcommands?.map(({ name, description, usage }) => ({ name, description, usage })),
 			source: "builtin",
-			owner: command.owner ?? (command.handle ? "daemon" : "client"),
+			owner: builtinSlashCommandOwner(command),
 		});
 		// ACP dispatch resolves builtin aliases before `session.prompt()` sees the
 		// input, so a custom/file command sharing an alias would be advertised but

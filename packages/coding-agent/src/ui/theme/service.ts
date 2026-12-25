@@ -14,7 +14,6 @@ import type { TerminalDriver } from "@oh-my-pi/pi-tui/driver/contract";
 import { colorHex, isLightColor, paletteHex } from "@oh-my-pi/pi-tui/theme/color";
 import { builtinThemes, listThemes, loadTheme, loadThemeJson, loadThemeJsonSync } from "@oh-my-pi/pi-tui/theme/loader";
 import {
-	currentTheme,
 	setCurrentTheme,
 	type ThemeCapabilities,
 	type ThemeChangeCause,

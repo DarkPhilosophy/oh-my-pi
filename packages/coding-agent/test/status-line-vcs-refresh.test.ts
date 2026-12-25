@@ -22,7 +22,6 @@ afterEach(() => {
 	setSystemTime();
 });
 
-
 function checkout(root: string, initialBranch = "main") {
 	const head = vi.fn(async (_signal?: AbortSignal) => refHead(initialBranch));
 	const headSync = vi.fn(() => refHead(initialBranch));
@@ -33,14 +32,27 @@ function checkout(root: string, initialBranch = "main") {
 		linkedWorktree: () => null,
 		defaultBranch: async () => "main",
 	} as unknown as VcsGitRepo;
-	const repo = { root: () => root, kind: () => "git", asGit: () => git, statusSummary, watchTarget: () => path.join(root, "HEAD") } as unknown as VcsRepo;
+	const repo = {
+		root: () => root,
+		kind: () => "git",
+		asGit: () => git,
+		statusSummary,
+		watchTarget: () => path.join(root, "HEAD"),
+	} as unknown as VcsRepo;
 	return { git, repo, head, headSync, statusSummary };
 }
 
 function jjWorkspace(root: string) {
 	const label = vi.fn(async (_signal?: AbortSignal) => "jj-bookmark");
 	const statusSummary = vi.fn(async (_signal?: AbortSignal) => clean);
-	const repo = { root: () => root, kind: () => "jj", asGit: () => null, label, statusSummary, watchTarget: () => path.join(root, "HEAD") } as unknown as VcsRepo;
+	const repo = {
+		root: () => root,
+		kind: () => "jj",
+		asGit: () => null,
+		label,
+		statusSummary,
+		watchTarget: () => path.join(root, "HEAD"),
+	} as unknown as VcsRepo;
 	return { repo, label, statusSummary };
 }
 
@@ -53,20 +65,24 @@ function mockRepos(find: (cwd: string) => VcsRepo | null) {
 	const watch = vi.spyOn(fsWatch, "watch").mockImplementation((directory, _options?, changed?) => {
 		const stop = vi.fn();
 		const watcher = Object.assign(new EventEmitter(), { close: stop });
-		if (changed) watcher.on("change", changed);
-		watchers.push({ root: String(directory), changed: (file = "HEAD") => watcher.emit("change", "rename", file), stop });
+		if (changed) watcher.on("change", changed as fsWatch.WatchListener<string>);
+		watchers.push({
+			root: String(directory),
+			changed: (file = "HEAD") => watcher.emit("change", "rename", file),
+			stop,
+		});
 		return watcher as unknown as fsWatch.FSWatcher;
 	});
 	return { discover, watch, watchers };
 }
 
 function footer(cwd: () => string, streaming = () => false, showPr = false) {
-	let listener: (event: { type: string }) => void = () => { };
+	let listener: (event: { type: string }) => void = () => {};
 	const session = statusSession({
 		sessionManager: { getCwd: cwd },
 		subscribe: (next: typeof listener) => {
 			listener = next;
-			return () => { };
+			return () => {};
 		},
 	});
 	Object.defineProperty(session, "isStreaming", { get: streaming });

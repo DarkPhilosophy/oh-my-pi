@@ -28,7 +28,6 @@ import {
 } from "./active-oauth-account";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { formatCoarseDuration, renderAsciiBar } from "../../modes/view-model/chrome/format";
-import { oneLine } from "./reset-usage";
 import { formatRemainingOnlyTotal } from "./usage-amounts";
 import type { Settings } from "../../config/settings";
 import { usageRefreshIntervalMs } from "../../config/model-settings";

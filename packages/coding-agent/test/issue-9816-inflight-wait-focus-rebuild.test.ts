@@ -21,6 +21,7 @@ import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import type { AgentProgress, TaskToolDetails } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
@@ -220,6 +221,11 @@ function makeSession(
 		get isStreaming() {
 			return streaming;
 		},
+		get messages() {
+			return messages;
+		},
+		modelMentions: [],
+		requests: new RequestMonitor(),
 		retryAttempt: 0,
 		agent: {
 			get state() {

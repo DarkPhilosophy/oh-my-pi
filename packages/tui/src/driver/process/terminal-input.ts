@@ -14,6 +14,7 @@ import {
 	detectMacOSAppearance,
 	enableConsoleVtInput,
 	MacAppearanceObserver,
+	MacOSAppearance,
 	restoreConsoleInputMode,
 	startConsoleInputReader,
 } from "@oh-my-pi/pi-natives";
@@ -173,6 +174,7 @@ const nativeConsoleMode: ConsoleMode = {
 
 interface MacAppearanceSource {
 	read(): boolean | undefined;
+	/** Reports each change, not the appearance it starts with; returns the stop function. */
 	watch(listener: (dark: boolean) => void): () => void;
 }
 
@@ -184,16 +186,28 @@ interface MacAppearanceReprobe {
 const nativeMacAppearance: MacAppearanceSource = {
 	read() {
 		const appearance = detectMacOSAppearance();
-		return appearance == null ? undefined : appearance === "dark";
+		return appearance == null ? undefined : appearance === MacOSAppearance.Dark;
 	},
 	watch(listener) {
+		let started = false;
 		const observer = MacAppearanceObserver.start((error, appearance) => {
-			if (!error && (appearance === "dark" || appearance === "light")) listener(appearance === "dark");
+			if (error) {
+				logger.debug("macOS appearance observer failed", { error: error.message });
+				return;
+			}
+			// The observer first reports the current appearance.
+			if (started) listener(appearance === MacOSAppearance.Dark);
+			started = true;
 		});
 		return () => observer.stop();
 	},
 };
 
+/**
+ * Bounded re-queries after the macOS appearance notification: it reaches the
+ * observer and Terminal.app's profile switch at the same moment, so the first
+ * OSC 11 reply can still describe the old background.
+ */
 const MAC_APPEARANCE_RETRIES_MS = [25, 50, 100, 250, 500, 1000] as const;
 const MAC_APPEARANCE_RECONCILE_MS = 1100;
 
@@ -352,6 +366,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	#titlePushed = false;
 	/** Re-assert bracketed paste before input and output: some hosts reset it (iTerm2's state toggle, tmux panes). */
 	#rearmPaste = false;
+	/** At most one input-side rearm per read, and only before a paste is open. */
+	#rearmPasteOnInput = false;
 	/** Glyph Protocol handshake step awaiting a reply. */
 	#glyphPhase: "idle" | "support" | "confirm" = "idle";
 	/** tmux pane APC titles were turned off for TSP (restored on stop). */
@@ -361,6 +377,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	#savedConsoleMode: number | null = null;
 	/** Stops the native console reader that replaces `stdin` reads (see {@link ConsoleMode.read}). */
 	#stopConsoleReader: (() => void) | null = null;
+	/** The size the native console reader last reported; libuv never sees those resizes, so stdout keeps its startup size. */
+	#consoleSize: { columns: number; rows: number } | null = null;
 	#progress = false;
 	#cancelProgress: (() => void) | null = null;
 	/** The cursor shape last written; undefined until one is set (and after a stop restored the user's). */
@@ -535,7 +553,10 @@ export class ProcessTerminalInput implements TerminalInput {
 			this.#stopConsoleReader =
 				this.#consoleMode.read?.(
 					this.#onData,
-					(columns, rows) => this.#resize({ columns, rows }),
+					(columns, rows) => {
+						this.#consoleSize = { columns, rows };
+						this.#resize(this.#consoleSize);
+					},
 					() => this.#disconnected("stdin failed"),
 				) ?? null;
 		}
@@ -695,6 +716,7 @@ export class ProcessTerminalInput implements TerminalInput {
 			this.#decoder.clear();
 			this.#stopConsoleReader?.();
 			this.#stopConsoleReader = null;
+			this.#consoleSize = null;
 			this.#stdin.off("data", this.#onData);
 			this.#stdin.off("end", this.#onEnd);
 			this.#stdin.off("close", this.#onClose);
@@ -947,9 +969,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	readonly #onError = (): void => this.#disconnected("stdin failed");
 
 	readonly #onData = (chunk: Buffer | string): void => {
-		// Recover a mode the host reset before the user's next paste (not mid-paste: one write per read).
-		if (this.#drain) this.#drain.activity();
-		else if (this.#rearmPaste && !this.#decoder.inPaste) this.#port.write("\x1b[?2004h");
+		this.#rearmPasteOnInput = !this.#drain && this.#rearmPaste && !this.#decoder.inPaste;
+		this.#drain?.activity();
 		this.#decoder.process(chunk);
 	};
 
@@ -963,8 +984,9 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#resize(this.#osSize());
 	};
 
-	/** The pty size, keeping the current dimension where stdout reports none. */
+	/** The pty size: the native console reader's last report, else stdout's, keeping the current dimension where stdout reports none. */
 	#ptySize(): { columns: number; rows: number } {
+		if (this.#consoleSize) return this.#consoleSize;
 		const columns = this.#stdout.columns;
 		const rows = this.#stdout.rows;
 		return {
@@ -1054,6 +1076,14 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	#onInput(event: InputEvent): void {
 		if (!this.#started) return;
+		// Recover a reset before the next paste, but never write in response to focus loss or a reply.
+		if (
+			this.#rearmPasteOnInput &&
+			(event.type === "key" || event.type === "mouse" || (event.type === "focus" && event.focused))
+		) {
+			this.#rearmPasteOnInput = false;
+			this.#port.write("\x1b[?2004h");
+		}
 		let declined = false;
 		if (event.type === "tsp" && event.verb === "r" && this.#helloSent && !this.#capabilities.tsp) {
 			const message = this.#helloReader.feed(event);
@@ -1225,6 +1255,8 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#decideSixel();
 		const pollable = this.#platform === "win32" && Boolean(this.#env.WT_SESSION);
 		if (pollable && !this.#colorSchemeReports) this.#pollAppearance();
+		// A macOS terminal that rejects Mode 2031 or leaves it unanswered (Terminal.app) cannot tell a change.
+		if (this.#backgroundTrusted && !this.#colorSchemeReports) this.#watchMacAppearance();
 		if (this.#emojiProbeNeeded()) this.#probeEmojiWidth();
 	}
 
@@ -1655,9 +1687,6 @@ export class ProcessTerminalInput implements TerminalInput {
 					this.#colorSchemeReports = true;
 					if (this.#backgroundTrusted) this.#stopMacAppearance();
 					this.#port.write("\x1b[?2031h");
-				}
-				if (!on && !this.#colorSchemeReports && this.#backgroundTrusted && (status === 0 || status === 4)) {
-					this.#watchMacAppearance();
 				}
 				return;
 			case 2004:

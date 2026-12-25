@@ -390,10 +390,13 @@ export function statusIcon(
 	}
 }
 
-/** A stable Output divider; only the running stage follows the spinner clock. */
-export function outputStageLabel(cx: PaintContext, stage?: RunState): string {
+/**
+ * A stable Output divider, named for the pipe or file the section shows instead (`source`); only the
+ * running stage follows the spinner clock.
+ */
+export function outputStageLabel(cx: PaintContext, stage?: RunState, source = "Output"): string {
 	const theme = cx.theme;
-	const output = theme.fg("toolTitle", "Output");
+	const output = theme.fg("toolTitle", source);
 	if (!stage) return output;
 	const dot = theme.symbols.symbol("sep.dot");
 	switch (stage) {

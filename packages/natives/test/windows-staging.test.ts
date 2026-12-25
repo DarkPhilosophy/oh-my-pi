@@ -14,7 +14,6 @@ import {
 	prepareNativeVersionDir,
 	resolveLoaderCandidates,
 	shouldStageNodeModulesAddon,
-	validateLoadedBindings,
 } from "../native/loader-state.js";
 import packageJson from "../package.json" with { type: "json" };
 import { useTempDirs } from "./helpers/tnatives1";

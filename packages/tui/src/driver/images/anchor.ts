@@ -61,14 +61,6 @@ export function reservedRows(rows: number, row = RESERVED_ROW): string[] {
 const ANCHORED_IMAGE =
 	/\x1b7\x1b\[(\d+)A(?=(?:\x1bP(?:tmux;\x1b)?)?(?:\x1b\]1337;File=|\x1b_Ga=T,|\x1bP[\x30-\x3f]*q))[\s\S]*?\x1b8/;
 
-/** An indivisible image whose anchor was clipped must not draw over preceding content. */
-export function withoutClippedAnchor(row: string, index: number): string {
-	if (!row.includes("\x1b7")) return row;
-	return row.replace(ANCHORED_IMAGE, (sequence: string, lift: string) =>
-		Number(lift) > index ? RESERVED_ROW : sequence,
-	);
-}
-
 /** A history cut must put an anchored image entirely on one side of the seam. */
 export function cutBelowAnchoredImage(rows: readonly string[], cut: number, stable: number): number {
 	for (let end = cut; end < rows.length; end++) {

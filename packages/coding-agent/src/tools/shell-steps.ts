@@ -12,7 +12,7 @@ import type { ShellTrace, ShellVizPresentation } from "@oh-my-pi/pi-wire";
 import { shortenEmbeddedPaths, shortenPath } from "../utils/render-utils";
 
 /** Id of the run's own output among its sources; streams keep their {@link ShellStream.id}. */
-const OWN_OUTPUT = "out";
+export const OWN_OUTPUT = "out";
 
 /** How long after its last write a source still counts as flowing: following stays on it that long. */
 const FLOW_WINDOW_MS = 1500;
@@ -76,6 +76,83 @@ export function nativeShellStreams(streams: PipeStreams): ShellStream[] {
 					},
 				],
 	);
+}
+
+/** One output source of a run: its own output, or a stream it writes. */
+export interface OutputSource {
+	/** {@link OWN_OUTPUT} or a stream id. */
+	readonly id: string;
+	/** `Output`, a file's path, or a pipe's two stages. */
+	readonly label: string;
+	/** Nothing written to it yet. */
+	readonly empty: boolean;
+	readonly open: boolean;
+	/** Milliseconds since the UNIX epoch of its last write; undefined when unknown. */
+	readonly modified?: number;
+	/** Its newest text; undefined for binary data. Read for the shown source only. */
+	tail(): string | undefined;
+}
+
+/** A run's own output as {@link outputSources} takes it. */
+export interface OwnOutput {
+	/** Its tail while the run goes on; its final text once settled. */
+	readonly text: string;
+	/** Milliseconds since the UNIX epoch the command last wrote its own output; undefined while it wrote none. */
+	readonly modified?: number;
+	/** The run goes on. */
+	readonly open: boolean;
+}
+
+/**
+ * A run's output sources: its own output first, then the streams it writes, oldest first. A settled
+ * run that never wrote its own output counts it empty: its `text` is only a result notice
+ * (`(no output, exit code 0)`), so a stream with text stands in for it ({@link liveSource}).
+ */
+export function outputSources(own: OwnOutput, streams: readonly ShellStream[]): OutputSource[] {
+	return [
+		{
+			id: OWN_OUTPUT,
+			label: "Output",
+			empty: own.text.trim() === "" || (!own.open && own.modified === undefined),
+			open: own.open,
+			modified: own.modified,
+			tail: () => own.text,
+		},
+		...streams.map(stream => ({
+			id: stream.id,
+			label: stream.kind === "file" ? stream.consumer : `${stream.producer} | ${stream.consumer}`,
+			empty: stream.bytes === 0,
+			open: stream.open,
+			modified: stream.modified || undefined,
+			tail: () => stream.tail(),
+		})),
+	];
+}
+
+/**
+ * The source to follow among {@link outputSources}, unless the user picked one: the jobs sheet, the
+ * wait card's console and a bash card all show it. The run's own output while it flows; else
+ * `followed` (the source shown before) while that one keeps being written, so competing streams do
+ * not alternate; else the one written most recently. Before any write time is known, the own output
+ * once it has text, else the newest stream that carries bytes. A settled run shows its own output,
+ * or the newest carrying stream when that is empty.
+ */
+export function liveSource(sources: readonly OutputSource[], now: number, followed?: string): OutputSource {
+	const own = sources[0]!;
+	const carrying = sources.filter(source => !source.empty);
+	if (!own.open) return own.empty ? (carrying.at(-1) ?? own) : own;
+	const flowing = (source: OutputSource | undefined): source is OutputSource =>
+		source?.modified !== undefined && now - source.modified <= FLOW_WINDOW_MS;
+	if (!own.empty && flowing(own)) return own;
+	const kept = carrying.find(source => source.id === followed);
+	if (flowing(kept)) return kept;
+	let newest: OutputSource | undefined;
+	for (const source of carrying) {
+		if (source.modified !== undefined && source.modified >= (newest?.modified ?? 0)) newest = source;
+	}
+	if (newest) return newest;
+	if (!own.empty) return own;
+	return carrying.findLast(source => source.open) ?? carrying.at(-1) ?? own;
 }
 
 /** What a run offers a {@link ShellSteps} view, read anew every frame. */
@@ -294,25 +371,13 @@ function shellStreamNote(stream: ShellStream): string {
 	return `${what} · ${formatBytes(stream.bytes)}`;
 }
 
-/** A source the following logic weighs: whether it carries text and when it was last written. */
-interface Candidate {
-	readonly id: string;
-	readonly carrying: boolean;
-	readonly open: boolean;
-	readonly modified: number;
-}
-
 /**
  * Which source of a traced run a view shows, and why. Without a choice it
- * follows the run: it stays on the source it shows while that one keeps
- * being written (within {@link FLOW_WINDOW_MS}), else moves to the one
- * written most recently; before anything is written, the own output once it
- * has text, else the newest stream that carries bytes. A settled run shows its
- * own output (the newest carrying stream when that is empty). Clicking a
- * step pins it (its newest stream, or its slice of the own output); clicking
- * the pinned, highlighted step again or {@link follow} resumes following. A
- * menu entry pins that source. Stream tails are read for the shown stream
- * only, and again only once it grew.
+ * follows the run ({@link liveSource}). Clicking a step pins it (its newest
+ * stream, or its slice of the own output); clicking the pinned, highlighted
+ * step again or {@link follow} resumes following. A menu entry pins that
+ * source. Stream tails are read for the shown stream only, and again only
+ * once it grew.
  */
 export class ShellSteps {
 	#pin: ShellStepPin | undefined;
@@ -422,45 +487,13 @@ export class ShellSteps {
 		if (!view) {
 			// A picked source that is gone (another run's stream id) falls back to following.
 			this.#pin = undefined;
-			const id = this.#follow(input, now);
+			const output = { text: input.output, modified: input.outputModified, open: !input.settled };
+			const { id } = liveSource(outputSources(output, streams), now, this.#followed);
 			const stream = streams.find(stream => stream.id === id);
 			view = stream ? ofStream(stream, false) : own(false);
 			this.#followed = view.id;
 		}
 		this.#focus = view.focus;
 		return view;
-	}
-
-	/** The source following shows now (see {@link ShellSteps}). */
-	#follow(input: ShellStepInput, now: number): string {
-		const own: Candidate = {
-			id: OWN_OUTPUT,
-			carrying: input.output.trim() !== "",
-			open: !input.settled,
-			modified: input.outputModified ?? 0,
-		};
-		const candidates: Candidate[] = [
-			own,
-			...input.streams.map(stream => ({
-				id: stream.id,
-				carrying: stream.bytes > 0,
-				open: stream.open,
-				modified: stream.modified,
-			})),
-		];
-		const carrying = candidates.filter(candidate => candidate.carrying);
-		if (input.settled) return own.carrying ? OWN_OUTPUT : (carrying.at(-1)?.id ?? OWN_OUTPUT);
-		// Fresh command output takes precedence over redirected logs. Keep the
-		// current stream when only competing redirections are still flowing.
-		if (own.carrying && own.modified > 0 && now - own.modified <= FLOW_WINDOW_MS) return OWN_OUTPUT;
-		const followed = carrying.find(candidate => candidate.id === this.#followed);
-		if (followed && now - followed.modified <= FLOW_WINDOW_MS) return followed.id;
-		let newest: Candidate | undefined;
-		for (const candidate of carrying) {
-			if (candidate.modified > 0 && candidate.modified >= (newest?.modified ?? 0)) newest = candidate;
-		}
-		if (newest) return newest.id;
-		if (own.carrying) return OWN_OUTPUT;
-		return (carrying.findLast(candidate => candidate.open) ?? carrying.at(-1))?.id ?? OWN_OUTPUT;
 	}
 }

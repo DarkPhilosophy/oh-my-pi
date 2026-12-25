@@ -1,6 +1,7 @@
 import type { MessagePort } from "node:worker_threads";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import type { ImageTokenization } from "@oh-my-pi/pi-catalog/compat/image-tokenization";
+import type { CursorAppearance } from "../cursor-appearance";
 import { ToolError } from "../tool-errors";
 import type { Viewport } from "puppeteer-core";
 import type { FrontTabSource, NativeTabWindow } from "./native-windows";
@@ -71,6 +72,11 @@ export interface SessionSnapshot {
 	screenshotLimits?: ScreenshotLimits;
 	/** The session's eval has the computer prelude: notices may name `computer.window(id)`. */
 	computerWindows?: boolean;
+	/**
+	 * How the omp relay's page overlay draws this call's input: the calling agent's cursor. Unset for other tabs and for
+	 * omp's own runs (an open's navigation), which leave the tab's last appearance as it was.
+	 */
+	cursor?: { slot?: number; appearance: CursorAppearance };
 }
 
 /**
@@ -136,39 +142,39 @@ interface WorkerInitCommon {
 
 export type WorkerInitPayload =
 	| (WorkerInitCommon & {
-		mode: "headless";
-		/** Keep the page tied to an OMP-owned worker without pinning a visible window's layout viewport. */
-		emulateViewport?: boolean;
-	})
+			mode: "headless";
+			/** Keep the page tied to an OMP-owned worker without pinning a visible window's layout viewport. */
+			emulateViewport?: boolean;
+	  })
 	| (WorkerInitCommon & {
-		mode: "attach";
-		/** Connect through Puppeteer's native WebDriver BiDi transport instead of CDP. */
-		protocol?: "webDriverBiDi";
-		firefoxPort?: MessagePort;
-		page: AttachPage;
-		targetMatcher?: string;
-		/**
-		 * Post-timeout recycle: before adopting the page, dismiss any open JS dialog and
-		 * stop a pending navigation so a blocked target cannot stall worker init (which
-		 * previously force-killed the tab). Never set for first-time Electron attach.
-		 */
-		recover?: boolean;
-		/**
-		 * The user drives this browser (connected, relay): downloads keep its one browser-wide folder and real file
-		 * names, since the user's own downloads land there too. The page, borrowed user tabs included, is also
-		 * focus-emulated so a background tab takes trusted input without being selected; the emulation ends with
-		 * the CDP session (on the relay, with the bridge's last session of the tab). Unset means an OMP-launched
-		 * browser.
-		 */
-		userDriven?: boolean;
-		/** The browser is the omp relay: downloads arrive as page events, and the relay names where Chrome saved them. */
-		relay?: boolean;
-		/**
-		 * The adopted tab was opened in front of its window, so it has been shown: a recycled managed browser tab,
-		 * which a headless-mode worker opened that way.
-		 */
-		openedInFront?: boolean;
-	});
+			mode: "attach";
+			/** Connect through Puppeteer's native WebDriver BiDi transport instead of CDP. */
+			protocol?: "webDriverBiDi";
+			firefoxPort?: MessagePort;
+			page: AttachPage;
+			targetMatcher?: string;
+			/**
+			 * Post-timeout recycle: before adopting the page, dismiss any open JS dialog and
+			 * stop a pending navigation so a blocked target cannot stall worker init (which
+			 * previously force-killed the tab). Never set for first-time Electron attach.
+			 */
+			recover?: boolean;
+			/**
+			 * The user drives this browser (connected, relay): downloads keep its one browser-wide folder and real file
+			 * names, since the user's own downloads land there too. The page, borrowed user tabs included, is also
+			 * focus-emulated so a background tab takes trusted input without being selected; the emulation ends with
+			 * the CDP session (on the relay, with the bridge's last session of the tab). Unset means an OMP-launched
+			 * browser.
+			 */
+			userDriven?: boolean;
+			/** The browser is the omp relay: downloads arrive as page events, and the relay names where Chrome saved them. */
+			relay?: boolean;
+			/**
+			 * The adopted tab was opened in front of its window, so it has been shown: a recycled managed browser tab,
+			 * which a headless-mode worker opened that way.
+			 */
+			openedInFront?: boolean;
+	  });
 
 /** Result of one host tool requested by browser-run JavaScript. */
 export type ToolReply = { ok: true; value: unknown } | { ok: false; error: RunErrorPayload };
@@ -176,30 +182,30 @@ export type ToolReply = { ok: true; value: unknown } | { ok: false; error: RunEr
 export type WorkerInbound =
 	| { type: "init"; payload: WorkerInitPayload }
 	| {
-		type: "select";
-		id: string;
-		name: string;
-		targetId?: string;
-		targetMatcher?: string;
-		url?: string;
-		waitUntil?: "load" | "domcontentloaded" | "networkidle0" | "networkidle2";
-		viewport?: { width: number; height: number; deviceScaleFactor?: number };
-		timeoutMs: number;
-		dialogs?: "accept" | "dismiss";
-	}
+			type: "select";
+			id: string;
+			name: string;
+			targetId?: string;
+			targetMatcher?: string;
+			url?: string;
+			waitUntil?: "load" | "domcontentloaded" | "networkidle0" | "networkidle2";
+			viewport?: { width: number; height: number; deviceScaleFactor?: number };
+			timeoutMs: number;
+			dialogs?: "accept" | "dismiss";
+	  }
 	| { type: "abort-select"; id: string }
 	| { type: "release-runtime"; name: string }
 	| {
-		type: "run";
-		id: string;
-		name: string;
-		code: string;
-		timeoutMs: number;
-		session: SessionSnapshot;
-		targetId?: string;
-		targetMatcher?: string;
-		dialogs?: "accept" | "dismiss";
-	}
+			type: "run";
+			id: string;
+			name: string;
+			code: string;
+			timeoutMs: number;
+			session: SessionSnapshot;
+			targetId?: string;
+			targetMatcher?: string;
+			dialogs?: "accept" | "dismiss";
+	  }
 	| { type: "abort"; id: string; expectedCleanup?: boolean }
 	| { type: "tool-reply"; id: string; reply: ToolReply }
 	/** `keepPage` leaves a page omp created open in its browser; only the worker's hold on it goes. */

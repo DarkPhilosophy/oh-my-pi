@@ -4,7 +4,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader";
-import { loadEntriesFromFileStream, parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 
 // Parity contract for the ≥8MiB streaming loader: it must produce the SAME entries + titleSlot as
@@ -197,7 +196,7 @@ describe("visitEntriesFromFileStream", () => {
 	it("ends at a byte limit well inside the file when no record completes before it", async () => {
 		const file = writeTemp(`{\n  "results": [\n${'    "row",\n'.repeat(160_000)}    "end"\n  ]\n}\n`);
 		let bytesRead = 0;
-		await sessionLoader.visitEntriesFromFileStream(file, () => { }, {
+		await sessionLoader.visitEntriesFromFileStream(file, () => {}, {
 			maxBytes: 1024 * 1024,
 			onBytesConsumed: bytes => {
 				bytesRead += bytes;

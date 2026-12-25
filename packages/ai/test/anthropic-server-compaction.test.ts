@@ -420,7 +420,7 @@ describe("Anthropic compaction replay", () => {
 	});
 
 	it("moves context injected before the compaction block past it, keeping tool pairing (compaction_block_misplaced)", () => {
-		const summary = summaryMessage({ signature: SIGNATURE });
+		const summary = summaryMessage();
 		const retained: AssistantMessage = {
 			role: "assistant",
 			content: [{ type: "toolCall", id: "toolu_1", name: "bash", arguments: { command: "ls" } }],

@@ -449,13 +449,13 @@ describe("terminal backend image seam", () => {
 			const mark = vt.writes.length;
 			vt.resize(42, 10);
 			backend.renderNow();
-			expect(vt.writer.alternateScreen).toBe(true);
+			expect(vt.since(mark)).toContain("\x1b[?1049h");
 			expect(vt.term.graphicsPlacements().map(p => p.imageId)).toEqual([before.imageId]);
 			const bytes = vt.since(mark);
 			expect(bytes.indexOf("\x1b[?1049h")).toBeLessThan(bytes.indexOf(kittyTransmit(PNG_1PX, before.imageId)));
 			await vt.settle();
 			backend.renderNow();
-			expect(vt.writer.alternateScreen).toBe(false);
+			expect(vt.since(mark)).toContain("\x1b[?1049l");
 			expect(vt.term.graphicsPlacements().map(p => p.imageId)).toEqual([before.imageId]);
 		} finally {
 			backend.stop();

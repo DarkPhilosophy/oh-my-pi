@@ -42,8 +42,8 @@ describe("estimate cache settle gate", () => {
 	test("recounts in-place streamed tool arguments through a boolean flip and a bigint update", () => {
 		const args: Record<string, unknown> = { confirm: true };
 		const streaming: AssistantMessage = {
-			...settledAssistant(""),
-			usage: usage(0),
+			...settled(text("")),
+			usage: usage(),
 			content: [{ type: "toolCall", id: "streamed", name: "check", arguments: args }],
 		};
 		const count = () => tokenizer.countMessage(streaming);

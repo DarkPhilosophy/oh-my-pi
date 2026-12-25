@@ -127,7 +127,7 @@ describe("daemon session runtime", () => {
 			shuttingDown = true;
 			input.resolve({ text: "", cancelled: true, started: false });
 		});
-		vi.spyOn(themeModule, "initTheme").mockResolvedValue(undefined);
+		vi.spyOn(themeModule, "initTheme").mockImplementation(() => {});
 		vi.spyOn(
 			interactiveModeModule as unknown as { InteractiveMode: () => interactiveModeModule.InteractiveMode },
 			"InteractiveMode",

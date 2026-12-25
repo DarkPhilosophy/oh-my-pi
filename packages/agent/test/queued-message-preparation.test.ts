@@ -153,12 +153,10 @@ describe("queued message preparation", () => {
 		// A notice naming an attachment used to reach the model a full turn before
 		// the user message it describes: the model read the attachment of a
 		// message the user had not visibly sent yet.
-		const mock = createMockModel({ handler: { content: ["done"] } });
-		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
-		agent.replaceMessages([createAssistantMessage([{ type: "text", text: "ready" }])]);
-		const notice = createUserMessage("notice: attached image at /tmp/a.png");
-		const message = createUserMessage("look at this");
-		const later = createUserMessage("second message");
+		const { mock, agent } = readySetup();
+		const notice = user("notice: attached image at /tmp/a.png");
+		const message = user("look at this");
+		const later = user("second message");
 		const batches: (readonly AgentMessage[])[] = [];
 		agent.prepareQueuedMessages = messages => {
 			batches.push(messages);

@@ -61,7 +61,7 @@ import { SKILL_PROMPT_MESSAGE_TYPE } from "../session/messages";
 import { SessionManager } from "../session/session-manager";
 import { isSessionSettled } from "../session/session-settle";
 import { executeAcpBuiltinSlashCommand } from "../slash-commands/acp-builtins";
-import { buildAvailableSlashCommands } from "../slash-commands/available-commands";
+import { buildAvailableSlashCommands, NO_HOST_FEATURES } from "../slash-commands/available-commands";
 import { lookupBuiltinSlashCommand } from "../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../slash-commands/helpers/parse";
 import { refreshAgentDiscovery } from "../task";
@@ -524,7 +524,7 @@ async function createAgentSessionRuntimeInScope(
 	const emitBridgeEvent = (event: unknown): void => {
 		for (const listener of listeners) listener(event as never);
 	};
-	const getAvailableCommands = async () => buildAvailableSlashCommands(result.session);
+	const getAvailableCommands = async () => buildAvailableSlashCommands(result.session, NO_HOST_FEATURES);
 	const tryRunSkillCommand = async (text: string, streamingBehavior?: "steer" | "followUp"): Promise<boolean> => {
 		if (!result.session.skillsSettings?.enableSkillCommands) return false;
 		const parsed = parseSkillInvocation(text);

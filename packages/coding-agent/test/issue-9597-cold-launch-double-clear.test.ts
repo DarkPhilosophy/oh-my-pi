@@ -12,6 +12,7 @@ import {
 	cfgAutocompleteMaxVisible,
 	cfgComposerShape,
 	cfgStartupQuiet,
+	cfgTuiImeSafeCursor,
 	cfgTuiResizeScrollback,
 	cfgTuiScreen,
 	cfgTuiVimMode,
@@ -48,6 +49,7 @@ describe("issue #9597 — cold-launch welcome duplication", () => {
 			resizeScrollback: cfgTuiResizeScrollback.get(settings),
 			autocompleteMaxVisible: cfgAutocompleteMaxVisible.get(settings),
 			vim: cfgTuiVimMode.get(settings),
+			imeSafeCursor: cfgTuiImeSafeCursor.get(settings),
 			screen: cfgTuiScreen.get(settings),
 		};
 	});

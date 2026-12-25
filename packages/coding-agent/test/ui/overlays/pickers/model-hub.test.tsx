@@ -3,11 +3,15 @@ import { describe, expect, test } from "bun:test";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
-import type { ModelHubCallbacks, ModelHubRegistry, ModelHubSource } from "../../../../src/modes/view-model/overlays/model-hub";
+import type {
+	ModelHubCallbacks,
+	ModelHubRegistry,
+	ModelHubSource,
+} from "../../../../src/modes/view-model/overlays/model-hub";
 import { nativeShell } from "../../../helpers/native-shell";
 import { ModelHub } from "../../../../src/ui/overlays/pickers/model-hub";
 import { ModelHubState } from "../../../../src/ui/overlays/pickers/model-hub-state";
-import { type Driver, keyFromRaw, pickerSuite } from "./harness";
+import { keyFromRaw } from "../harness";
 
 const mk = (id: string, provider: string, reasoning = false, input: ("text" | "image")[] = ["text"]): Model =>
 	buildModel({
@@ -64,52 +68,16 @@ const registry: ModelHubRegistry = {
 	getProviderDiscoveryState: () => undefined,
 	find: (provider, id) => models.find(model => model.provider === provider && model.id === id),
 	refreshIfStale: async () => false,
-	refreshProvider: async () => { },
+	onCatalogLanded: () => () => {},
+	refreshProvider: async () => {},
 };
-
-const scope = (value: string) => (d: Driver) => void d.emit({ type: "action", key: "", act: "scope", value, mods: [] });
-const key = (raw: string) => (d: Driver) => d.press(raw);
-
-pickerSuite({
-	dir: "overlays/model-hub",
-	mount() {
-		let hub: ModelHubState | undefined;
-		return {
-			view: () => (
-				<ModelHub
-					source={source}
-					registry={registry}
-					scopedModels={models.map(model => ({ model }))}
-					callbacks={{ onAssign: () => true, onUnassign: () => { }, onCancel: () => { }, onSavePreset: () => { } }}
-					options={{ currentSelector: "anthropic/claude-sonnet-4-5" }}
-					terminalRows={() => 30}
-					onState={state => {
-						hub = state;
-					}}
-				/>
-			),
-			steps: {
-				refresh: () => hub?.refreshAfterExternalMutation(),
-				"click roles": scope("roles"),
-				down: key("\x1b[B"),
-				save: key("s"),
-				type: key("p"),
-				esc: key("\x1b"),
-				fallback: key("f"),
-				enter: key("\r"),
-				provider: scope("provider:openai"),
-				enter2: key("\r"),
-			},
-		};
-	},
-});
 
 function makeHub(hubSource: ModelHubSource, items: Model[], callbacks: Partial<ModelHubCallbacks> = {}) {
 	const hub = new ModelHubState(
 		hubSource,
 		registry,
 		items.map(model => ({ model })),
-		{ onAssign: () => true, onUnassign: () => { }, onCancel: () => { }, ...callbacks },
+		{ onAssign: () => true, onUnassign: () => {}, onCancel: () => {}, ...callbacks },
 	);
 	return {
 		hub,
@@ -170,7 +138,7 @@ test("an open native role strip hides the live search and ignores stale picker a
 			source={source}
 			registry={registry}
 			scopedModels={models.map(model => ({ model }))}
-			callbacks={{ onAssign: () => true, onUnassign: () => { }, onCancel: () => { } }}
+			callbacks={{ onAssign: () => true, onUnassign: () => {}, onCancel: () => {} }}
 			terminalRows={() => 30}
 		/>
 	));
@@ -185,7 +153,11 @@ test("an open native role strip hides the live search and ignores stale picker a
 	expect(shown().focus).toBe("strip");
 	expect(shown().query).toBeUndefined(); // A null picker prop clears it in the wire document.
 	expect(shown().cursor).toBeUndefined();
-	for (const [act, value] of [["scope", "roles"], ["tab", "embedding"], ["clear", undefined]]) {
+	for (const [act, value] of [
+		["scope", "roles"],
+		["tab", "embedding"],
+		["clear", undefined],
+	]) {
 		ui.send({ ev: "action", sf: ui.sf, id, act: act!, value });
 		expect(shown().focus).toBe("strip");
 		expect(shown().scope).toBe(previous.scope);
@@ -199,14 +171,10 @@ test("an open native role strip hides the live search and ignores stale picker a
 
 test("fallback effort editing follows runtime routing and keeps only eligible distinct entries", async () => {
 	await using ui = await nativeShell();
-	const pool = [
-		...models,
-		mk("org/routed", "openrouter"),
-		mk("literal@default:high", "google-vertex"),
-	];
+	const pool = [...models, mk("org/routed", "openrouter"), mk("literal@default:high", "google-vertex")];
 	const scopedSource: ModelHubSource = {
 		...source,
-		getModelRole: role => role === "smol" ? "  anthropic/claude-haiku:off " : roles[role],
+		getModelRole: role => (role === "smol" ? "  anthropic/claude-haiku:off " : roles[role]),
 		fallbackChains: {
 			default: [
 				"anthropic/claude-haiku@cerebras",
@@ -231,8 +199,8 @@ test("fallback effort editing follows runtime routing and keeps only eligible di
 			scopedModels={pool.map(model => ({ model }))}
 			callbacks={{
 				onAssign: () => true,
-				onUnassign: () => { },
-				onCancel: () => { },
+				onUnassign: () => {},
+				onCancel: () => {},
 				onFallbackChainChange(role, chain) {
 					changes.push([role, chain]);
 					scopedSource.fallbackChains[role] = chain;
@@ -243,8 +211,7 @@ test("fallback effort editing follows runtime routing and keeps only eligible di
 	));
 	const { id } = ui.node("picker");
 	const shown = (): TspPickerProps => ui.node("picker").p;
-	const act = (action: string, value?: string) =>
-		ui.send({ ev: "action", sf: ui.sf, id, act: action, value });
+	const act = (action: string, value?: string) => ui.send({ ev: "action", sf: ui.sf, id, act: action, value });
 	const pick = (item: string) => ui.send({ ev: "select", sf: ui.sf, id, item });
 	act("scope", "roles");
 	pick("fallback:default:0");

@@ -4,7 +4,7 @@ import { cfgExtendedContext } from "../../session/context-settings";
 import { isDictationAvailable } from "../../stt/stt-controller";
 import type { RpcSessionState } from "./rpc-types";
 
-/** The mode and advisor facts of `get_state` that every host projects the same way from its session. */
+/** The mode, advisor and loop facts of `get_state` that every host projects the same way from its session. */
 export type RpcSessionFeatures = Pick<
 	RpcSessionState,
 	| "planModeEnabled"
@@ -14,6 +14,7 @@ export type RpcSessionFeatures = Pick<
 	| "dictationAvailable"
 	| "advisorEnabled"
 	| "advisors"
+	| "loop"
 >;
 
 /** What the features read; a host with a narrower session (the daemon's) reports whatever it lacks as off. */
@@ -45,6 +46,8 @@ export function sessionFeatures(session: FeatureSession): RpcSessionFeatures {
 		advisors: advisorOverview?.configured
 			? advisorOverview.advisors.map(({ name, status, model }) => ({ name, status, model }))
 			: [],
+		// Loops run in the host, not the session: one with a loop controller reports its own state over this.
+		loop: null,
 	};
 }
 

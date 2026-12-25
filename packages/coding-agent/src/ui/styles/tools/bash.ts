@@ -2,7 +2,8 @@
  * `bash`: a shell call as one rounded frame.
  *
  * The command (dim `$ cd … && ENV=…` prefix, highlighted command) on top,
- * an `Output` section with the cards of the tool commands the run invoked
+ * an `Output` section (named for the pipe or redirected file it shows instead,
+ * `term.source`) with the cards of the tool commands the run invoked
  * and then the output's tail, and the facts in the bottom
  * edge: the live clock while running, then wall time / timeout, job and
  * service state, exit code. The running glyph is confined to the Output divider;
@@ -13,8 +14,8 @@
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { ansiLines } from "@oh-my-pi/pi-tui/term/painters/ansi";
+import { offsetBlock, stack } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { highlightCode } from "@oh-my-pi/pi-tui/text/highlight";
-import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import type { ShellVizPresentation } from "@oh-my-pi/pi-wire";
 import { renderCopyChip } from "../../../utils/copy-chip";
@@ -38,7 +39,7 @@ import {
 } from "./frame";
 import { defineToolLook, isExpanded, toolProps } from "./look";
 import { shellVizRows } from "./shell-viz";
-import { toolCommandRows } from "./tool-command";
+import { toolCommandBlock } from "./tool-command";
 
 /** A child of `node` by key, searched depth-first. */
 export function findChild(node: UiNode, key: string): UiNode | undefined {
@@ -144,7 +145,7 @@ function bashFrame(node: UiNode, cx: PaintContext, height?: number): Block | und
 		elapsed === undefined || elapsed < 1000
 			? undefined
 			: theme.fg("dim", `elapsed ${clockText(Math.floor(elapsed / 1000) * 1000)}`);
-	const outputLabel = outputStageLabel(cx, stage);
+	const outputLabel = outputStageLabel(cx, stage, term.source);
 	// Keep the command and result on the same neutral fill. Only the result's
 	// rails carry the upstream outcome colors; never recolor the command.
 	const bg = "toolSuccessBg";
@@ -158,6 +159,8 @@ function bashFrame(node: UiNode, cx: PaintContext, height?: number): Block | und
 					: "dim";
 	const tone = { border, bg };
 	const warning = term.warning ? theme.fg("warning", bracketed(theme, term.warning)) : undefined;
+	/** Section tag of each painted row: `command` rows head an untitled block, `nested` starts the tool cards. */
+	let tags: (string | undefined)[] = [];
 	// Allocate raw source and output once; existing styled marker rows are never parsed and clipped again.
 	const render = (spec: FrameSpec, output?: readonly string[], compactStage = true): Block | undefined => {
 		const previous = shellFrameWidths.get(node);
@@ -168,14 +171,13 @@ function bashFrame(node: UiNode, cx: PaintContext, height?: number): Block | und
 		const stageWidths = compactStage && term.copyInput !== undefined ? (widths ?? {}) : undefined;
 		const framed = { ...spec, bg, stage: stageWidths };
 		const paint = (frame: FrameSpec): Block & { sourceWidth: number; liveWidth: number } => {
-			const tags: (string | undefined)[] | undefined = header === undefined ? [] : undefined;
-			const sections = tags
-				? frame.sections.map((section, index) =>
-						index === 0 ? { ...section, tags: section.lines.map(() => "command") } : section,
-					)
-				: frame.sections;
+			tags = [];
+			const sections = frame.sections.map((section, index) =>
+				index === 0 ? { ...section, tags: section.lines.map(() => "command") } : section,
+			);
 			const { rows, sourceWidth, liveWidth } = paintFrame(theme, width, { ...frame, sections }, tags);
-			return { rows, heading: tags ? Math.max(1, tags.lastIndexOf("command") + 1) : 1, sourceWidth, liveWidth };
+			const heading = header === undefined ? Math.max(1, tags.lastIndexOf("command") + 1) : 1;
+			return { rows, heading, sourceWidth, liveWidth };
 		};
 		if (height === undefined) {
 			const { sourceWidth, liveWidth, ...painted } = paint(framed);
@@ -229,21 +231,22 @@ function bashFrame(node: UiNode, cx: PaintContext, height?: number): Block | und
 
 	const run = node.children()[0];
 	// The output section: tool commands the run invoked lead what it printed.
-	const commands: string[] = [];
+	const commands: Block[] = [];
 	for (const child of run?.children() ?? []) {
 		if ((child.props() as { role?: string }).role !== "omp.tool.bash.command-tool") continue;
-		commands.push(...toolCommandRows(child, cx, frameInner(width), expanded));
+		commands.push(toolCommandBlock(child, cx, frameInner(width), expanded));
 	}
 	// Preserve the separate native placements and nested cards; the generic allocation fits
 	// the intact block or uses its compact status row instead of slicing through either.
 	const pictures = resultPictures(node, cx).length;
 	if (height !== undefined && (commands.length > 0 || pictures > 0)) return undefined;
+	const nested = stack(commands, 0);
 	// Images the block draws as pictures under the card leave their placeholders out of the output.
 	const printed = nodeText(findChild(node, "output"));
 	const output = withoutDrawnPlaceholders(printed, props.term?.imageLinks, pictures);
 	const outputLines = output.trim().length > 0 ? ansiLines(output).map(line => theme.fg("toolOutput", line)) : [];
 	const limit = Math.min(term.previewLines ?? PREVIEW_WINDOW_ROWS, PREVIEW_WINDOW_ROWS);
-	const shown = [...commands];
+	const shown = [...nested.rows];
 	if (commands.length > 0 && outputLines.length > 0) shown.push("");
 	shown.push(
 		...(height !== undefined || expanded ? outputLines : tailRows(theme, outputLines, limit, frameInner(width))),
@@ -256,12 +259,14 @@ function bashFrame(node: UiNode, cx: PaintContext, height?: number): Block | und
 	const showOutput = outputRows.length > 0 || copyInput !== undefined || !(term.sole || pictures > 0);
 	const stats = (term.stats ?? []).map(stat => statText(theme, stat));
 	if (clock) stats.unshift(clock);
-	return render(
+	const block = render(
 		{
 			head: header,
 			sections: [
 				{ lines: inputRows },
-				...(showOutput ? [{ label: outputLabel, lines: outputRows, action: copyInput, tone }] : []),
+				...(showOutput
+					? [{ label: outputLabel, lines: outputRows, action: copyInput, tone, tags: ["nested"] }]
+					: []),
 			],
 			foot: stats.length > 0 ? stats.join(theme.fg("dim", theme.symbols.symbol("sep.dot"))) : undefined,
 			footAction: copyOutput,
@@ -270,6 +275,9 @@ function bashFrame(node: UiNode, cx: PaintContext, height?: number): Block | und
 		outputLines,
 		commands.length === 0 && pictures === 0,
 	);
+	if (!block || !nested.hits) return block;
+	// The nested cards' rows, painted at the inner width, take one framed row each, after the `│ ` rule.
+	return { ...block, ...offsetBlock(nested, tags.indexOf("nested"), 2) };
 }
 
 defineToolLook("bash", {

@@ -21,7 +21,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { fixedAdvisorTools } from "../helpers/agent-session-setup";
 
 const CODEX_DENIAL =
-	"Codex error event: The 'gpt-daybreak-blue-latest' model is not supported when using Codex with a ChatGPT account. (code=invalid_request_error)";
+	"Codex error event: The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account. (code=invalid_request_error)";
 
 describe("advisor account-policy rotation", () => {
 	let tempDir: TempDir;
@@ -63,7 +63,7 @@ describe("advisor account-policy rotation", () => {
 		});
 		const sessionManager = SessionManager.inMemory();
 		const settings = Settings.isolated({ "compaction.enabled": false, "retry.enabled": false });
-		settings.setModelRole("advisor", "openai-codex/gpt-daybreak-blue-latest");
+		settings.setModelRole("advisor", "openai-codex/gpt-6.3-astra");
 		const authStorage = await AuthStorage.create(":memory:");
 		authStorages.push(authStorage);
 		authStorage.keys.setRuntime("anthropic", "test-key");
@@ -97,7 +97,7 @@ describe("advisor account-policy rotation", () => {
 		// Await the advisor's own retry signal, not a duration.
 		await retryStarted.promise;
 
-		expect(rotations).toEqual([{ provider: "openai-codex", modelId: "gpt-daybreak-blue-latest" }]);
+		expect(rotations).toEqual([{ provider: "openai-codex", modelId: "gpt-6.3-astra" }]);
 		expect(advisorAttempts).toBe(2);
 	}, 30_000);
 });

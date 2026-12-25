@@ -104,7 +104,13 @@ describe("UiHelpers.truncateTranscriptFromMessage", () => {
 		await Promise.resolve(); // Let the replayed assistant blocks finish settling before retirement.
 		const term = createTestTerminal(() => ({ main: transcript.nodes }), { columns: 60, rows: 8 });
 		const replayHistory = vi.fn();
-		transcript.attach({ retired: node => term.backend.retired(node), replayHistory, redescribe: () => {} });
+		transcript.attach({
+			retired: node => term.backend.retired(node),
+			contentInHistory: node => term.backend.retired(node),
+			replayHistory,
+			redescribe: () => {},
+			renew: () => {},
+		});
 		try {
 			expect(
 				term

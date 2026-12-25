@@ -61,6 +61,7 @@ import { TranscriptReplica } from "../../src/modes/interactive/transcript-replic
 import { UiHelpers } from "../../src/modes/utils/ui-helpers";
 import { OAuthManualInputManager } from "@oh-my-pi/pi-coding-agent/modes/oauth-manual-input";
 import {
+	cfgDisplayRequestStatusDelaySeconds,
 	cfgTerminalShowImages,
 	cfgTuiRenderSvg,
 	type ToolActivityMode,
@@ -378,6 +379,7 @@ export function createInteractiveModeContext(
 		showWorking: vi.fn((kind: WorkingKind) => {
 			working = kind;
 		}),
+		askBtwWhileWorking: vi.fn(async () => false),
 		clearWorking: vi.fn((kind?: WorkingKind) => {
 			if (working === undefined || (kind !== undefined && working !== kind)) return false;
 			working = undefined;
@@ -432,8 +434,12 @@ export function createInteractiveModeContext(
 		get effectiveHideThinkingBlock() {
 			return this.hideThinkingBlock;
 		},
-		get assistantImagesVisible() {
-			return display.showImages();
+		figureDisplay: {
+			showImages: display.showImages,
+			renderSvg: () => cfgTuiRenderSvg.get(contextSettings),
+			renderEmbeds: () => false,
+			figureCell: () => undefined,
+			figureRows: () => undefined,
 		},
 		tableChartsVisible: true,
 		hasDisplayableThinkingContent: false,
@@ -535,6 +541,7 @@ export function createInteractiveModeContext(
 		mcpMarkdown: signal(false),
 		readPreview: signal(cfgReadToolResultPreview.get(contextSettings)),
 		usageItems: signal(usageItems(contextSettings)),
+		requestDelayMs: signal(cfgDisplayRequestStatusDelaySeconds.get(contextSettings) * 1000),
 	};
 	const messages: MessageFaceEnv = {
 		expanded: display.toolOutputExpanded,

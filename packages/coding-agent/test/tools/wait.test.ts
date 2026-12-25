@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import {
 	type Agent,
 	type AgentMessage,
+	type AgentToolContext,
 	type AgentToolResult,
 	TOOL_INTERRUPT_ABORT_REASON,
 } from "@oh-my-pi/pi-agent-core";
@@ -18,6 +19,7 @@ import { USER_AWAIT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-awaits";
 import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
+import { computeOwnerWake } from "@oh-my-pi/pi-coding-agent/session/owner-wake";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { cfgWaitIdleTimeout } from "@oh-my-pi/pi-coding-agent/tools/settings";
@@ -361,6 +363,31 @@ describe("wait", () => {
 		expect(report(result)).toContain("Delivery: delivered by this wait — it finished while you were waiting.");
 		expect(report(result)).not.toContain("with the rest of its wave");
 		expect(report(result)).not.toContain("not auto-delivered");
+	});
+
+	test("a wait issued from inside a job neither waits on nor watches it, so the job keeps holding the run", async () => {
+		const manager = quietManager();
+		const cell = Promise.withResolvers<string>();
+		const cellId = manager.register("eval", "cell", async () => cell.promise, {
+			ownerId: "Main",
+			toolCallId: "eval-call",
+		});
+		const subagent = runningJob(manager, "subagent");
+		// A backgrounded cell's bridged `tool.wait({})`.
+		const bridged = { parentToolCallId: "eval-call" } as AgentToolContext;
+		const waiting = new WaitTool(session(manager)).execute("bridged-wait", {}, undefined, undefined, bridged);
+		await flushMicrotasks();
+		// Watched, the cell would stop holding Main's run: once the subagent settled,
+		// `-p --wait-async` would end the run and cancel the cell.
+		expect(computeOwnerWake(manager, undefined, "Main").jobs).toContain(cellId);
+		subagent.resolve("found it");
+		const result = await waiting;
+		expect(result.details?.jobs?.map(job => job.id)).toEqual([subagent.id]);
+		expect(computeOwnerWake(manager, undefined, "Main")).toMatchObject({ jobs: [cellId], jobsWake: true });
+		// The cell's next wait has nothing left instead of blocking on the cell itself.
+		const again = new WaitTool(session(manager)).execute("bridged-wait-2", {}, undefined, undefined, bridged);
+		expect(report(await again)).toContain("Nothing to wait for");
+		cell.resolve("done");
 	});
 
 	test("a wait on a wave ends only once its last job settles, reporting the result held before the wait", async () => {
@@ -1626,6 +1653,59 @@ describe("wait", () => {
 			const parentWait = waitAs("Main", manager);
 			childRun.resolve("done");
 			expect((await parentWait).details?.jobs?.[0]).toMatchObject({ id: "Child", status: "completed" });
+		});
+
+		describe("under a parent waiting on several subagents' results", () => {
+			/** Registers `Main` and running subagents `ids`, and has `Main` wait on their jobs; `finish` settles them all. */
+			function parentWaitsOn(ids: readonly string[]) {
+				const registry = AgentRegistry.global();
+				const manager = quietManager();
+				const session = () => new LiveSession().session;
+				registry.register({ id: "Main", displayName: "Main", kind: "main", session: session(), status: "running" });
+				const runs = ids.map(id => {
+					registry.register({ id, displayName: id, kind: "sub", parentId: "Main", session: session() });
+					const run = Promise.withResolvers<string>();
+					manager.register("task", id, async () => run.promise, { id, agentId: id, ownerId: "Main" });
+					return run;
+				});
+				const parentWait = waitAs("Main", manager);
+				const finish = async () => {
+					for (const run of runs) run.resolve("done");
+					return parentWait;
+				};
+				return { manager, finish };
+			}
+
+			test("the last subagent to wait is told at once, while the first waits as long as the other can finish", async () => {
+				const { manager, finish } = parentWaitsOn(["First", "Last"]);
+				// Last's answer still counts as a message First may reply to.
+				await send("First", "Last", "which interface?");
+				await send("Last", "First", "the one in auth.ts");
+				const firstWait = waitAs("First", manager);
+				expect(await stillPending(firstWait)).toBe(true);
+				const text = await idleText(waitAs("Last", manager));
+				expect(text).toContain("`First` is waiting on you (via `Main`)");
+				expect(text).toContain("`Main` is waiting on you");
+				// Last goes on, so its result can still reach the parent and First keeps waiting for it.
+				expect(await stillPending(firstWait)).toBe(true);
+				await send("Main", "First", "go");
+				await firstWait;
+				await finish();
+			});
+
+			test("the subagent whose wait closes a ring of questions is told at once", async () => {
+				const { manager, finish } = parentWaitsOn(["A", "B", "C"]);
+				await send("A", "B", "is the schema final?");
+				await send("B", "C", "is the parser done?");
+				await send("C", "A", "which fields changed?");
+				const waiting = [waitAs("A", manager), waitAs("B", manager)];
+				expect(await stillPending(Promise.race(waiting))).toBe(true);
+				expect(await idleText(waitAs("C", manager))).toContain("`A` is waiting on you");
+				await send("C", "B", "yes");
+				await send("B", "A", "yes");
+				await Promise.all(waiting);
+				await finish();
+			});
 		});
 	});
 });

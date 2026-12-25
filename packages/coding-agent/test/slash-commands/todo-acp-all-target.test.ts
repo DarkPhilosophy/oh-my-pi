@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { handleTodoAcp } from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/todo";
 import type { ParsedSlashCommand, SlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
-import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
+import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 
 // The headless dispatcher shares the user-facing `/todo` verbs with the TUI. A
 // task whose text contains "all" is the trap: `all` must address the whole list

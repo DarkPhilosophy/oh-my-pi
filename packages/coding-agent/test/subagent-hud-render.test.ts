@@ -1202,6 +1202,19 @@ describe("InteractiveMode subagent observer UI sync", () => {
 		expect(hudText()).toContain("more — expand");
 	});
 
+	it("hides a pinned agent's model badge without waiting for another progress update", async () => {
+		cfgTaskShowResolvedModelBadge.override(session.settings, true);
+		await start();
+		const payload = makeProgressPayload("Reviewer", 0, "Review", true);
+		await emitProgress({ ...payload, progress: { ...payload.progress, resolvedModelIdentity: "provider/model" } });
+		expect(hudText()).toContain("provider/model");
+
+		cfgTaskShowResolvedModelBadge.override(session.settings, false);
+		await Promise.resolve();
+		expect(hudText()).not.toContain("provider/model");
+		expect(hudText()).toContain("Reviewer");
+	});
+
 	it("advances a quiet call's elapsed marker from the terminal clock and drops it for an identical new call", async () => {
 		cfgDisplaySubagentLivePreview.override(session.settings, true);
 		await start();
@@ -1225,5 +1238,10 @@ describe("InteractiveMode subagent observer UI sync", () => {
 		expect(hudText()).not.toContain("bash: sleep 40 ·");
 		vi.advanceTimersByTime(6_000);
 		expect(hudText()).toContain("bash: sleep 40 ·");
+
+		cfgDisplaySubagentLivePreview.override(session.settings, false);
+		await Promise.resolve();
+		expect(hudText()).not.toContain("bash: sleep 40");
+		expect(hudText()).toContain("Sleeper");
 	});
 });

@@ -16,9 +16,9 @@ function kitty(rows = 12): Vt {
 		rows,
 		images: {
 			takeSequences: screen => {
-				if (held.has(screen)) return "";
+				if (held.has(screen)) return { uploads: "", commands: "" };
 				held.add(screen);
-				return kittyTransmit(PNG, IMAGE.id);
+				return { uploads: kittyTransmit(PNG, IMAGE.id), commands: "" };
 			},
 			enteredAlternate: () => {
 				held.delete("alternate");

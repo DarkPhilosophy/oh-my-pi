@@ -10,18 +10,18 @@ import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { isShellTrace } from "@oh-my-pi/pi-wire";
+import type { JobWidgetView } from "../../../../src/tools/details/job-widget";
 import type { ShellStream } from "../../../../src/tools/shell-steps";
 import { attachShellTrace } from "../../../../src/tools/shell-viz";
 import { nativeShell } from "../../../helpers/native-shell";
 import {
-	type JobsPanelDetail,
 	JobsPanel,
+	type JobsPanelDetail,
 	type JobsPanelJob,
 	type JobsPanelSnapshot,
 	type JobsPanelSource,
 } from "../../../../src/ui/overlays/pickers/jobs-panel";
-import type { JobWidgetView } from "../../../../src/tools/details/job-widget";
-import { type Driver, keyFromRaw, nodeAtKeypath, pickerSuite } from "./harness";
+import { keyFromRaw, nodeAtKeypath } from "../harness";
 
 // The capture's own clock (its cases ran in order: `jobs` moved it 1.5s for the rest).
 const NOW = 1_900_000_000_000;
@@ -250,49 +250,6 @@ const DETAILS: Record<string, JobsPanelDetail> = {
 	"bash-3": { command: "echo hi", pids: [], exitCode: 0, output: "" },
 	"bash-sub": { command: "ls\t-la", pids: [], output: "\x1b[31mred\x1b[0m\n" },
 };
-
-pickerSuite({
-	dir: "overlays/jobs-panel",
-	mount(caseName) {
-		const clock = signal(caseName === "jobs" ? NOW : NOW + 1_500);
-		const refresh = signal(0);
-		let evicted = false;
-		const load = (): JobsPanelSnapshot =>
-			caseName === "empty" ? { running: [], recent: [] } : evicted ? { ...JOBS, recent: [] } : JOBS;
-		const source: JobsPanelSource = {
-			load,
-			inspect: id => DETAILS[id],
-			...(caseName === "read-only-selected" ? {} : { cancel() {} }),
-			close() {},
-		};
-		const selected =
-			caseName === "read-only-selected" ? "bash-sub" : caseName === "evicted-held" ? "bash-2" : undefined;
-		const action =
-			(act: string, key = "") =>
-			(d: Driver) =>
-				void d.emit({ type: "action", key, act, mods: [] });
-		return {
-			view: () => <JobsPanel source={source} selected={selected} refresh={refresh} now={() => clock()} />,
-			focus: d => d.root,
-			steps: {
-				"select bash-2": d => void d.emit({ type: "select", key: TABS_PATH, item: "bash-2" }),
-				"time +1.5s": () => {
-					clock.set(clock() + 1_500);
-				},
-				follow: action("follow"),
-				"source pick": action("source:output"),
-				"select bash-1": d => void d.emit({ type: "select", key: TABS_PATH, item: "bash-1" }),
-				cancel: d => d.press("x"),
-				"command event": action("view:steps"),
-				evict: () => {
-					evicted = true;
-					refresh.set(refresh() + 1);
-				},
-				down: d => d.press("\x1b[B"),
-			},
-		};
-	},
-});
 
 test("terminal jobs sheet frames its output and only advertises cancellation for a cancellable selection", () => {
 	const env = staticEnvironment(loadThemeSync("dark"), { now: NOW });

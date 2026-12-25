@@ -163,7 +163,7 @@ describe("outer startup collaboration gate", () => {
 		vi.spyOn(registry, "publishCollabHost").mockImplementation((source, options) =>
 			publish(source, { ...options, dir: testSession.tempDir }),
 		);
-		vi.spyOn(ModelRegistry.prototype, "refreshInBackground").mockImplementation(() => { });
+		vi.spyOn(ModelRegistry.prototype, "refreshInBackground").mockImplementation(() => {});
 		vi.spyOn(pluginHelpers, "preloadPluginRoots").mockResolvedValue(undefined);
 		const enteredReplay = Promise.withResolvers<InteractiveMode>();
 		const releaseReplay = Promise.withResolvers<void>();
@@ -172,7 +172,7 @@ describe("outer startup collaboration gate", () => {
 		const startupFailure = new Error("initial replay failed");
 		const finished = new Error("finished observing startup");
 		const renderInitialMessages = InteractiveMode.prototype.renderInitialMessages;
-		vi.spyOn(InteractiveMode.prototype, "renderInitialMessages").mockImplementation(async function(
+		vi.spyOn(InteractiveMode.prototype, "renderInitialMessages").mockImplementation(async function (
 			this: InteractiveMode,
 			options,
 		) {
@@ -212,7 +212,7 @@ describe("outer startup collaboration gate", () => {
 				await options.sessionManager?.close();
 				return {
 					session: testSession.session,
-					setToolUIContext: () => { },
+					setToolUIContext: () => {},
 					extensionsResult: options.preloadedExtensions,
 					eventBus: options.eventBus,
 				};
@@ -459,10 +459,9 @@ describe("startup prepaint frame", () => {
 			const question = "Approve this section and the complete design for writing the spec?";
 			const ask = mode.getToolUIContext()?.askDialog;
 			if (!ask) throw new Error("Expected the initialized local ask surface");
-			const pending = ask(
-				[{ id: "approve", question, options: [{ label: "Approve" }, { label: "Revise" }] }],
-				{ signal: abort.signal },
-			);
+			const pending = ask([{ id: "approve", question, options: [{ label: "Approve" }, { label: "Revise" }] }], {
+				signal: abort.signal,
+			});
 			const questionShown = (screen: string[]) =>
 				screen.some(row => row.includes(question) && !row.includes("Ask hidden"));
 			await term.waitFor(questionShown, 2000);
@@ -1064,7 +1063,10 @@ describe("startup prepaint frame", () => {
 		const hud = seamRows("HUD", 8);
 		try {
 			for (let i = 0; i < markers.length; i += 4) {
-				const text = markers.slice(i, i + 4).map(marker => `${marker} ${"wrap across the terminal columns ".repeat(9)}`).join("\n\n");
+				const text = markers
+					.slice(i, i + 4)
+					.map(marker => `${marker} ${"wrap across the terminal columns ".repeat(9)}`)
+					.join("\n\n");
 				shell.transcript.settle(shell.transcript.append(() => jsx("md", { text })));
 				shell.host?.renderNow();
 			}
@@ -1317,8 +1319,7 @@ describe("startup prepaint frame", () => {
 				selectedEntries: 1,
 				totalUnseenEntries: 1,
 				latestVersion: "9.9.9",
-				changeCount: entries.length,
-				categoryCounts: {},
+				groups: [],
 			});
 			const visible = (): string[] => term.text().match(/Changelog entry \d+/g) ?? [];
 			await term.waitFor(() => !frame.welcome.live() && visible().length === entries.length);

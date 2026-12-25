@@ -41,11 +41,14 @@ describe("resolveRelayKind", () => {
 			"browser.relayBrowser": "firefox",
 			"browser.relayUrl": webSocketUrl,
 		});
-		const expected = { kind: "firefox-relay", webSocketUrl };
+		const expected = { kind: "firefox-relay" as const, webSocketUrl };
 		expect(await resolveBrowserKind({ action: "open" }, session, {})).toEqual(expected);
 		expect(await resolveBrowserKind({ action: "open", app: "relay" }, session, {})).toEqual(expected);
 		expect(
-			await resolveBrowserKind({ action: "open" }, session, { PI_BROWSER_RELAY: "only", PI_PANEL_RELAY_URL: cdpUrl }),
+			await resolveBrowserKind({ action: "open" }, session, {
+				PI_BROWSER_RELAY: "only",
+				PI_PANEL_RELAY_URL: cdpUrl,
+			}),
 		).toEqual({ kind: "relay", cdpUrl });
 	});
 });
@@ -164,26 +167,26 @@ describe("browser prelude relay guidance", () => {
 			kind: BrowserKindTag;
 			says: string;
 		}[] = [
-				{
-					// The block goes to the model provider: a token in the URL must not.
-					settings: { "browser.cdpUrl": "http://user:pw@127.0.0.1:9333/?token=s3cret" },
-					env: {},
-					kind: "connected",
-					says: "open in the browser at `browser.cdpUrl` (http://127.0.0.1:9333/?token=%5Bredacted%5D) instead",
-				},
-				{
-					settings: {},
-					env: { TERN_PANE_SOCKET: "/tmp/tern.sock", TERN_PANE: "1" },
-					kind: "tern",
-					says: "omp's own Tern picture-in-picture instead",
-				},
-				{
-					settings: {},
-					env: { CMUX_SOCKET_PATH: "/tmp/cmux.sock" },
-					kind: "cmux",
-					says: "omp's own cmux browser surface instead",
-				},
-			];
+			{
+				// The block goes to the model provider: a token in the URL must not.
+				settings: { "browser.cdpUrl": "http://user:pw@127.0.0.1:9333/?token=s3cret" },
+				env: {},
+				kind: "connected",
+				says: "open in the browser at `browser.cdpUrl` (http://127.0.0.1:9333/?token=%5Bredacted%5D) instead",
+			},
+			{
+				settings: {},
+				env: { TERN_PANE_SOCKET: "/tmp/tern.sock", TERN_PANE: "1" },
+				kind: "tern",
+				says: "omp's own Tern picture-in-picture instead",
+			},
+			{
+				settings: {},
+				env: { CMUX_SOCKET_PATH: "/tmp/cmux.sock" },
+				kind: "cmux",
+				says: "omp's own cmux browser surface instead",
+			},
+		];
 		for (const { settings, env, kind, says } of cases) {
 			for (const key of ENV_KEYS) delete process.env[key];
 			Object.assign(process.env, env);

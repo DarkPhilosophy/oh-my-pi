@@ -28,7 +28,11 @@ import type {
 } from "../modes/rpc/rpc-types";
 import { NO_SESSION_FEATURES, sessionFeatures } from "../modes/rpc/session-features";
 import { cfgContinueShortcuts } from "../modes/settings";
-import { buildAvailableSlashCommands, getClientOwnedBuiltinSlashCommands } from "../slash-commands/available-commands";
+import {
+	buildAvailableSlashCommands,
+	getClientOwnedBuiltinSlashCommands,
+	NO_HOST_FEATURES,
+} from "../slash-commands/available-commands";
 import type { TodoPhase } from "../tools/details/todo";
 import { calculateTokensPerSecond } from "../utils/token-rate";
 import type { AgentSession, AgentSessionEvent, ModelCycleResult, QueueMode, SessionStats } from "./agent-session";
@@ -269,7 +273,7 @@ export class LocalSessionHandle implements SessionHandle {
 		}
 	}
 	async getAvailableCommands(): Promise<RpcAvailableSlashCommand[]> {
-		return buildAvailableSlashCommands(this.#session);
+		return buildAvailableSlashCommands(this.#session, NO_HOST_FEATURES);
 	}
 	subscribe(listener: SessionHandleListener): () => void {
 		return this.#session.subscribe(event => listener(event));

@@ -112,9 +112,10 @@ export async function resolveDaemonInteractiveResume(
 		};
 	}
 	const folder = await SessionManager.listForPicker(cwd, parsed.sessionDir);
-	const allSessions = folder.sessions.length === 0 ? await SessionManager.listAllForPicker() : undefined;
+	const allSessions =
+		folder.sessions.length === 0 ? await SessionManager.listAllForPicker(undefined, parsed.sessionDir) : undefined;
 	await initTheme();
-	const selectSession = await loadSessionPicker();
+	const selectSession = await loadSessionPicker({ sessionDir: parsed.sessionDir });
 	const selected = await selectSession(folder.sessions, { completeSessions: folder.complete, allSessions }).finally(
 		stopThemeWatcher,
 	);

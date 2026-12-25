@@ -108,7 +108,7 @@ describe("AgentSession advisor toggle", () => {
 			await session?.dispose();
 		} finally {
 			restoreEnv();
-			await tempDir?.remove().catch(() => { });
+			await tempDir?.remove().catch(() => {});
 		}
 	});
 
@@ -231,8 +231,8 @@ describe("AgentSession advisor toggle", () => {
 			output: (text: string) => {
 				output = text;
 			},
-			refreshCommands: () => { },
-			reloadPlugins: async () => { },
+			refreshCommands: () => {},
+			reloadPlugins: async () => {},
 		};
 		await executeAcpBuiltinSlashCommand("/advisor dump raw", runtime);
 		expect(output).toContain("Original shared watchdog rule.");
@@ -268,7 +268,7 @@ describe("AgentSession advisor toggle", () => {
 
 	it("refreshes the live advisor when only the advisor route changes", async () => {
 		const routing = () =>
-			(session.getAdvisorAgent()?.state.model.compat as { openRouterRouting?: { only?: string[] } } | undefined)
+			(session.getAdvisorAgent()?.requireModel().compat as { openRouterRouting?: { only?: string[] } } | undefined)
 				?.openRouterRouting?.only;
 		session.settings.setModelRole("advisor", "openrouter/z-ai/glm-4.7@cerebras");
 		expect(session.setAdvisorEnabled(true)).toBe(true);
@@ -411,8 +411,8 @@ describe("AgentSession advisor toggle", () => {
 			output: text => {
 				output.push(text);
 			},
-			refreshCommands: () => { },
-			reloadPlugins: async () => { },
+			refreshCommands: () => {},
+			reloadPlugins: async () => {},
 		});
 		const status = output.join("\n");
 		expect(status).toMatch(new RegExp(`Reviewer[^\\n]*${selector}[^\\n]*unavailable`));
@@ -1301,7 +1301,7 @@ describe("AgentSession advisor toggle", () => {
 
 	/** Hold the initial cost scan at `restore`, passing its options to `onLoad`. */
 	function holdCostRestore(
-		onLoad: (options: advisorModule.LoadAdvisorTranscriptCostsOptions | undefined) => Promise<void> | void = () => { },
+		onLoad: (options: advisorModule.LoadAdvisorTranscriptCostsOptions | undefined) => Promise<void> | void = () => {},
 	) {
 		const restore = Promise.withResolvers<Map<string, number>>();
 		vi.spyOn(advisorModule, "loadAdvisorTranscriptCosts").mockImplementation(async (_file, options) => {
@@ -1486,7 +1486,7 @@ describe("AgentSession advisor toggle", () => {
 			expect(branchSession.getAdvisorCost()).toBe(0);
 		} finally {
 			await branchSession.dispose();
-			await branchDir.remove().catch(() => { });
+			await branchDir.remove().catch(() => {});
 		}
 	});
 
@@ -1513,7 +1513,7 @@ describe("AgentSession advisor toggle", () => {
 			expect(branchSession.getAdvisorCost()).toBeCloseTo(0.25, 8);
 		} finally {
 			await branchSession.dispose();
-			await branchDir.remove().catch(() => { });
+			await branchDir.remove().catch(() => {});
 		}
 	});
 

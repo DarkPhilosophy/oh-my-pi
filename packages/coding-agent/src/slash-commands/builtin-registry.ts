@@ -12,6 +12,7 @@ import {
 	buildCompactArgumentCompletions,
 	buildCompactInlineHint,
 	buildDirectoryArgumentCompletions,
+	buildDoseArgumentCompletions,
 	buildEffortArgumentCompletions,
 	buildEffortInlineHint,
 	buildLocalFileArgumentCompletions,
@@ -151,6 +152,7 @@ export const BUILTIN_SLASH_COMMAND_DEFS: ReadonlyArray<BuiltinSlashCommand> = BU
 		name: command.name,
 		aliases: command.aliases,
 		allowArgs: command.allowArgs === true,
+		allowFileArgs: command.allowFileArgs,
 		modelArgument: command.modelArgument,
 		// Getter: some descriptions name keys, formatted at read time (theme/preset may change).
 		get description() {
@@ -195,9 +197,11 @@ function materializeTuiBuiltinSlashCommand(
 				? buildDirectoryArgumentCompletions()
 				: runtime && cmd.name === "local"
 					? buildLocalFileArgumentCompletions(runtime)
-					: runtime && cmd.modelArgument
-						? buildModelRoleCompletions(runtime)
-						: undefined;
+					: runtime && cmd.name === "dose"
+						? buildDoseArgumentCompletions(runtime)
+						: runtime && cmd.modelArgument
+							? buildModelRoleCompletions(runtime)
+							: undefined;
 		if (complete) materialized.getArgumentCompletions = complete;
 		if (inlineHint) materialized.getInlineHint = buildStaticInlineHint(inlineHint);
 	}
@@ -370,9 +374,13 @@ export function lookupBuiltinSlashCommand(name: string): SlashCommandSpec | unde
 	return BUILTIN_SLASH_COMMAND_LOOKUP.get(name);
 }
 
-/** Return the deterministic owner for a builtin in a daemon-attached TUI. */
+/** Who runs a builtin in a daemon-attached TUI; one that needs a host feature stays with the client, as the daemon has none. */
+export function builtinSlashCommandOwner(command: SlashCommandSpec): BuiltinSlashCommandOwner {
+	return command.owner ?? (command.handle && !command.hostFeature ? "daemon" : "client");
+}
+
+/** {@link builtinSlashCommandOwner} by name or alias. */
 export function getBuiltinSlashCommandOwnership(name: string): BuiltinSlashCommandOwner | undefined {
 	const command = lookupBuiltinSlashCommand(name.trim().toLowerCase());
-	if (!command) return undefined;
-	return command.owner ?? (command.handle ? "daemon" : "client");
+	return command && builtinSlashCommandOwner(command);
 }

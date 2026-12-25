@@ -67,7 +67,7 @@ function scriptResult(name: string, args: unknown, result: AgentToolResult) {
 	const value = bridgeValueFromToolResult(name, args, result);
 	const text = typeof value === "string" ? value : value.text;
 	const details = isRecord(result.details) ? result.details : {};
-	if (typeof value !== "string" && value.hasError) throw new ToolError(text || `${name} failed`);
+	if (typeof value !== "string" && value.isError) throw new ToolError(text || `${name} failed`);
 	const meta = isRecord(details.meta) ? details.meta : {};
 	const truncation = isRecord(meta.truncation) ? meta.truncation : undefined;
 	return {

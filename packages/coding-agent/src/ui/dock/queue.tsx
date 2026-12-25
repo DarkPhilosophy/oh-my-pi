@@ -12,8 +12,6 @@
  *   follow-up previews with counted collapse and a shared footer hint.
  */
 import { computed, type JSXNode, signal } from "@oh-my-pi/pi-tui";
-import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
-import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { RichText } from "@oh-my-pi/pi-wire";
 import { richTextToSpans } from "../../atoms";
 import "../styles/dock";

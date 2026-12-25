@@ -5,7 +5,7 @@ import { MAIN_AGENT_RULE_NAME, SUB_AGENT_RULE_NAME } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { validateAgentAccountPools } from "../config/account-pools";
 import type { Model } from "@oh-my-pi/pi-ai";
-import { assertModelFitsTaskEffortCeiling } from "../thinking/levels";
+import { assertModelFitsTaskEffortCeiling, capEffortCeilingAtParent } from "../thinking/levels";
 import type { ModelRegistry } from "../config/model-registry";
 import {
 	formatModelStringWithRouting,
@@ -40,6 +40,7 @@ import { extractSessionInit, hasConversationalHistory, SessionManager } from "..
 import { customSessionStorage, type SessionStorage } from "../session/session-storage";
 import type { EventBus } from "../utils/event-bus";
 import {
+	agentSpotlightSettings,
 	attachIrcWakeTurnMonitor,
 	cacheRetentionSettings,
 	compactionThresholdSettings,
@@ -62,7 +63,7 @@ import {
 	PerCallModelUnavailableError,
 	type PerCallModelGrants,
 } from "./model-approval";
-import { cfgTaskAgentAccountPools, taskEffortCeiling } from "./settings";
+import { cfgTaskAgentAccountPools, cfgTaskCapEffortAtParent, taskEffortCeiling } from "./settings";
 import type { AgentDefinition } from "./types";
 
 /**
@@ -431,6 +432,8 @@ export async function revivePersistedSubagent(
 			: undefined),
 		...compactionThresholdSettings(init.compactionThreshold),
 		...cacheRetentionSettings(init.cacheRetention),
+		// Like the experiment switch itself, read live: a resumed session follows the current settings.
+		...agentSpotlightSettings(spec.settings, init.agent),
 	});
 	// Restore the `subagent:<id>` fallback chain the spawn installed; the
 	// transcript alone cannot rebuild it (multi-model agent patterns and
@@ -475,6 +478,14 @@ export async function revivePersistedSubagent(
 			})
 		: undefined;
 	const mcpProxyTools = mcpFollower?.proxyTools() ?? [];
+	// A spawn whose `effort` hint was held to task.maxEffort / task.maxEffortByModel, and a per-call worker, keep the
+	// live ceiling, so a later level change or retry fallback stops there as before the revive; the parent's effort
+	// caps it again on top unless task.capEffortAtParent is now off. Older files carry neither mark.
+	const taskCeiling = init.taskEffortCeiling || assertApprovedModel ? taskEffortCeiling(spec.settings) : undefined;
+	const thinkingLevelCeiling =
+		init.parentEffortCeiling && cfgTaskCapEffortAtParent.get(spec.settings)
+			? capEffortCeilingAtParent(taskCeiling, init.parentEffortCeiling)
+			: taskCeiling;
 
 	let session: AgentSession;
 	try {
@@ -512,14 +523,10 @@ export async function revivePersistedSubagent(
 			parentAgentId: ref.parentId,
 			rootSessionId: spec.rootSessionId,
 			oauthAccountPools,
-			// A spawn whose `effort` hint was held to task.maxEffort / task.maxEffortByModel keeps the live ceiling,
-			// so a later level change or retry fallback stops there, as before the revive. Older files carry no mark.
-			...(init.taskEffortCeiling ? { thinkingLevelCeiling: taskEffortCeiling(spec.settings) } : {}),
-			// A per-call model is held to the operator's current grants, not the transcript's,
-			// never switches models, and keeps the live task.maxEffort / task.maxEffortByModel ceiling the spawn ran under.
+			...(thinkingLevelCeiling !== undefined ? { thinkingLevelCeiling } : {}),
+			// A per-call model is held to the operator's current grants, not the transcript's, and never switches models.
 			...(assertApprovedModel
 				? {
-						thinkingLevelCeiling: taskEffortCeiling(spec.settings),
 						disableModelFallback: true,
 						disableServerSideFallback: true,
 						assertDispatchModel: (model: Model) => {
@@ -559,8 +566,9 @@ export async function revivePersistedSubagent(
 						preloadedCustomToolPaths: [],
 					}
 				: {
-						// Own discovery would connect every configured server; a scoped subagent only reuses the process manager.
-						enableMCP: !mcpManager && mcpServers === undefined,
+						// Own discovery only runs when both mcpManager and mcpServers are unset (sdk.ts: ownsMCPDiscovery);
+						// keeping enableMCP enabled lets the session expose the reused process manager to mcp:// and skill://.
+						enableMCP: mcpServers?.length !== 0,
 						mcpManager,
 						mcpServers,
 						mcpTools: mcpProxyTools.length > 0 ? mcpProxyTools : undefined,

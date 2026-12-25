@@ -204,6 +204,7 @@ interface ForkTerminalDependencies {
  * (`--profile`, `--model`, `--thinking`, `--prompt-cache-key`) or that would
  * re-point it at a stale scope (`--config`/`--cwd`/`--provider`; the child
  * gets the effective overlays via `PI_CONFIG_FILES` and the session cwd).
+ * `--resume-prefix` names the parent's launcher wrapper, which the child does not run under.
  */
 const FORK_LAUNCH_OVERRIDES: Readonly<Record<string, true>> = {
 	"--config": true,
@@ -212,6 +213,7 @@ const FORK_LAUNCH_OVERRIDES: Readonly<Record<string, true>> = {
 	"--profile": true,
 	"--prompt-cache-key": true,
 	"--provider": true,
+	"--resume-prefix": true,
 	"--thinking": true,
 };
 
@@ -2456,7 +2458,7 @@ export class CommandController {
 				const method = completedCompactionMethod(result, effectiveMode);
 				// Shakes edit only the model context and append their own divider; the transcript stays.
 				if (method !== "shake" && method !== "spotlight") {
-					this.ctx.rebuildChatFromMessages();
+					this.ctx.rebuildChatFromMessages({ reuseRows: true });
 					// Rebuilding resets the transcript's emission ledger (#12140).
 					this.ctx.shell.host?.replayHistory({ preserveDock: true });
 				}
@@ -2823,14 +2825,16 @@ function resolveAggregateStatus(limits: UsageLimit[]): AggregateDisplayStatus {
 	return "exhausted";
 }
 
-function formatAggregateAmount(limits: UsageLimit[]): string {
+function formatAggregateAmount(limits: UsageLimit[], uiTheme: Theme): string {
 	const fractions = limits
 		.map(limit => resolveUsedFraction(limit))
 		.filter((value): value is number => value !== undefined);
 	if (fractions.length === limits.length && fractions.length > 0) {
-		const sum = fractions.reduce((total, value) => total + value, 0);
-		const avgRemaining = Math.max(0, ((limits.length - sum) / limits.length) * 100);
-		return `${formatNumber(avgRemaining)}% free`;
+		const avgUsed = fractions.reduce((total, value) => total + value, 0) / limits.length;
+		// Clamped per account: one past its limit takes nothing from what the others have left.
+		const avgFree = fractions.reduce((total, value) => total + Math.max(0, 1 - value), 0) / limits.length;
+		if (avgFree === 0 && avgUsed > 1) return uiTheme.fg("error", `${formatNumber(avgUsed * 100)}% used`);
+		return `${formatNumber(avgFree * 100)}% free`;
 	}
 
 	const amounts = limits
@@ -3197,19 +3201,16 @@ export function renderUsageReports(
 			});
 			const sortedLimits = entries.map(entry => entry.limit);
 			const sortedReports = entries.map(entry => entry.report);
-			const aggregateAmount = formatAggregateAmount(sortedLimits);
-			// Only prefix "combined" when the aggregate is a real combined percentage
-			// (every limit has a fraction). Used-only absolute amounts yield an empty
-			// aggregate; prefixing them produced a bogus 9-char "combined " cell.
-			const allHaveFraction = sortedLimits.every(limit => resolveUsedFraction(limit) !== undefined);
+			const aggregateAmount = formatAggregateAmount(sortedLimits, uiTheme);
+			const fractions = sortedLimits.map(resolveUsedFraction);
+			const single = fractions.length === 1;
+			// The bar already names one account's free share, but stays full past its limit. Several accounts
+			// get "combined" only for a real combined percentage: used-only absolute amounts have no aggregate.
+			const shownByBar = single && fractions[0] !== undefined && fractions[0] <= 1;
+			const combined = !single && aggregateAmount.length > 0 && !fractions.includes(undefined);
 			const amountText =
-				sortedLimits.length > 1 && aggregateAmount.length > 0
-					? allHaveFraction
-						? `combined ${aggregateAmount}`
-						: aggregateAmount
-					: resolveUsedFraction(sortedLimits[0]) === undefined
-						? aggregateAmount
-						: "";
+				(single && formatAllowance(sortedLimits[0]!)) ||
+				(shownByBar ? "" : combined ? `combined ${aggregateAmount}` : aggregateAmount);
 			return { group, sortedLimits, sortedReports, amountText };
 		});
 

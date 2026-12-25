@@ -33,7 +33,7 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import { widthEpoch } from "../../text/width";
 import type { FramePlan, HistoryBatch, Screen } from "../contract";
-import { dropCutImages, RESERVED_ROW, withoutClippedAnchor } from "../images/anchor";
+import { dropCutImages, RESERVED_ROW } from "../images/anchor";
 import { KITTY_MAX_ID, kittyReferences, placeKittyBands } from "../images/kitty";
 import { rasterDamage } from "../images/viewport";
 import type { CursorAnchor, ScreenSwitch } from "../io";
@@ -316,6 +316,9 @@ export class FrameWriter {
 	#fullscreen = false;
 	/** Rows on the alternate screen, null to repaint all. */
 	#altShown: string[] | null = null;
+	/** Visible cursor position on the alternate screen (row -1 when hidden). */
+	#altCursorRow = -1;
+	#altCursorCol = 0;
 	#altAnchors = false;
 	#altShownGraphics = false;
 	#altNormalized = new Map<string, NormalizedRow>();
@@ -826,11 +829,22 @@ export class FrameWriter {
 		readonly cursor: FramePlan["cursor"];
 	} {
 		this.#clipped = Math.max(0, frame.viewport.length - this.#rows);
-		const { rows, widths } = this.#normalizeViewport(frame.viewport, this.#columns, this.#clipped);
-		let cursor = frame.cursor;
+		let raw = frame.viewport;
+		let start = this.#clipped;
 		if (this.#clipped > 0) {
-			cursor = cursor && cursor.row >= this.#clipped ? { row: cursor.row - this.#clipped, col: cursor.col } : null;
+			// A tall dock can push even the first image rows out of the viewport; drop cut anchors before normalizing.
+			const cut = frame.viewport.slice(this.#clipped);
+			dropCutImages(cut, 0);
+			raw = cut;
+			start = 0;
 		}
+		const { rows, widths } = this.#normalizeViewport(raw, this.#columns, start);
+		const cursor =
+			this.#clipped > 0
+				? frame.cursor && frame.cursor.row >= this.#clipped
+					? { row: frame.cursor.row - this.#clipped, col: frame.cursor.col }
+					: null
+				: frame.cursor;
 		return { rows, widths, cursor };
 	}
 
@@ -880,7 +894,6 @@ export class FrameWriter {
 		if (history?.kind === "replay" && this.#topKnown() && this.#fills(history, viewport.length)) {
 			return this.#beginFill(clearing ? "rebuild" : "append", history, viewport, cursor, lead);
 		}
-		for (let k = 0; k < viewport.length; k++) viewport[k] = withoutClippedAnchor(viewport[k]!, k);
 		const past: string[] = [];
 		const pastWidths: (number | undefined)[] = [];
 		let pastGraphics = false;
@@ -928,7 +941,7 @@ export class FrameWriter {
 				}
 			}
 		}
-		for (let k = 0; k < past.length; k++) past[k] = withoutClippedAnchor(past[k]!, k);
+		dropCutImages(past, 0);
 		// History under an empty viewport ends with the row the cursor parks on, made by a line feed like
 		// every row past the bottom: the next frame (or the shell) writes there, never over history.
 		if (past.length > 0 && viewport.length === 0) {
@@ -1385,13 +1398,14 @@ export class FrameWriter {
 			let entry = nextNorm.get(raw) ?? prevNorm?.get(raw);
 			if (!entry) entry = normalizeRowMeta(raw, width);
 			nextNorm.set(raw, entry);
-			const text = withoutClippedAnchor(entry.text, row);
+			const { text } = entry;
 			anchors ||= text.includes("\x1b7\x1b[");
 			next.push(text);
 			nextWidths.push(entry.width);
 			altGraphics ||= entry.graphics;
 			altOsc66 ||= entry.osc66;
 		}
+		if (anchors) dropCutImages(next, 0);
 		this.#altNormalized = nextNorm;
 		this.#altNormalizedWidth = width;
 		this.#altNormalizedEpoch = epoch;
@@ -1435,11 +1449,19 @@ export class FrameWriter {
 		body += this.#removePlacements("alternate", height);
 		this.#altShown = next;
 		const show = cursor !== null && cursor.row >= 0 && cursor.row < height;
-		const park = show
-			? position(cursor.row, Math.min(cursor.col, width - 1))
-			: body || lead
-				? position(height - 1, 0)
-				: "";
+		let park = "";
+		if (show) {
+			const col = Math.min(cursor.col, width - 1);
+			// An unchanged frame writes nothing: tmux reads even a cursor move as pane activity.
+			if (body || lead || cursor.row !== this.#altCursorRow || col !== this.#altCursorCol) {
+				park = position(cursor.row, col);
+			}
+			this.#altCursorRow = cursor.row;
+			this.#altCursorCol = col;
+		} else {
+			if (body || lead) park = position(height - 1, 0);
+			this.#altCursorRow = -1;
+		}
 		this.#write(body, park, show, lead, next);
 	}
 
@@ -1451,6 +1473,8 @@ export class FrameWriter {
 	#paintBorrowed(frame: FramePlan, prefix = ""): void {
 		const height = this.#rows;
 		const tail = frame.viewport.slice(-height);
+		// The borrowed screen has neither a clipped prefix nor the normal screen's history.
+		dropCutImages(tail, 0);
 		const cut = frame.viewport.length - tail.length;
 		const tx = this.#resize;
 		const top = Math.min((tx?.full ? undefined : tx?.top) ?? height, height - tail.length);

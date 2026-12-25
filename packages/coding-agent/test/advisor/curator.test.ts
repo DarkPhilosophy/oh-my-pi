@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
-import type { AdvisorNote } from "@oh-my-pi/pi-tui/chat/messages";
+import type { AdvisorNote } from "../../src/session/transcript/messages";
 import { formatAdvisorBatchContent } from "../../src/advisor/advise-tool";
 import {
 	type AdvisorCuratorCandidate,

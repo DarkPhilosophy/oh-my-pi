@@ -19,6 +19,7 @@ import { countNewlines, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { PerFileDiffPreview } from "../../../tools/details/edit";
 import type { EditBodyPart, EditCard, EditTerm } from "../../tools/edit";
 import { displayPath } from "../../tools/file-common";
+import { shortenEmbeddedPaths } from "../../../utils/render-utils";
 import { diagnosticsRows, fileLink } from "./file-common";
 import { edgeRow, expandHint, formatEarlierLines, spinnerGlyph, viewportBodyRows, viewportPreviewRows } from "./frame";
 import { defineToolLook, toolProps } from "./look";
@@ -283,7 +284,10 @@ function filePreviewRows(
 	const body = (file: PerFileDiffPreview, budget = Infinity) => {
 		const message = file.error || file.notice;
 		return message
-			? wrap(theme.fg(file.error ? "error" : "dim", replaceTabs(sanitizeText(message))), inner).slice(-budget)
+			? wrap(
+					theme.fg(file.error ? "error" : "dim", shortenEmbeddedPaths(replaceTabs(sanitizeText(message)))),
+					inner,
+				).slice(-budget)
 			: streamRows(state, file.diff ?? "", file.path, inner, budget);
 	};
 	const hasBody = (file: PerFileDiffPreview): boolean => Boolean(file.diff || file.error || file.notice);
@@ -391,11 +395,11 @@ function partRows(state: PaintState, part: EditBodyPart, inner: number, width: n
 			return diffRows(theme, part.diff, part.path, state.expanded, inner, state.resultBudget);
 		case "error":
 			// Only the first line takes the error color (the old renderer colored the text before splitting it).
-			return replaceTabs(part.text)
+			return shortenEmbeddedPaths(replaceTabs(part.text))
 				.split("\n")
 				.map((line, index) => (index === 0 ? theme.fg("error", line) : line));
 		case "patchError":
-			return [theme.fg("error", truncate(replaceTabs(part.text), Math.max(1, width - 2)))];
+			return [theme.fg("error", truncate(shortenEmbeddedPaths(replaceTabs(part.text)), Math.max(1, width - 2)))];
 		case "note":
 			return [theme.fg("dim", part.text)];
 		case "diagnostics":

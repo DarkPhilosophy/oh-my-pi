@@ -155,7 +155,7 @@ describe("model chip glyphs", () => {
 			const eyes = `(${glyphs["icon.advisor"]} ${glyphs["icon.advisorClosed"]})`;
 			expect(paintStatus(pair, ["model"])).toContain(eyes);
 			expect(
-				segmentView("model", pair, settings, true)
+				segmentView("model", pair, settings)
 					?.spans.map(span => span.t)
 					.join(""),
 			).toContain(eyes);
@@ -227,7 +227,6 @@ function paintStatus(
 	now?: number,
 	override: Partial<StatusLineSettings> = {},
 ): string {
-	const theme = currentTheme();
 	return Bun.stripANSI(
 		printRows(
 			() =>
@@ -235,7 +234,6 @@ function paintStatus(
 					facts: signal(facts),
 					settings: () => ({ preset: "custom", leftSegments, rightSegments: [], ...override }),
 					placement: signal({ bar: "full", gap: false, autocomplete: false }),
-					nerd: () => theme.symbols.preset === "nerd",
 				}),
 			120,
 			{ now, motion: now !== undefined },

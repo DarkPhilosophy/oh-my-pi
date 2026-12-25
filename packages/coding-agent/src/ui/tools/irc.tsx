@@ -13,6 +13,8 @@ import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { formatTaskResultPreview } from "../../tools/task-result-preview";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import type { SecretObfuscator } from "../../secrets/obfuscator";
+import { providerMarkdown } from "../transcript/provider-text";
 import { cleanText } from "./agent-common";
 
 export interface IrcMessage {
@@ -47,7 +49,11 @@ export function ircTitle(card: IrcMessage, theme: Theme): string {
  * One IRC message as a card. `expanded` is the transcript's expand state. A note on the work around it:
  * standing in Tern's transcript, it folds into the work run before it instead of splitting it.
  */
-export function IrcMessageCard(props: { readonly message: IrcMessage; readonly expanded?: () => boolean }): JSXNode {
+export function IrcMessageCard(props: {
+	readonly message: IrcMessage;
+	readonly expanded?: () => boolean;
+	readonly obfuscator?: () => SecretObfuscator | undefined;
+}): JSXNode {
 	const card = props.message;
 	const raw = card.body ?? "";
 	const body = raw.trimStart().startsWith("<task-result ") ? formatTaskResultPreview(raw) : raw;
@@ -72,7 +78,7 @@ export function IrcMessageCard(props: { readonly message: IrcMessage; readonly e
 					<text spans={[{ s: "dim", t: "ago" }]} />
 				</row>
 			) : undefined}
-			{body.trim() ? <md text={body} /> : undefined}
+			{body.trim() ? <md {...providerMarkdown(body, props.obfuscator?.())} /> : undefined}
 		</card>
 	);
 }

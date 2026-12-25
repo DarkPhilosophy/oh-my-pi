@@ -6,7 +6,7 @@ import { AGENT_START, agentEnd, agentPause, assistantMessage, useControllerEnv }
 
 useControllerEnv();
 beforeEach(() => {
-	vi.spyOn(terminalSession, "notifyTerminal").mockImplementation(() => { });
+	vi.spyOn(terminalSession, "notifyTerminal").mockImplementation(() => {});
 });
 
 /** Main session's run state and the viewed session's streaming state are flags the tests drive. */
@@ -25,12 +25,12 @@ function createContext(options: { viewSessionIsMain?: boolean } = {}) {
 		viewSession: options.viewSessionIsMain
 			? undefined
 			: {
-				isCompacting: false,
-				getLastAssistantMessage: () => undefined,
-				get isStreaming() {
-					return state.viewIsStreaming;
+					isCompacting: false,
+					getLastAssistantMessage: () => undefined,
+					get isStreaming() {
+						return state.viewIsStreaming;
+					},
 				},
-			},
 	});
 	return { ctx, state, controller: new EventController(ctx) };
 }
@@ -93,7 +93,9 @@ describe("EventController agent_end teardown", () => {
 		await controller.handleEvent({
 			type: "auto_compaction_end",
 			action: "context-full",
+			result: undefined,
 			aborted: true,
+			willRetry: false,
 		});
 		expect(ctx.clearWorking).toHaveBeenCalledWith("compaction");
 		expect(ctx.working).toBeUndefined();

@@ -76,7 +76,7 @@ describe("SessionManager.continueRecent /new boundary", () => {
 	it("skips an explicit /new boundary on a different terminal and continues the latest non-empty session", async () => {
 		const oldFile = await persisted(cwd, "pre-new work");
 		const resumed = await SessionManager.continueRecent(cwd);
-		let freshFile: string | null = null;
+		let freshFile: string | undefined;
 		try {
 			await resumed.newSession();
 			freshFile = resumed.getSessionFile();

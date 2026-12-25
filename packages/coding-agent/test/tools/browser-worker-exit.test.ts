@@ -110,6 +110,7 @@ async function crashAndHoldRecovery(name: string): Promise<{ crash: string; rele
 
 /** Make the next resume's first CDP roundtrip run `during` first, as if the worker crashed mid-resume. */
 function crashOnResume(tab: WorkerTabSession, marker: string, during: () => Promise<void>): void {
+	if (!("browser" in tab.browser)) throw new Error("Expected a Chromium tab");
 	const target = tab.browser.browser.targets().find(t => t.type() === "page" && t.url().includes(marker))!;
 	const createCDPSession = target.createCDPSession.bind(target);
 	target.createCDPSession = async () => {

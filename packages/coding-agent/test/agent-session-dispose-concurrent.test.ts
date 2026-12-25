@@ -4,7 +4,7 @@ import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state
 import { MnemopiSessionState, setMnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
 import { logger, postmortem } from "@oh-my-pi/pi-utils";
 import type { AgentSessionConfig } from "../src/session/agent-session-types";
-import { useSessionHarness } from "./helpers/agent-session-8";
+import { stubTool, toolCallResponse, useSessionHarness } from "./helpers/agent-session-8";
 
 describe("AgentSession concurrent disposal", () => {
 	const harness = useSessionHarness();
@@ -51,7 +51,7 @@ describe("AgentSession concurrent disposal", () => {
 	});
 
 	it("starts independent writers together and closes persistence after their barrier", async () => {
-		const owned = new AsyncJobManager({ maxRunningJobs: 1, retentionMs: 1_000, onJobComplete: () => { } });
+		const owned = new AsyncJobManager({ maxRunningJobs: 1, retentionMs: 1_000, onJobComplete: () => {} });
 		const order: string[] = [];
 		const gate = Promise.withResolvers<void>();
 		const writer = (name: string) => async () => {
@@ -121,7 +121,7 @@ describe("AgentSession concurrent disposal", () => {
 
 	it("bounds post-prompt work that ignores abort", async () => {
 		vi.useFakeTimers();
-		const warn = vi.spyOn(logger, "warn").mockImplementation(() => { });
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const session = createSession();
 		session.trackPostPromptTaskForTests(Promise.withResolvers<void>().promise);
 
@@ -144,7 +144,7 @@ describe("AgentSession concurrent disposal", () => {
 				emittedEvents.push(event);
 				return [];
 			},
-			clearManagedTimers: () => { },
+			clearManagedTimers: () => {},
 		} as unknown as AgentSessionConfig["extensionRunner"];
 		const current = createSession({ extensionRunner });
 
@@ -154,8 +154,8 @@ describe("AgentSession concurrent disposal", () => {
 	});
 
 	it("clears the owned async manager when its dispose rejects", async () => {
-		const warn = vi.spyOn(logger, "warn").mockImplementation(() => { });
-		const owned = new AsyncJobManager({ maxRunningJobs: 1, retentionMs: 1_000, onJobComplete: () => { } });
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const owned = new AsyncJobManager({ maxRunningJobs: 1, retentionMs: 1_000, onJobComplete: () => {} });
 		vi.spyOn(owned, "dispose").mockRejectedValue(new Error("async dispose failed"));
 		AsyncJobManager.setInstance(owned);
 
@@ -165,5 +165,32 @@ describe("AgentSession concurrent disposal", () => {
 		expect(warn).toHaveBeenCalledWith("Session dispose subsystem failed during parallel teardown", {
 			error: "Error: async dispose failed",
 		});
+	});
+
+	it("keeps the run closed when the cut-off loop ends during dispose", async () => {
+		// `/restart` with a subagent mid-tool (#23596): dispose closes the run, then its abort ends the loop.
+		// That late `agent_end` reopened the run, and nothing ends a disposed session's run, so the task
+		// executor's `while (isRunActive) await waitForRunEnd()` (which resolves at once on dispose) spun.
+		const toolStarted = Promise.withResolvers<void>();
+		const blockingTool = stubTool("block", async (_id, _args, signal) => {
+			toolStarted.resolve();
+			const aborted = Promise.withResolvers<void>();
+			signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
+			await aborted.promise;
+			return { content: [{ type: "text", text: "aborted" }] };
+		});
+		const { session } = harness.create({
+			mock: { responses: [toolCallResponse("block")] },
+			tools: [blockingTool],
+			config: { agentId: "Sub", agentKind: "sub" },
+		});
+
+		const turn = session.prompt("Run the tool.").catch(() => {});
+		await toolStarted.promise;
+		expect(session.isRunActive).toBe(true);
+		await session.dispose({ reason: postmortem.Reason.EXIT });
+		await turn;
+
+		expect(session.isRunActive).toBe(false);
 	});
 });
