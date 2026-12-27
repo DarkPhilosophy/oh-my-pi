@@ -120,11 +120,20 @@ export interface SessionBeforeShutdownEvent {
 	signal: AbortSignal;
 }
 
-/** Fired when a session runtime is disposed. Final process exits include their reason. */
+/**
+ * Fired when a session runtime is disposed, and before an extension is torn down
+ * for a reload.
+ *
+ * `reason` distinguishes the two. Handlers that announce the session ending,
+ * flush a transcript, or otherwise tell something outside the process that the
+ * work is over should check it: on `"reload"` the session continues, only this
+ * extension instance is being replaced. Final process exits say which one it is
+ * (`"sigterm"`, …); any other end is `"shutdown"`. Absent means `"shutdown"`, so
+ * existing handlers keep their current behaviour.
+ */
 export interface SessionShutdownEvent {
 	type: "session_shutdown";
-	/** Why it is shutting down; `"reload"` when only this extension is being replaced by a fresh copy of itself. */
-	reason?: postmortem.Reason | "reload";
+	reason?: "shutdown" | "reload" | postmortem.Reason;
 }
 
 /** Fired when a main-agent turn is about to settle; handlers may request one continuation turn. */

@@ -269,6 +269,8 @@ interface Fill {
 	readonly above: FillRow[];
 	/** The viewport (normalized, at most a screen) and its cursor, as last presented. */
 	viewport: string[];
+	/** `viewport` as drawn (see `#placeFill`). */
+	drawn: readonly string[];
 	cursor: FramePlan["cursor"];
 	/** The screen as drawn, top to bottom. */
 	screen: string[];
@@ -1160,10 +1162,12 @@ export class FrameWriter {
 			above: [],
 			// History under an empty viewport ends with the row the cursor parks on.
 			viewport: empty ? [""] : viewport,
+			drawn: [],
 			cursor: empty ? null : cursor,
 			screen: [],
 			scheduled: false,
 		};
+		const retired = this.#placeFill(fill);
 		this.#layoutFill(fill, fill.viewport.length, []);
 		const screen = this.#fillScreen(fill, false);
 		const pen = new Pen(this.#cursorRow, this.#existing());
@@ -1173,7 +1177,7 @@ export class FrameWriter {
 		fill.screen = screen;
 		this.#fill = fill;
 		this.#inlineWritten = true;
-		this.#writeFill(fill, pen.out + rows.join("\r\n"), lead, screen);
+		this.#writeFill(fill, retired + pen.out + rows.join("\r\n"), lead, screen);
 		this.#written = history.id;
 		this.#scheduleFill(fill);
 		return history.id;
@@ -1185,10 +1189,10 @@ export class FrameWriter {
 		const empty = rows.length === 0;
 		fill.viewport = empty ? [""] : rows;
 		fill.cursor = empty ? null : cursor;
+		let body = this.#placeFill(fill);
 		this.#layoutFill(fill, fill.viewport.length, history ? this.#fillRows(history) : []);
 		const screen = this.#fillScreen(fill, false);
 		const osc66 = screen.some(row => row.includes("\x1b]66;"));
-		let body = "";
 		for (let row = 0; row < screen.length; row++) {
 			if (screen[row] === fill.screen[row]) continue;
 			body += `${position(row, 0)}${drawRow(screen[row]!, this.#columns, osc66 ? coveredCells(screen, row) : 0)}`;
@@ -1199,6 +1203,26 @@ export class FrameWriter {
 		if (history) this.#written = history.id;
 		this.#scheduleFill(fill);
 		return frame.history?.id;
+	}
+
+	/**
+	 * Draw the fill's new viewport under placement ids of its own, keeping those of the rows that stay;
+	 * returns what removes the others, which overwriting their text leaves.
+	 */
+	#placeFill(fill: Fill): string {
+		const active = this.#placements.main;
+		let retired = "";
+		fill.drawn = fill.viewport.map((row, index) => {
+			const old = active.get(index);
+			if (old !== undefined && row === this.#shown[index] && fill.drawn[index] !== undefined)
+				return fill.drawn[index];
+			retired += old ?? "";
+			const placed = placeKittyBands(row, this.#allocatePlacement);
+			if (placed) active.set(index, placed.remove);
+			else active.delete(index);
+			return placed?.row ?? row;
+		});
+		return retired + this.#removePlacements("main", fill.drawn.length);
 	}
 
 	/** Keep the newest history that fits above a viewport of `n` rows on screen; older rows wait in the queue. */
@@ -1217,7 +1241,7 @@ export class FrameWriter {
 	 */
 	#fillScreen(fill: Fill, final: boolean): string[] {
 		const screen = fill.above.map(row => (final ? row.marked : row.plain));
-		for (const row of fill.viewport) screen.push(row);
+		for (const row of fill.drawn) screen.push(row);
 		if (!final) dropCutImages(screen, 0);
 		return screen;
 	}
@@ -1225,7 +1249,8 @@ export class FrameWriter {
 	/** `history`'s rows normalized at the current width, its marks kept apart for the write that commits each row. */
 	#fillRows(history: HistoryBatch): FillRow[] {
 		const rows: FillRow[] = history.rows.map(row => {
-			const plain = normalizeRow(row, this.#columns);
+			const text = normalizeRow(row, this.#columns);
+			const plain = placeKittyBands(text, this.#allocatePlacement)?.row ?? text;
 			return { plain, marked: plain };
 		});
 		for (const { row, before, after } of history.marks ?? []) {

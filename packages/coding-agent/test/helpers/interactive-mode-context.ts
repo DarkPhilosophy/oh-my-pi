@@ -388,7 +388,7 @@ export function createInteractiveModeContext(
 		ensureWorkingRow: vi.fn(() => {
 			working ??= "turn";
 		}),
-		maintenanceInterruptKey: () => "escape",
+		viewInterruptKey: () => "escape",
 		session,
 		get viewSession() {
 			return viewSession ?? this.session;

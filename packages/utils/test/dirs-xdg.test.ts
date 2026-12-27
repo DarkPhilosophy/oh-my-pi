@@ -116,7 +116,7 @@ describe("XDG-aware runtime paths", () => {
 
 	it.skipIf(!xdgPlatform)("shares the daemon runtime dir across profiles and custom agent dirs", async () => {
 		const app = await setupXdg("XDG_STATE_HOME", "state");
-		const shared = path.join(app, "run", "daemon");
+		const shared = path.join(app, "run", "service-daemon");
 
 		setAgentDir(defaultAgentDir);
 		expect(getDaemonDir()).toBe(shared);

@@ -201,7 +201,11 @@ export type WorkerInbound =
 			name: string;
 			code: string;
 			timeoutMs: number;
+			/** When the caller stops waiting for the result (`Date.now()`), if that is not the end of `timeoutMs`. */
+			replyBy?: number;
 			session: SessionSnapshot;
+			/** Let the actions before the run land first, as `tab.observe()` does. */
+			settle?: boolean;
 			targetId?: string;
 			targetMatcher?: string;
 			dialogs?: "accept" | "dismiss";

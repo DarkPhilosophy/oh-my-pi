@@ -28,7 +28,9 @@ import {
 	bindExhaustedUsageWindows,
 	collapseSharedUsageReports,
 	formatLimitTitle,
+	summarizeUsageCredits,
 	summarizeUsageResetCredits,
+	type UsageCreditsSummary,
 	type UsageResetSummary,
 } from "../../../session/usage-display";
 import type { AiuTotals } from "../../../session/aiu-billing";
@@ -88,7 +90,14 @@ export interface ProviderCard {
 	/** Nothing used anywhere: collapses into the "untouched" line. */
 	readonly idle: boolean;
 	readonly resetCredits?: ResetCredits;
+	/** Purchased credits per account, for accounts where they pay or a cap stops them. */
+	readonly credits?: readonly AccountCredits[];
 	readonly daybreakAccounts?: readonly string[];
+}
+
+export interface AccountCredits {
+	readonly account: string;
+	readonly summary: UsageCreditsSummary;
 }
 
 /** Quota rows a card shows before "+N more". */
@@ -215,6 +224,7 @@ function partitionAccounts(report: UsageReport, collapsed: UsageReport, index: n
 			...report,
 			limits,
 			resetCredits: ownsFacts ? report.resetCredits : undefined,
+			credits: ownsFacts ? report.credits : undefined,
 			metadata: ownsFacts ? report.metadata : { ...report.metadata, daybreak: undefined },
 		};
 		return { label, report: collapseSharedUsageReports([scoped])[0]! };
@@ -225,6 +235,8 @@ function partitionAccounts(report: UsageReport, collapsed: UsageReport, index: n
 interface CardSection {
 	readonly provider: string;
 	readonly reports: UsageReport[];
+	/** The account each of `reports` states its report-level facts about; undefined when it names none. */
+	readonly facts: (AccountLabel | undefined)[];
 	readonly missing: UnavailableUsageAccount[];
 	readonly label?: AccountLabel;
 	readonly key?: string;
@@ -236,7 +248,7 @@ function providerSections(reports: readonly UsageReport[], unavailable: readonly
 	const groupFor = (provider: string) => {
 		let group = groups.get(provider);
 		if (!group) {
-			group = { merged: { provider, reports: [], missing: [], daybreak: [] }, split: new Map() };
+			group = { merged: { provider, reports: [], facts: [], missing: [], daybreak: [] }, split: new Map() };
 			groups.set(provider, group);
 		}
 		return group;
@@ -247,6 +259,7 @@ function providerSections(reports: readonly UsageReport[], unavailable: readonly
 		const collapsed = collapseSharedUsageReports([report])[0]!;
 		merged.reports.push(collapsed);
 		const { facts, partitions } = partitionAccounts(report, collapsed, index);
+		merged.facts.push(facts);
 		if (report.metadata?.daybreak === true) merged.daybreak.push(facts);
 		for (const { label, report: scoped } of partitions) {
 			// This identity is internal only; card keys on the native wire contain no provider account identifiers.
@@ -256,6 +269,7 @@ function providerSections(reports: readonly UsageReport[], unavailable: readonly
 				section = {
 					provider: report.provider,
 					reports: [],
+					facts: [],
 					missing: [],
 					daybreak: [],
 					label,
@@ -264,6 +278,7 @@ function providerSections(reports: readonly UsageReport[], unavailable: readonly
 				split.set(identity, section);
 			}
 			section.reports.push(scoped);
+			section.facts.push(label);
 			if (scoped.metadata?.daybreak === true) section.daybreak.push(label);
 		}
 	}
@@ -275,6 +290,7 @@ function providerSections(reports: readonly UsageReport[], unavailable: readonly
 			...merged.missing.map((account, index): CardSection => ({
 				provider: account.provider,
 				reports: [],
+				facts: [],
 				missing: [account],
 				daybreak: [],
 				key: `${account.provider}/missing/${index}`,
@@ -414,6 +430,11 @@ function buildProviderCards(
 		}));
 		const resetCredits = resetCreditsOf(providerReports, nowMs);
 		const daybreak = [...new Set(section.daybreak.map(label => (label ? mask.account(label) : "report")))];
+		const credits = providerReports.flatMap((report, index): AccountCredits[] => {
+			const summary = summarizeUsageCredits(report);
+			const owner = section.facts[index];
+			return summary?.tone ? [{ account: owner ? mask.account(owner) : "report", summary }] : [];
+		});
 		const card: ProviderCard = {
 			provider,
 			...(section.key !== undefined ? { key: section.key } : {}),
@@ -428,12 +449,14 @@ function buildProviderCards(
 				provider !== "google-ai-ultra" &&
 				missing.length === 0 &&
 				!resetCredits &&
+				credits.length === 0 &&
 				daybreak.length === 0 &&
 				windows.every(window => window.fraction !== undefined && window.fraction < IDLE_FRACTION),
 			resetCredits: resetCredits && {
 				...resetCredits,
 				unavailableReasons: resetCredits.unavailableReasons.map(mask.text),
 			},
+			...(credits.length > 0 ? { credits } : {}),
 			...(daybreak.length > 0 ? { daybreakAccounts: daybreak } : {}),
 		};
 		cards.push({

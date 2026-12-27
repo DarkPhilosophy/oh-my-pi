@@ -18,7 +18,7 @@ import type { ExecOptions } from "../../exec/exec";
 import { execCommand } from "../../exec/exec";
 import type { HookUIContext } from "../../extensibility/hooks/types";
 import { getAllPluginToolPaths } from "../../extensibility/plugins/loader";
-import { loadLegacyPiModule } from "../plugins/legacy-pi-compat";
+import { loadLegacyPiModule, shareLegacyPiModule } from "../plugins/legacy-pi-compat";
 import { getCodingAgentApi } from "../host-api";
 import * as typebox from "../legacy-typebox";
 import { createNoOpUIContext, resolvePath, withHostGuard } from "../utils";
@@ -68,14 +68,17 @@ function customToolFactoryOf(module: { default?: unknown }): CustomToolFactory |
 }
 
 /**
- * Load a single tool module through the host-package loader.
+ * Load a single tool module through the host-package loader. A tool module and its helpers are
+ * evaluated once per process and shared, as with a native import; each session still calls the
+ * factory with its own API. `reload` evaluates them again and shares the result; a version that does
+ * not load is reported and the one shared before stays in use.
  */
 async function loadTool(
 	toolPath: string,
 	cwd: string,
 	sharedApi: CustomToolAPI,
-	source?: { provider: string; providerName: string; level: "user" | "project" },
-	reload = false,
+	source: { provider: string; providerName: string; level: "user" | "project" } | undefined,
+	reload: boolean,
 ): Promise<LoadToolResult> {
 	const resolvedPath = resolvePath(toolPath, cwd);
 
@@ -93,12 +96,25 @@ async function loadTool(
 		};
 	}
 
+	if (reload) {
+		const reloaded = await instantiateTool(toolPath, resolvedPath, sharedApi, source, true);
+		if (reloaded.errors.length === 0) return reloaded;
+		const kept = await instantiateTool(toolPath, resolvedPath, sharedApi, source, false);
+		return { tools: kept.tools, errors: reloaded.errors };
+	}
+	return instantiateTool(toolPath, resolvedPath, sharedApi, source, false);
+}
+
+async function instantiateTool(
+	toolPath: string,
+	resolvedPath: string,
+	sharedApi: CustomToolAPI,
+	source: { provider: string; providerName: string; level: "user" | "project" } | undefined,
+	reload: boolean,
+): Promise<LoadToolResult> {
 	try {
-		// `reload: false`: a tool module and its helpers are evaluated once per
-		// process and shared, as with a native import; each session still calls
-		// the factory with its own API. A requested reload evaluates it anew for all of them.
 		const module = (await logger.time("module", () =>
-			withHostGuard(() => loadLegacyPiModule(resolvedPath, { reload: reload ? "shared" : false })),
+			withHostGuard(() => loadLegacyPiModule(resolvedPath, { reload })),
 		)) as {
 			default?: unknown;
 		};
@@ -127,6 +143,7 @@ async function loadTool(
 			});
 		}
 
+		if (reload && errors.length === 0) await shareLegacyPiModule(resolvedPath, module);
 		return { tools: loadedTools, errors };
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
@@ -193,7 +210,7 @@ export class CustomToolLoader {
 		this.#seenNames = new Set<string>(builtInToolNames);
 	}
 
-	async load(pathsWithSources: ToolPathWithSource[], reload = false): Promise<void> {
+	async load(pathsWithSources: ToolPathWithSource[], reload: boolean): Promise<void> {
 		for (const { path: toolPath, source } of pathsWithSources) {
 			const { tools: loadedTools, errors } = await logger.time(
 				`customTool:${logger.timingPath(toolPath, this.#sharedApi.cwd)}`,
@@ -234,7 +251,7 @@ export class CustomToolLoader {
  * @param pathsWithSources - Array of tool paths with optional source metadata
  * @param cwd - Current working directory for resolving relative paths
  * @param builtInToolNames - Names of built-in tools to check for conflicts
- * @param reload - Evaluate the tool modules anew instead of reusing this process's earlier load
+ * @param reload - Evaluate the modules again, for this and later loads in the process
  */
 export async function loadCustomTools(
 	pathsWithSources: ToolPathWithSource[],

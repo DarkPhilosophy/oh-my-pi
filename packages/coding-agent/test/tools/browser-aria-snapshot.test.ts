@@ -4,11 +4,7 @@ import {
 	parseAriaRefSelector,
 	postProcessAriaSnapshot,
 } from "@oh-my-pi/pi-coding-agent/tools/browser";
-import {
-	buildAriaSnapshotScript,
-	captureAriaSnapshot,
-	resolveAriaRefHandle,
-} from "@oh-my-pi/pi-coding-agent/tools/browser/aria/aria-snapshot";
+import { captureAriaSnapshot, resolveAriaRefHandle } from "@oh-my-pi/pi-coding-agent/tools/browser/aria/aria-snapshot";
 import { ensureChromiumExecutable, loadPuppeteer } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { chromiumAvailable } from "./chromium-probe";
 
@@ -34,7 +30,7 @@ describe("parseAriaRefSelector", () => {
 	it("rejects non-string selectors (handle/Promise) with a recovery-naming ToolError", () => {
 		// Regression: tab.click(await tab.id(n)) used to throw the opaque minified `A.trim is not a function`.
 		const handle = {
-			click: async () => { },
+			click: async () => {},
 			asElement() {
 				return this;
 			},
@@ -52,9 +48,9 @@ describe("parseAriaRefSelector", () => {
 	});
 });
 
-describe("ARIA snapshot ownership", () => {
+describe("ARIA refs of aliases sharing a page", () => {
 	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"rejects refs overwritten by another alias and resolves refreshed refs to the correct control",
+		"survive another alias's snapshot, and never name an element of a document the alias did not see",
 		async () => {
 			const puppeteer = await loadPuppeteer();
 			const browser = await puppeteer.launch({
@@ -64,28 +60,24 @@ describe("ARIA snapshot ownership", () => {
 			});
 			try {
 				const page = await browser.newPage();
-				await page.setContent(
-					'<button id="first">First</button><button id="second" onclick="document.title = \'second clicked\'">Second</button>',
-				);
-				const second = await page.$("#second");
-				if (!second) throw new Error("Missing fixture button");
-				const original = await captureAriaSnapshot(page, second, {}, "alias-a");
-				const originalRef = original.match(/\[ref=(e\d+)\]/)?.[1];
-				if (!originalRef) throw new Error("Missing snapshot ref");
+				const refOf = (snapshot: string, name: string): string => {
+					const ref = snapshot.match(new RegExp(`"${name}".*?\\[ref=(e\\d+)\\]`))?.[1];
+					if (!ref) throw new Error(`No ref for ${name} in ${snapshot}`);
+					return ref;
+				};
+				const show = (...names: string[]) =>
+					page.goto(`data:text/html,${names.map(name => `<button>${name}</button>`).join("")}`);
+
+				await show("First", "Second");
+				const second = refOf(await captureAriaSnapshot(page, null, {}, "alias-a"), "Second");
 				await captureAriaSnapshot(page, null, {}, "alias-b");
-				await expect(resolveAriaRefHandle(page, originalRef, "alias-a")).rejects.toThrow(
-					"invalidated by another alias",
-				);
-				const refreshed = await captureAriaSnapshot(page, second, {}, "alias-a");
-				const ref = refreshed.match(/\[ref=(e\d+)\]/)?.[1];
-				if (!ref) throw new Error("Missing refreshed ref");
-				const handle = await resolveAriaRefHandle(page, ref, "alias-a");
-				if (!handle) throw new Error("Missing refreshed handle");
-				await handle.click();
-				expect(await page.title()).toBe("second clicked");
-				await page.evaluate(buildAriaSnapshotScript(undefined));
-				await expect(resolveAriaRefHandle(page, ref, "alias-a")).rejects.toThrow("invalidated by another alias");
-				await expect(page.evaluate(buildAriaSnapshotScript("#missing"))).rejects.toThrow("matched no element");
+				const handle = await resolveAriaRefHandle(page, second, "alias-a");
+				expect(await handle?.evaluate(element => element.textContent)).toBe("Second");
+
+				await show("Other", "Delete everything");
+				const other = refOf(await captureAriaSnapshot(page, null, {}, "alias-b"), "Delete everything");
+				expect(other).toBe(second);
+				expect(await resolveAriaRefHandle(page, second, "alias-a")).toBeNull();
 			} finally {
 				await browser.close();
 			}

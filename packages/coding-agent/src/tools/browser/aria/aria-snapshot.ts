@@ -33,10 +33,10 @@ const collectHrefs = (refs: string): string =>
 	`var hrefs = {}; for (var ref of ${refs}) { var el = module.exports.resolveAriaRef(ref); if (el && el.tagName === "A" && el.href) hrefs[ref] = el.href; }`;
 
 /**
- * Evaluators run the bundle in the worker's throwaway module scope. Chromium's
- * Puppeteer patch uses its isolated world; Firefox BiDi and standalone cmux
- * use their backend's world. An owner marker prevents a different alias's
- * snapshot from silently reassigning an existing ref.
+ * Page-side evaluator built once in the worker, never inside the page, so page CSP never applies.
+ * Our Puppeteer patch routes these unmarked functions through its isolated world, so capture and
+ * ref resolution share one `omp.ariaRef` expando namespace hidden from page scripts. The cmux backend
+ * evaluates its standalone script in the page world, so refs are backend-local.
  */
 function buildEvaluator(params: string[], body: string): (...args: unknown[]) => unknown {
 	return new Function(...params, `${BUNDLE_SCOPE}${body}`) as (...args: unknown[]) => unknown;
@@ -44,21 +44,25 @@ function buildEvaluator(params: string[], body: string): (...args: unknown[]) =>
 
 // Handles (root) must stay top-level args: Puppeteer only unwraps JSHandles
 // passed positionally to page.evaluate, never ones nested inside an object.
-const SNAPSHOT_OWNER = 'Symbol.for("omp.browser.ariaSnapshotOwner")';
-const requireOwner =
-	`if (globalThis[${SNAPSHOT_OWNER}] !== owner) throw new Error("ARIA refs were invalidated by another alias; run tab.ariaSnapshot() or tab.observe() again");`;
+// `owner` is the tab alias that asks. Ref ids start over in a new document, so an alias only resolves refs in
+// documents it took a snapshot of itself: one from before a navigation never names an element another alias listed.
+const SNAPSHOT_OWNERS = 'document[Symbol.for("omp.ariaSnapshotOwners")]';
 const evaluateAriaSnapshot = buildEvaluator(
 	["root", "request", "owner"],
-	`globalThis[${SNAPSHOT_OWNER}] = owner; return module.exports.ariaSnapshot(root, request);`,
+	`(${SNAPSHOT_OWNERS} ??= new Set()).add(owner); return module.exports.ariaSnapshot(root, request);`,
 );
-const evaluateResolveRef = buildEvaluator(["ref", "owner"], `${requireOwner} return module.exports.resolveAriaRef(ref);`);
-const evaluateAriaHrefs = buildEvaluator(["refs", "owner"], `${requireOwner} ${collectHrefs("refs")} return hrefs;`);
+const evaluateResolveRef = buildEvaluator(
+	["ref", "owner"],
+	`if (owner !== undefined && !${SNAPSHOT_OWNERS}?.has(owner)) return null; return module.exports.resolveAriaRef(ref);`,
+);
+const evaluateAriaHrefs = buildEvaluator(["refs"], `${collectHrefs("refs")} return hrefs;`);
 
 const snapshotRequest = (options: AriaSnapshotOptions) => ({ depth: options.depth, boxes: options.boxes });
 
 /**
  * Capture a Playwright-format ARIA snapshot of `root` (or the whole document when null) in `ai`
- * mode: every node carries a `[ref=eN]` id, renumbered from e1 per call and valid until the next.
+ * mode: every node carries a `[ref=eN]` id. It names that element while it stays in the document,
+ * until a later snapshot shows it with another role or name, and is never given to another one.
  */
 export async function captureAriaSnapshot(
 	page: Page | Frame,
@@ -73,12 +77,12 @@ export async function captureAriaSnapshot(
 		owner as never,
 	)) as string;
 	const hrefs = options.urls
-		? ((await page.evaluate(evaluateAriaHrefs as never, collectAriaSnapshotRefs(snapshot) as never, owner as never)) as AriaHrefMap)
+		? ((await page.evaluate(evaluateAriaHrefs as never, collectAriaSnapshotRefs(snapshot) as never)) as AriaHrefMap)
 		: {};
 	return postProcessAriaSnapshot(snapshot, options, hrefs);
 }
 
-/** Resolve a `[ref=eN]` id from the latest snapshot to a live `ElementHandle`, or null when stale. */
+/** Resolve a `[ref=eN]` id from a snapshot of this document to a live `ElementHandle`, or null when stale. */
 export async function resolveAriaRefHandle(
 	page: Page | Frame,
 	ref: string,
@@ -94,7 +98,7 @@ export async function resolveAriaRefHandle(
  * Playwright-only selector engines/pseudos no backend can parse; matched to fail fast instead of
  * waiting out the action timeout. Skipped for query-handler prefixes ({@link SELECTOR_ENGINE_PREFIXES}).
  */
-const PLAYWRIGHT_ONLY_SELECTOR_RE =
+export const PLAYWRIGHT_ONLY_SELECTOR_RE =
 	/:has-text\(|:text\(|:text-is\(|:text-matches\(|:visible\b|:hidden\b|:nth-match\(|:near\(|:above\(|:below\(|:right-of\(|:left-of\(/;
 
 function describeNonString(selector: unknown): string {
@@ -120,8 +124,8 @@ export function assertSelectorString(selector: unknown): asserts selector is str
 	if (typeof selector === "string") return;
 	throw new ToolError(
 		`Browser selector must be a string; got ${describeNonString(selector)}. ` +
-		"tab.click/type/fill/waitFor take string selectors only — " +
-		'call the element\'s own method instead (tab.id(n).click()) or pass a string like "aria-ref=eN".',
+			"tab.click/type/fill/waitFor take string selectors only — " +
+			'call the element\'s own method instead (tab.id(n).click()) or pass a string like "aria-ref=eN".',
 	);
 }
 
@@ -158,7 +162,7 @@ export function assertSupportedSelector(selector: unknown): asserts selector is 
 	) {
 		throw new ToolError(
 			`Playwright-only selector ${JSON.stringify(selector)} is not supported by the browser tool. ` +
-			`Use a puppeteer text selector ("text/Allow all"), an aria selector ("aria/Name"), CSS, or "xpath/...".`,
+				`Use a puppeteer text selector ("text/Allow all"), an aria selector ("aria/Name"), CSS, or "xpath/...".`,
 		);
 	}
 	// Only an engine-shaped `p-<name>/` prefix is a retired query handler; `p-button` is a custom element (PrimeNG).
@@ -185,7 +189,7 @@ export function parseAriaRefSelector(selector: string): string | null {
  */
 function pageSnapshotScript(selector: string | undefined, options: AriaSnapshotOptions, tail: string): string {
 	const sel = selector ? JSON.stringify(selector) : "null";
-	return `(function(){${BUNDLE_SCOPE}var __sel=${sel};var __root=__sel?document.querySelector(__sel):null;if(__sel&&!__root)throw new Error("tab.ariaSnapshot: selector "+__sel+" matched no element");globalThis[${SNAPSHOT_OWNER}]=undefined;var snapshot=module.exports.ariaSnapshot(__root,${JSON.stringify(snapshotRequest(options))});${tail}})()`;
+	return `(function(){${BUNDLE_SCOPE}var __sel=${sel};var __root=__sel?document.querySelector(__sel):null;if(__sel&&!__root)throw new Error("tab.ariaSnapshot: selector "+__sel+" matched no element");var snapshot=module.exports.ariaSnapshot(__root,${JSON.stringify(snapshotRequest(options))});${tail}})()`;
 }
 
 /** Build the cmux page-world expression returning the ARIA snapshot YAML. */

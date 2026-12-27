@@ -801,6 +801,8 @@ async function runInteractiveMode(
 			show[notify.kind].call(mode, notify.message);
 		}
 
+		mode.watchLoginExpiry();
+
 		if (offersStartupWorktree) await mode.maybeAutoCreateWorktree();
 
 		if (foreignConfigTools.length > 0) {

@@ -31,7 +31,7 @@ import { canonicalKeyId, type KeyId } from "../../config/keybindings/key-id";
 import { KeybindingsManager } from "../../config/keybindings/keybindings";
 import { KEYBINDINGS, type Keybinding } from "../../config/keybindings/app-keybindings";
 import { appApproveKeys, appFollowUpKeys } from "../../config/keybindings/matchers";
-import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import { isProjectTrusted, isRecord, logger } from "@oh-my-pi/pi-utils";
 import { refreshShellConfigCache } from "@oh-my-pi/pi-utils/procmgr";
 import { MAIN_AGENT_RULE_NAME } from "../../capability/rule";
 import type { ModelRegistry } from "../../config/model-registry";
@@ -571,7 +571,7 @@ export type ShutdownHandler = () => void;
  */
 export async function emitSessionShutdownEvent(
 	extensionRunner: ExtensionRunner | undefined,
-	reason?: SessionShutdownEvent["reason"],
+	reason: SessionShutdownEvent["reason"] = "shutdown",
 ): Promise<boolean> {
 	if (!extensionRunner) return false;
 	try {
@@ -584,6 +584,7 @@ export async function emitSessionShutdownEvent(
 	} finally {
 		extensionRunner.disposeFileFallbacks();
 		extensionRunner.clearManagedTimers();
+		for (const extension of extensionRunner.getLoadedExtensions()) extension.disposeEvents?.();
 		await extensionRunner.closeExtensionAgents();
 	}
 }
@@ -606,6 +607,7 @@ interface ToolRegistrationScope {
 	signal?: AbortSignal;
 	closed: boolean;
 }
+type ToolRegistrationObserver = (tool: RegisteredTool, signal?: AbortSignal) => void | Promise<void>;
 
 /** One extension's place in its delivery queue for one {@link ExtensionRunner.emit} call. */
 interface DeliveryTurn {
@@ -653,6 +655,19 @@ export const UNAVAILABLE_ANNOTATIONS: ExtensionAnnotationsAPI = Object.freeze({
 	submit: () => Promise.reject(new Error("ctx.annotations is not available in this host.")),
 	open: () => Promise.reject(new Error("ctx.annotations is not available in this host.")),
 });
+
+export interface ExtensionReloadResult {
+	loaded: number;
+	errors: Array<{ path: string; error: string }>;
+}
+
+/**
+ * Imports what a reload will run and returns the step that binds it. Only the returned step may touch
+ * the running extensions: they shut down between the two.
+ */
+type ExtensionReloader = () => Promise<
+	() => Promise<{ extensions: Extension[]; errors: ExtensionReloadResult["errors"] }>
+>;
 
 export class ExtensionRunner {
 	#uiContext: ExtensionHostUIContext;
@@ -1023,6 +1038,11 @@ export class ExtensionRunner {
 		return this.sessionManager.getSessionId();
 	}
 
+	/** Whether the live session is still the conversation that had `sessionId` ({@link SessionManager.continuesSession}). */
+	continuesSession(sessionId: string): boolean {
+		return this.sessionManager.continuesSession(sessionId);
+	}
+
 	/**
 	 * Writer for the records the approval gate keeps in this session's file. The gate scopes its
 	 * grants to this runner's session, so its records belong to that same file; the tool context
@@ -1123,12 +1143,10 @@ export class ExtensionRunner {
 		this.#mode = mode;
 		this.#initialized = true;
 
-		// Re-initialize (e.g. a mode switch rewiring UI/runtime actions) must not
-		// accumulate duplicate global registrations — drop the prior generation before
-		// installing this one's trampolines.
+		// Reinitialize without duplicating process-wide registrations. Keep
+		// suspended extensions' fallbacks installed so they can resume in place.
 		this.disposeFileFallbacks();
-		// Suspended extensions keep a (gated) trampoline so resuming them needs no rewire.
-		for (const ext of this.getLoadedExtensions()) this.#installFileFallbacks(ext);
+		for (const extension of this.getLoadedExtensions()) this.#installFileFallbacks(extension);
 
 		// Drain events buffered by emitCredentialDisabled() before initialize ran. The
 		// spread adds the `type` discriminator — `event` is the pi-ai shape (no `type`).
@@ -1405,11 +1423,7 @@ export class ExtensionRunner {
 	 */
 	async replaceExtension(current: Extension, next: Extension, onSwap?: () => void): Promise<void> {
 		await this.#emitTo([current], { type: "session_shutdown", reason: "reload" });
-		current.toolRegistrationListeners?.clear();
-		this.#managedTimers.retireOwner(current);
-		this.#disposeFileFallbacksOf(current);
-		current.cleanups?.release();
-		this.#ownedUi.delete(current);
+		this.#releaseExtension(current);
 		onSwap?.();
 		for (const list of [this.extensions, this.#loadOrder]) {
 			const index = list?.indexOf(current) ?? -1;
@@ -1420,12 +1434,26 @@ export class ExtensionRunner {
 		}
 		this.#notifyActiveChange();
 		await this.#joinSession([next]);
-		// The todo backend this registers has not seen the list the replaced one took.
+		this.#resendTodoList([current]);
+	}
+
+	/** Take back everything `extension` still holds in the session, for good. */
+	#releaseExtension(extension: Extension): void {
+		extension.toolRegistrationListeners?.clear();
+		extension.disposeEvents?.();
+		this.#managedTimers.retireOwner(extension);
+		this.#disposeFileFallbacksOf(extension);
+		extension.cleanups?.release();
+		this.#ownedUi.delete(extension);
+	}
+
+	/** Send the current todo list again when one of `replaced` took it: its new version has not seen it. */
+	#resendTodoList(replaced: readonly Extension[]): void {
 		const sent = this.#todoSent;
-		if (sent && sent !== "none" && sent.extension === current && !this.#todoPending && !this.#todoClosed) {
-			this.#todoPending = sent.list;
-			this.#queueTodoBackendCall();
-		}
+		if (!sent || sent === "none" || !replaced.includes(sent.extension)) return;
+		if (this.#todoPending || this.#todoClosed) return;
+		this.#todoPending = sent.list;
+		this.#queueTodoBackendCall();
 	}
 
 	/** Bring extensions already in {@link extensions} into the running session: fallbacks, tools, `session_start`. */
@@ -1507,15 +1535,76 @@ export class ExtensionRunner {
 		return { suspended, resumed };
 	}
 
+	#extensionReloader?: ExtensionReloader;
+	#removeReloadedTools?: (names: string[]) => Promise<void>;
+	#runReloadExclusively: <T>(work: () => Promise<T>) => Promise<T> = work => work();
+	#extensionReload?: Promise<ExtensionReloadResult>;
+
+	/** `exclusively` keeps a reload apart from the host's other changes to the running extensions. */
+	setExtensionReloader(
+		reloader: ExtensionReloader,
+		removeTools?: (names: string[]) => Promise<void>,
+		exclusively?: <T>(work: () => Promise<T>) => Promise<T>,
+	): void {
+		this.#extensionReloader = reloader;
+		this.#removeReloadedTools = removeTools;
+		if (exclusively) this.#runReloadExclusively = exclusively;
+	}
+
+	/**
+	 * Restart the extension instances while retaining the session and its runtime. The new code is
+	 * imported first, so nothing stops when that fails; an extension that does not load keeps running
+	 * its previous version.
+	 */
+	async reloadExtensions(beforeStart?: () => void): Promise<ExtensionReloadResult | null> {
+		const reloader = this.#extensionReloader;
+		if (!this.#initialized || !reloader) return null;
+		return (this.#extensionReload ??= this.#runReloadExclusively(() =>
+			this.#reloadExtensions(reloader, beforeStart),
+		).finally(() => {
+			this.#extensionReload = undefined;
+		}));
+	}
+
+	async #reloadExtensions(reloader: ExtensionReloader, beforeStart?: () => void): Promise<ExtensionReloadResult> {
+		const bind = await reloader();
+		const previous = [...this.getLoadedExtensions()];
+		const hadPresenters = previous.some(extension => extension.transcriptPresenters.length > 0);
+		try {
+			await this.#emitTo(previous, { type: "session_shutdown", reason: "reload" });
+		} finally {
+			this.clearManagedTimers();
+			for (const extension of previous) this.#releaseExtension(extension);
+			await this.closeExtensionAgents();
+		}
+
+		const previousToolNames = new Set(this.getAllRegisteredTools().map(tool => tool.definition.name));
+		const result = await bind();
+		for (const { path, error } of result.errors) logger.error("Failed to reload extension", { path, error });
+		this.#loadOrder = undefined;
+		this.#suspendedExtensions.clear();
+		this.extensions.length = 0;
+		beforeStart?.();
+		await this.addExtensions(result.extensions);
+		if (!this.#sessionStartEvent) await this.emit({ type: "session_start" });
+		if (hadPresenters && !result.extensions.some(extension => extension.transcriptPresenters.length > 0)) {
+			notifyTranscriptPresentersChanged();
+		}
+		if (!result.extensions.some(contributesToUi)) this.#notifyActiveChange();
+		this.#resendTodoList(previous);
+		await this.#removeReloadedTools?.([...previousToolNames].filter(name => !this.getRegisteredTool(name)));
+		return { loaded: result.extensions.length, errors: result.errors };
+	}
+
 	#notifyActiveChange(): void {
 		for (const listener of this.#activeChangeListeners) listener();
 	}
 
 	/**
 	 * Call `listener` whenever the extensions a UI draws from change: one is suspended or resumed
-	 * ({@link setSuspendedExtensions}), reloaded ({@link replaceExtension}), or joins with parts of
-	 * its own ({@link addExtensions}). The UI rebinds their shortcuts and composer shapes and redraws
-	 * what their renderers and link schemes drew. Returns the unsubscribe.
+	 * ({@link setSuspendedExtensions}), reloaded ({@link replaceExtension}, {@link reloadExtensions}),
+	 * or joins with parts of its own ({@link addExtensions}). The UI rebinds their shortcuts and
+	 * composer shapes and redraws what their renderers and link schemes drew. Returns the unsubscribe.
 	 */
 	onActiveExtensionsChange(listener: () => void): () => void {
 		this.#activeChangeListeners.add(listener);
@@ -1547,8 +1636,8 @@ export class ExtensionRunner {
 	 * promises are drained before the lifecycle handler that registered them
 	 * completes, keeping the model tool snapshot and system prompt coherent.
 	 */
-	onToolRegistered(listener: (tool: RegisteredTool, signal?: AbortSignal) => void | Promise<void>): () => void {
-		const subscriptions: Array<{ extension: Extension; listener: ToolRegistrationListener }> = [];
+	onToolRegistered(listener: ToolRegistrationObserver): () => void {
+		const subscriptions = new WeakMap<Extension, ToolRegistrationListener>();
 		const attach = (extension: Extension): ToolRegistrationListener => {
 			const trackRegistration = (pending: Promise<void>): void => {
 				const registrationBarrier = pending.then(
@@ -1592,15 +1681,16 @@ export class ExtensionRunner {
 			};
 			extension.toolRegistrationListeners ??= new Set();
 			extension.toolRegistrationListeners.add(wrapped);
-			subscriptions.push({ extension, listener: wrapped });
+			subscriptions.set(extension, wrapped);
 			return wrapped;
 		};
-		for (const extension of this.extensions) attach(extension);
+		for (const extension of this.getLoadedExtensions()) attach(extension);
 		this.#toolRegistrationSubscribers.add(attach);
 		return () => {
 			this.#toolRegistrationSubscribers.delete(attach);
-			for (const subscription of subscriptions) {
-				subscription.extension.toolRegistrationListeners?.delete(subscription.listener);
+			for (const extension of this.getLoadedExtensions()) {
+				const subscription = subscriptions.get(extension);
+				if (subscription) extension.toolRegistrationListeners?.delete(subscription);
 			}
 		};
 	}
@@ -2257,7 +2347,7 @@ export class ExtensionRunner {
 			cwd: this.cwd,
 			sessionManager: this.sessionManager,
 			modelRegistry: this.modelRegistry,
-			isProjectTrusted: () => true,
+			isProjectTrusted,
 			agent,
 			get model() {
 				return getModel();

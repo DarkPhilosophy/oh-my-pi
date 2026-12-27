@@ -11,6 +11,13 @@
 - Inline scrollback now retires only overflowing stable text rows in preserve and in-place resize modes, instead of retiring the entire tool card or streaming prefix.
 - Long fenced code lines can enter terminal history as they wrap, without waiting for the closing fence or the next newline.
 - Finished items in a streaming Markdown list enter terminal scrollback when they leave the viewport, without waiting for the whole list to finish.
+## [19.8.15] - 2026-12-27
+
+### Fixed
+
+- Fixed dropped scroll requests when Tern rebuilds a pane in the same update ([#24211](https://github.com/can1357/oh-my-pi/issues/24211)).
+- Fixed inline images disappearing when displayed again or lingering after being moved or removed in terminals that support Kitty graphics without placeholders, such as Konsole ([#24556](https://github.com/can1357/oh-my-pi/issues/24556)).
+- Fixed deleted text remaining visible in the Tern prompt after inserting, deleting, or replacing an emoji next to another emoji ([#24128](https://github.com/can1357/oh-my-pi/pull/24128) by [@jefgen](https://github.com/jefgen)).
 
 ## [19.8.13] - 2026-12-24
 

@@ -56,7 +56,6 @@ import type {
 } from "../../extensibility/extensions";
 import { getSessionSlashCommands } from "../../extensibility/extensions/get-commands-handler";
 import type { ExtensionHostUIContext } from "../../extensibility/extensions/cleanups";
-import { emitSessionShutdownEvent } from "../../extensibility/extensions/runner";
 import { extensionLinkClicksAvailable } from "../../extensibility/extensions/link-clicks";
 import type { ExtensionUiFactory, ExtensionUiHost } from "../../extensibility/extensions/render-types";
 import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings";
@@ -594,11 +593,6 @@ export class ExtensionUiController {
 		await extensionRunner.emit({
 			type: "session_start",
 		});
-	}
-
-	async reloadHooksAndCustomTools(): Promise<void> {
-		await emitSessionShutdownEvent(this.ctx.session.extensionRunner);
-		await this.initHooksAndCustomTools();
 	}
 
 	/**

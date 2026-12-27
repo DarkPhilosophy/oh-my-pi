@@ -5,13 +5,12 @@ import type {
 	ExtensionContextActions,
 	ExtensionUIContext,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
-import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 
-async function createHost(reloadUi = false) {
+async function createHost() {
 	let actions: ExtensionContextActions | undefined;
 	const state = {
 		streaming: false,
@@ -33,21 +32,21 @@ async function createHost(reloadUi = false) {
 			actions = contextActions;
 		},
 		getComposerShapes: () => [],
-		onError() { },
+		onError() {},
 		hasHandlers: () => false,
-		disposeFileFallbacks() { },
-		clearManagedTimers() { },
-		async emit() { },
+		disposeFileFallbacks() {},
+		clearManagedTimers() {},
+		async emit() {},
 	};
 	// Own data properties shadow the mode's accessors (which read private state this fake never has).
 	const host = Object.create(
 		InteractiveMode.prototype,
 		Object.getOwnPropertyDescriptors({
 			shutdownRequested: false,
-			syncComposerShape() { },
-			syncExtensionLinks() { },
+			syncComposerShape() {},
+			syncExtensionLinks() {},
 			hud: createInteractiveModeContext().hud,
-			setRightInfo() { },
+			setRightInfo() {},
 			session: {
 				extensionRunner: runner,
 				get isStreaming() {
@@ -62,7 +61,7 @@ async function createHost(reloadUi = false) {
 				get isRunActive() {
 					return state.runActive;
 				},
-				async waitForIdle() { },
+				async waitForIdle() {},
 				onBeforeSessionSwitchHooks: () => () => {},
 				waitForAdmittedSubmissions() {
 					if (state.admitted === 0) return Promise.resolve();
@@ -78,11 +77,11 @@ async function createHost(reloadUi = false) {
 			showError(message: string) {
 				errors.push(message);
 			},
-			setToolUIContext() { },
-			composer: { setText() { }, insertText() { }, text: () => "" },
-			setWorkingMessage() { },
+			setToolUIContext() {},
+			composer: { setText() {}, insertText() {}, text: () => "" },
+			setWorkingMessage() {},
 			toolOutputExpanded: false,
-			setToolsExpanded() { },
+			setToolsExpanded() {},
 			get isShuttingDown() {
 				return state.closed;
 			},
@@ -90,7 +89,6 @@ async function createHost(reloadUi = false) {
 	) as InteractiveModeContext;
 	const controller = new ExtensionUiController(host);
 	await controller.initHooksAndCustomTools();
-	if (reloadUi) await controller.reloadHooksAndCustomTools();
 	if (!actions) throw new Error("Extension runtime was not initialized");
 	return { host, actions, state, errors };
 }
@@ -104,14 +102,6 @@ async function flushShutdown() {
 describe("interactive extension shutdown", () => {
 	test("an idle background request closes the initialized host without terminal input", async () => {
 		const { actions, state, errors } = await createHost();
-		actions.shutdown();
-		await flushShutdown();
-		expect(state.closed).toBe(true);
-		expect(errors).toEqual([]);
-	});
-
-	test("a rebound hook runtime also closes an idle host without another submit", async () => {
-		const { actions, state, errors } = await createHost(true);
 		actions.shutdown();
 		await flushShutdown();
 		expect(state.closed).toBe(true);
@@ -174,44 +164,5 @@ describe("interactive extension shutdown", () => {
 		await host.checkShutdownRequested();
 		expect(state.closed).toBe(true);
 		expect(errors).toEqual([]);
-	});
-
-	test("reloadHooksAndCustomTools tears down extensions before replaying session_start", async () => {
-		const emittedEvents: string[] = [];
-		let initializeCount = 0;
-
-		const fakeExtensionRunner = {
-			initialize(
-				_actions: ExtensionActions,
-				_contextActions: ExtensionContextActions,
-				_commandContextActions?: ExtensionCommandContextActions,
-				_uiContext?: ExtensionUIContext,
-			): void {
-				initializeCount += 1;
-			},
-			onError: () => () => { },
-			hasHandlers(event: string): boolean {
-				return event === "session_shutdown";
-			},
-			emit: (async (event: { type: string }) => {
-				emittedEvents.push(event.type);
-			}) as ExtensionRunner["emit"],
-			clearManagedTimers(): void { },
-			disposeFileFallbacks(): void { },
-			getComposerShapes(): [] {
-				return [];
-			},
-		};
-
-		const ctxStub = createInteractiveModeContext({
-			setToolUIContext() { },
-			session: { extensionRunner: fakeExtensionRunner },
-		});
-
-		const controller = new ExtensionUiController(ctxStub);
-		await controller.reloadHooksAndCustomTools();
-
-		expect(initializeCount).toBe(1);
-		expect(emittedEvents).toEqual(["session_shutdown", "session_start"]);
 	});
 });

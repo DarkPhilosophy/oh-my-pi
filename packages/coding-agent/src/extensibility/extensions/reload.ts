@@ -128,9 +128,9 @@ export interface StagedExtension {
 }
 
 /**
- * Import the current source of the extension at `entry` and run its factory. Provider and flag
- * registrations are held back until {@link StagedExtension.commit}: the running version still uses
- * its own.
+ * Import the current source of the extension at `entry` and run its factory as startup does. Provider
+ * and flag registrations are held back until {@link StagedExtension.commit}: the running version
+ * still uses its own.
  */
 export async function stageExtension(
 	entry: { path: string; resolvedPath: string },
@@ -139,18 +139,7 @@ export async function stageExtension(
 	live: ExtensionRuntime,
 ): Promise<StagedExtension | { error: string }> {
 	const prepared = { ...(await importExtensionModule(entry.resolvedPath, cwd)), path: entry.path };
-	const providerChanges: Array<() => void> = [];
-	const flagValues = new Map(live.flagValues);
-	const held: Partial<ExtensionRuntime> = {
-		flagValues,
-		registerProvider: (name, config, sourceId) =>
-			void providerChanges.push(() => live.registerProvider(name, config, sourceId)),
-		unregisterProvider: (name, sourceId) => void providerChanges.push(() => live.unregisterProvider(name, sourceId)),
-	};
-	const runtime: ExtensionRuntime = Object.create(live);
-	Object.assign(runtime, held);
-
-	const { extensions, errors } = await bindPreparedExtensions([prepared], cwd, eventBus, runtime);
+	const { extensions, errors, runtime } = await bindPreparedExtensions([prepared], cwd, eventBus, undefined, live);
 	const [extension] = extensions;
 	if (!extension) return { error: loadErrorReason(errors[0]?.error ?? "no extension in it") };
 
@@ -162,16 +151,14 @@ export async function stageExtension(
 				// A value the user set outlives the reload; an untouched one follows the new default.
 				const current = live.flagValues.get(name);
 				if (current !== undefined && current !== previous?.flags.get(name)?.default) continue;
-				const next = flagValues.get(name);
-				if (extension.flags.get(name)?.default === undefined) live.flagValues.delete(name);
-				else if (next !== undefined) live.flagValues.set(name, next);
+				const next = runtime.flagValues.get(name);
+				if (next === undefined) live.flagValues.delete(name);
+				else live.flagValues.set(name, next);
 			}
-			// Uncover the live runtime for the extension's own later calls.
-			for (const name of Object.keys(held)) Reflect.deleteProperty(runtime, name);
 			const refused: string[] = [];
-			for (const change of providerChanges) {
+			for (const { name, config, sourceId } of runtime.pendingProviderRegistrations) {
 				try {
-					change();
+					live.registerProvider(name, config, sourceId);
 				} catch (error) {
 					refused.push(errorMessage(error));
 				}

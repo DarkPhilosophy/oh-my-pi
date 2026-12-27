@@ -16,6 +16,7 @@ import {
 	formatLimitTitle,
 	formatModelShares,
 	shownWindowLabel,
+	summarizeUsageCredits,
 	summarizeUsageResetCredits,
 	usageUnavailable,
 } from "../../session/usage-display";
@@ -108,7 +109,13 @@ function oneLineNote(note: string): string {
 	return sanitizeText(note.replace(/[\r\n]+/g, " ").replace(/\t/g, "  "));
 }
 
-/** Present reset credits with the same masked account label as the limit rows. */
+/** The purchased credits an account holds or needs, when worth showing. */
+function formatCreditLine(report: UsageReport, label: string): string[] {
+	const credits = summarizeUsageCredits(report);
+	return credits ? [`- ${label}: ${credits.text}`] : [];
+}
+
+/** The saved rate-limit resets an account has banked, when it has any, with the masked label of the limit rows. */
 function formatResetLines(report: UsageReport, label: string, nowMs: number): string[] {
 	const resets = summarizeUsageResetCredits(report.resetCredits, nowMs);
 	if (!resets || resets.bankedCount === 0) return [];
@@ -185,6 +192,7 @@ function renderUsageReports(
 		}
 		for (const [index, report] of providerReports.entries()) {
 			const reportLabel = displayAccount(formatUsageReportAccount(report, undefined, index, providerReports));
+			lines.push(...formatCreditLine(report, reportLabel));
 			lines.push(...formatResetLines(report, reportLabel, nowMs));
 			if (report.limits.length === 0) {
 				lines.push(`- ${reportLabel}: no limits reported`);

@@ -12,7 +12,6 @@ import { loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensio
 import type { LoadExtensionsResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { createNoOpUIContext } from "../src/extensibility/utils";
-import { boundBuses } from "./helpers/bound-bus";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 type BindingProbe = typeof globalThis & { __bindings?: EventBus[] };
@@ -51,7 +50,12 @@ describe("per-session extension and custom-tool binding (#2190)", () => {
 		expect(subagent.extensions[0]).not.toBe(parent.extensions[0]);
 		// flagValues and pendingProviderRegistrations live on the runtime: sharing it bleeds them across sessions.
 		expect(subagent.runtime).not.toBe(parent.runtime);
-		expect(probe.__bindings.map(events => boundBuses(events, buses))).toEqual([[0], [1]]);
+		expect(probe.__bindings).toHaveLength(2);
+		// Each factory's bus reaches its own session's bus only.
+		const received: string[] = [];
+		buses.forEach((bus, index) => bus.on("probe", data => void received.push(`${index}:${data}`)));
+		probe.__bindings.forEach((bus, index) => (bus as EventBus).emit("probe", index));
+		expect(received).toEqual(["0:0", "1:1"]);
 	});
 
 	it("loadCustomTools binds each load to its own cwd, exec, UI and pending-action callback", async () => {

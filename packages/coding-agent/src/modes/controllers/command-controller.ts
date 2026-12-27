@@ -130,6 +130,7 @@ import {
 	formatModelShares,
 	isCriticalAllowance,
 	shownWindowLabel,
+	summarizeUsageCredits,
 	summarizeUsageResetCredits,
 	usageUnavailable,
 } from "../../session/usage-display";
@@ -2431,7 +2432,7 @@ export class CommandController {
 				label: `${label}…`,
 				startedAt,
 				variant: { kind: "compaction" },
-				interruptKey: this.ctx.maintenanceInterruptKey(),
+				interruptKey: this.ctx.viewInterruptKey(),
 			};
 			this.ctx.eventController.setManualCompactionSpec(session, manualSpec);
 			if (this.ctx.viewSession === session) {
@@ -3116,16 +3117,26 @@ export function renderUsageReports(
 			);
 		}
 
+		const creditAccountLines: string[] = [];
 		const resetAccountLines: string[] = [];
 		for (const report of providerReports) {
+			const credits = summarizeUsageCredits(report);
 			const resets = summarizeUsageResetCredits(report.resetCredits, nowMs);
-			if (!resets || resets.bankedCount <= 0) continue;
-			const labelParts = formatResetAccountLabel(report, providerReports);
+			const hasResets = resets !== undefined && resets.bankedCount > 0;
+			if (!credits && !hasResets) continue;
+			const maskedLabel = maskText(mask(formatResetAccountLabel(report, providerReports)));
 			const isActive = reportMatchesActiveAccount(report, activeAccount);
+			if (credits) {
+				const suffix = `: ${credits.text}${isActive ? " (active)" : ""}`;
+				const labelBudget = Math.max(1, availableWidth - visibleWidth(`    • ${suffix}`));
+				const label = styleAccountMask(truncateToWidth(maskedLabel, labelBudget), uiTheme);
+				const line = `    • ${label}${uiTheme.fg(credits.tone ?? "dim", suffix)}`;
+				creditAccountLines.push(truncateToWidth(line, availableWidth));
+			}
+			if (!hasResets) continue;
 			const availability =
 				resets.redeemableCount === resets.bankedCount ? "" : ` · ${resets.redeemableCount} usable now`;
 			const suffix = `: ${resets.bankedCount} saved reset${resets.bankedCount === 1 ? "" : "s"}${availability}${isActive ? " (active)" : ""}`;
-			const maskedLabel = maskText(mask(labelParts));
 			const fixedWidth = visibleWidth(`    • ${suffix}`);
 			if (fixedWidth < availableWidth) {
 				const labelBudget = availableWidth - fixedWidth;
@@ -3161,6 +3172,9 @@ export function renderUsageReports(
 				const reason = sanitizeText(maskText(resets.unavailableReason).replace(/[\r\n\t]+/g, " "));
 				resetAccountLines.push(`        unavailable: ${reason}`);
 			}
+		}
+		if (creditAccountLines.length > 0) {
+			lines.push(`  ${uiTheme.fg("accent", "Purchased credits")}`, ...creditAccountLines);
 		}
 		if (resetAccountLines.length > 0) {
 			lines.push(

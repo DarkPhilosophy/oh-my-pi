@@ -12,7 +12,6 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { boundBuses } from "./helpers/bound-bus";
 
 const authStorages: AuthStorage[] = [];
 const originalWarpProtocolVersion = process.env.WARP_CLI_AGENT_PROTOCOL_VERSION;
@@ -69,8 +68,11 @@ describe("prepared extension rebinding", () => {
 			const bindings = Reflect.get(globalThis, bindingsKey) as ExtensionAPI[];
 			expect(bindings).toHaveLength(2);
 			expect(bindings[0]).not.toBe(bindings[1]);
-			const buses = [parentEventBus, childEventBus];
-			expect(bindings.map(api => boundBuses(api.events, buses))).toEqual([[0], [1]]);
+			const received: unknown[] = [];
+			bindings[0]!.events.on("probe", data => void received.push(data));
+			parentEventBus.emit("probe", "parent");
+			childEventBus.emit("probe", "child");
+			expect(received).toEqual(["parent"]);
 			// Print cwd via Bun, not `pwd`: on Windows Git-for-Windows' pwd.exe reports MSYS paths (`/tmp/...`).
 			const printCwd = ["-e", "process.stdout.write(process.cwd())"];
 			const [parentPwd, childPwd] = await Promise.all([
@@ -139,8 +141,11 @@ describe("prepared extension rebinding", () => {
 
 				// The SDK factory ran again, against the child's own ExtensionAPI.
 				expect(bindings).toHaveLength(2);
-				const buses = [parentEventBus, childEventBus];
-				expect(bindings.map(api => boundBuses(api.events, buses))).toEqual([[0], [1]]);
+				const received: unknown[] = [];
+				bindings[1]!.events.on("probe", data => void received.push(data));
+				parentEventBus.emit("probe", "parent");
+				childEventBus.emit("probe", "child");
+				expect(received).toEqual(["child"]);
 				// Only the top-level session announced itself to Warp; the child never did.
 				expect(warpEventSessionIds(write.mock.calls)).toEqual([parent.sessionManager.getSessionId()]);
 			} finally {

@@ -5,7 +5,6 @@ import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { logger, type postmortem, setProjectDir, VERSION } from "@oh-my-pi/pi-utils";
 import { setChalkEnvironment } from "@oh-my-pi/pi-utils/chalk";
 import { createProjectDirScope, getActiveProfile } from "@oh-my-pi/pi-utils/dirs";
-import { reset as resetCapabilities } from "../capability";
 import { cfgAdvisorEnabled } from "../advisor/settings";
 import { cfgEnabledModels } from "../config/model-settings";
 import {
@@ -24,15 +23,10 @@ import { buildInitialMessage } from "../cli/initial-message";
 import { ModelRegistry } from "../config/model-registry";
 import { getModelMatchPreferences, resolveModelScope, type ScopedModel } from "../config/model-resolver";
 import { bindSettingsToProjectContext, Settings } from "../config/settings";
-import {
-	clearPluginRootsAndCaches,
-	injectPluginDirRoots,
-	resolveActiveProjectRegistryPath,
-} from "../discovery/helpers";
+import { injectPluginDirRoots } from "../discovery/helpers";
 import { injectOmpExtensionCliRoots } from "../discovery/omp-extension-roots";
 import type { ContextUsage, ExtensionUIContext } from "../extensibility/extensions/types";
 import { buildSkillPromptMessage, parseSkillInvocation } from "../extensibility/skills";
-import { loadSlashCommands } from "../extensibility/slash-commands";
 import {
 	buildSessionOptions,
 	createSessionManager,
@@ -64,7 +58,6 @@ import { executeAcpBuiltinSlashCommand } from "../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands, NO_HOST_FEATURES } from "../slash-commands/available-commands";
 import { lookupBuiltinSlashCommand } from "../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../slash-commands/helpers/parse";
-import { refreshAgentDiscovery } from "../task";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { TodoPhase } from "../tools/details/todo";
@@ -550,16 +543,8 @@ async function createAgentSessionRuntimeInScope(
 			commands: await getAvailableCommands(),
 		});
 	};
-	const reloadPluginState = async (): Promise<void> => {
-		const cwd = result.session.sessionManager.getCwd();
-		const projectPath = await resolveActiveProjectRegistryPath(cwd);
-		clearPluginRootsAndCaches(projectPath ? [projectPath] : undefined);
-		await refreshAgentDiscovery(cwd);
-		await result.session.refreshSkills();
-		resetCapabilities();
-		result.session.setSlashCommands(await loadSlashCommands({ cwd }));
-		await emitAvailableCommands();
-	};
+	const reloadSources = (restartExtensions = false) =>
+		result.session.reloadSources(restartExtensions, { refreshCommands: emitAvailableCommands });
 	const unsubscribeCommandMetadata = result.session.subscribeCommandMetadataChanged(() => {
 		void emitAvailableCommands();
 	});
@@ -971,7 +956,7 @@ async function createAgentSessionRuntimeInScope(
 								message: text,
 							}),
 						refreshCommands: emitAvailableCommands,
-						reloadPlugins: reloadPluginState,
+						reloadPlugins: restartExtensions => reloadSources(restartExtensions),
 						notifyTitleChanged: () =>
 							emitBridgeEvent({
 								type: "session_info_update",
@@ -1088,7 +1073,7 @@ async function createAgentSessionRuntimeInScope(
 						const cwd = sessionManager.getCwd();
 						setProjectDir(cwd);
 						await result.session.settings.reloadForCwd(cwd);
-						await reloadPluginState();
+						await reloadSources();
 					}
 					return { cancelled: !switched };
 				}

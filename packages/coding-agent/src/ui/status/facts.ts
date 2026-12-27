@@ -104,6 +104,8 @@ export interface StatusQuota {
 		readonly unavailableReason?: string;
 		readonly expiring?: { readonly tier: "soon" | "imminent"; readonly count: number };
 	};
+	/** Purchased credit balance, present while credits pay for the active account's requests. */
+	readonly paidCredits?: { readonly balance: string };
 }
 
 /** The live roster shown after the model name and in the title's review activity. */

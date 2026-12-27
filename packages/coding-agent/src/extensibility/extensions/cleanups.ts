@@ -1,10 +1,9 @@
 /**
- * What one extension holds in a running session outside its own registrations: event-bus
- * subscriptions, input listeners, status texts and widgets. Reloading an extension releases them,
- * so the version being replaced leaves nothing behind.
+ * What one extension holds in the UI of a running session outside its own registrations: input
+ * listeners, status texts and widgets. Reloading an extension releases them, so the version being
+ * replaced leaves nothing behind.
  */
 import { logger } from "@oh-my-pi/pi-utils";
-import type { EventBus } from "../../utils/event-bus";
 import type {
 	AutocompleteProviderFactory,
 	ExtensionComposerHooks,
@@ -63,12 +62,6 @@ export class ExtensionCleanups {
 			}
 		}
 	}
-}
-
-/** `bus` as one extension sees it: the same channels, with its subscriptions owned by `cleanups`. */
-export function ownedEventBus(bus: EventBus, cleanups: ExtensionCleanups): EventBus {
-	const on: EventBus["on"] = (channel, handler) => cleanups.track(bus.on(channel, handler));
-	return Object.create(bus, { on: { value: on, enumerable: true } });
 }
 
 /** Who installed the composer's one submit transform, so releasing an extension keeps another's. */

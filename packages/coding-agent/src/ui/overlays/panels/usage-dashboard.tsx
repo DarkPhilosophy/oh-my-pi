@@ -23,6 +23,7 @@ import {
 	formatModelShare,
 	isCriticalAllowance,
 	shownWindowLabel,
+	summarizeUsageCredits,
 	summarizeUsageResetCredits,
 	usageUnavailable,
 } from "../../../session/usage-display";
@@ -396,6 +397,20 @@ function Provider(props: { readonly model: UsageDashboardModel; readonly card: P
 			/>,
 		);
 	}
+	for (const { account, summary } of card.credits ?? []) {
+		const owner = card.accounts > 1 ? ` · ${sanitizeDisplayLine(account)}` : "";
+		who.push(
+			<text
+				role="omp.usage.provider.meta"
+				spans={[
+					{ s: summary.tone ?? "muted", t: summary.short },
+					{ s: "muted", t: owner },
+				]}
+				wrap="word"
+				title={`Purchased credits · ${summary.text}${owner}`}
+			/>,
+		);
+	}
 	for (const account of card.daybreakAccounts ?? []) {
 		const name = sanitizeDisplayLine(account);
 		who.push(
@@ -581,7 +596,11 @@ function Overview(props: { readonly model: UsageDashboardModel }): JSXNode {
 	const unreported: ProviderCard[] = [];
 	const unmetered: ProviderCard[] = [];
 	for (const card of model.cards) {
-		const shown = card.windows.length > 0 || card.resetCredits !== undefined || card.daybreakAccounts !== undefined;
+		const shown =
+			card.windows.length > 0 ||
+			card.resetCredits !== undefined ||
+			card.credits !== undefined ||
+			card.daybreakAccounts !== undefined;
 		if (!shown) (card.unavailableAccounts.length > 0 ? unreported : unmetered).push(card);
 		else (card.idle ? untouched : framed).push(card);
 	}
@@ -706,6 +725,15 @@ function DetailReport(props: { readonly model: UsageDashboardModel; readonly car
 	const notes = [...new Set(reports.flatMap(report => report.notes ?? []))];
 	if (notes.length > 0)
 		facts.push({ k: [{ s: "muted", t: "Notes" }], v: sanitizeDisplayLine(model.displayText(notes.join(" • "))) });
+	for (const [index, report] of reports.entries()) {
+		const credits = summarizeUsageCredits(report);
+		if (!credits) continue;
+		const who = model.reportFactsLabel(report, index);
+		facts.push({
+			k: [{ s: "muted", t: who ? `Credits · ${who}` : "Report credits" }],
+			v: [{ s: credits.tone ?? "muted", t: credits.text }],
+		});
+	}
 	for (const [index, report] of reports.entries()) {
 		const resets = summarizeUsageResetCredits(report.resetCredits, nowMs);
 		if (!resets || resets.bankedCount <= 0) continue;
