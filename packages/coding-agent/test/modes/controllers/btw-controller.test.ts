@@ -679,6 +679,74 @@ describe("BtwController", () => {
 		});
 	});
 
+	it("in Tern leaves a cancelled question nobody answered out of a rebuilt transcript", async () => {
+		await withManager(async manager => {
+			const ctx = makeCtx(fakeSession(answering()));
+			setNative(ctx.shell, true);
+			ctx.sessionManager = manager;
+			const controller = track(new BtwController(ctx));
+			manager.appendMessage({ role: "user", content: "First", timestamp: 1_000 });
+			await manager.ensureOnDisk();
+			for (const entry of manager.getBranch()) {
+				if (entry.type === "message")
+					ctx.transcriptBlocks.set(
+						entry.message,
+						ctx.present(() => jsx("text", { text: "First" })),
+					);
+			}
+			const store = await BtwHistoryStore.open(manager.getArtifactsDir()!);
+			const cancelled = (id: string, answer: string, at: number) =>
+				store.upsert({
+					id,
+					leafId: manager.getLeafId(),
+					question: id,
+					answer,
+					status: "cancelled",
+					createdAt: at,
+					updatedAt: at,
+				});
+			await cancelled("unanswered", " ", 2_000);
+			await cancelled("cut-short", "Half an answer", 3_000);
+
+			await controller.placeNotes();
+
+			expect(notesIn(ctx.shell).map(note => note.text())).toEqual([expect.stringContaining("cut-short")]);
+		});
+	});
+
+	it("in Tern settles an answered card, still folding it, and answers a follow-up in a live one in its place", async () => {
+		const first = held();
+		const { ctx, controller } = await ask({
+			turn: first.turn,
+			native: true,
+			settings: { "aside.holdLatest": false },
+		});
+		const live = () => !isSettled(noteIn(ctx.shell).block!.node);
+		expect(live()).toBe(true);
+		first.pending.resolve(reply("Because."));
+		await drain();
+		await drain();
+		expect(live()).toBe(false);
+		const after = ctx.present(() => jsx("text", { text: "a later row" }));
+		noteIn(ctx.shell).press("btw-fold");
+		expect(noteIn(ctx.shell).folded).toBe(true);
+		noteIn(ctx.shell).press("btw-expand");
+
+		const second = held();
+		(ctx.session as unknown as { runEphemeralTurn: Turn }).runEphemeralTurn = second.turn;
+		noteIn(ctx.shell).press("btw-reply");
+		expect(await controller.submitFollowUp("And then?")).toBe(true);
+		expect(live()).toBe(true);
+		expect(ctx.shell.transcript.blocks().indexOf(noteIn(ctx.shell).block!)).toBe(
+			ctx.shell.transcript.blocks().indexOf(after) - 1,
+		);
+		second.pending.resolve(reply("Then this."));
+		await drain();
+		await drain();
+		expect(live()).toBe(false);
+		expect(noteIn(ctx.shell).text()).toContain("Then this.");
+	});
+
 	it("shows an error message when no model is configured", async () => {
 		const turn = answering();
 		const { ctx } = await ask({ session: { model: undefined, runEphemeralTurn: turn } as unknown as Session });

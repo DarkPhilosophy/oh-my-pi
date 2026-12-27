@@ -1,6 +1,15 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
-import { jsx, type JSXNode, type KeyEvent, type PasteEvent, type Signal, signal, untrack } from "@oh-my-pi/pi-tui";
+import {
+	isSettled,
+	jsx,
+	type JSXNode,
+	type KeyEvent,
+	type PasteEvent,
+	type Signal,
+	signal,
+	untrack,
+} from "@oh-my-pi/pi-tui";
 import type { RichTextPart, TspMenuEntry } from "@oh-my-pi/pi-wire";
 import { logger, Snowflake, toError, withTimeout } from "@oh-my-pi/pi-utils";
 import { canonicalKeyId } from "../../config/keybindings/key-id";
@@ -137,6 +146,17 @@ interface SideCardView {
 	readonly focusedAgentId: string | undefined;
 }
 
+/** What the transcript on screen shows of the view's branch (see {@link BtwController.placeNotes}). */
+interface ShownBranch {
+	/** Its message blocks in transcript order, the one streaming last, with when each was created. */
+	readonly anchors: readonly { readonly at: number; readonly block: TranscriptBlock }[];
+	/**
+	 * Where the asked-for leaves of the branch are: `hidden` above the first message shown, where compaction or
+	 * `/clear` put the conversation around them. A leaf off the branch is absent.
+	 */
+	readonly places: ReadonlyMap<string | null, "shown" | "hidden">;
+}
+
 interface StagedSpanTurn {
 	readonly message: BtwSpanMessage;
 	readonly createdAt: number;
@@ -198,6 +218,11 @@ function assistantMessageWithReplyText(assistantMessage: AssistantMessage, reply
 
 function isRunning(record: BtwHistoryRecord): boolean {
 	return getBtwLatestTurn(record).status === "running";
+}
+
+/** Every question of the topic was cancelled before any answer: nothing in it to read again. */
+function isUnanswered(record: BtwHistoryRecord): boolean {
+	return getBtwTurns(record).every(turn => turn.status === "cancelled" && !turn.answer.trim());
 }
 
 function isCopyableRecord(record: BtwHistoryRecord): boolean {
@@ -654,6 +679,7 @@ export class BtwController {
 		// Set turnMeta before record so holdSettle sees delivery="sending" on the same tick status leaves "running".
 		card.turnMeta.set(meta);
 		card.record.set(nextRecord);
+		this.#reviveCard(card);
 	}
 
 	/**
@@ -916,16 +942,30 @@ export class BtwController {
 
 	/** Mounts `card` before `before`, else at the transcript's end. */
 	#mountCard(card: SideCardView, before?: TranscriptBlock): void {
-		card.block = this.ctx.present(() => this.#cardView(card), {
-			live: this.ctx.shell.native(),
-			...(before ? { before } : {}),
-		});
+		card.block = this.ctx.present(() => this.#cardView(card), before && { before });
+	}
+
+	/**
+	 * Gives a card that answers again after it settled a live block in the same place: Tern may drop a settled
+	 * one mid-answer, and gets it whole on every change. A plain terminal's rows stay where they are.
+	 */
+	#reviveCard(card: SideCardView): void {
+		const { block } = card;
+		if (!block || !this.ctx.shell.native() || !isRunning(card.record.peek())) return;
+		if (!untrack(() => isSettled(block.node))) return;
+		const { transcript } = this.ctx.shell;
+		const blocks = untrack(transcript.blocks);
+		const at = blocks.indexOf(block);
+		if (at < 0) return;
+		const next = blocks[at + 1];
+		transcript.remove(block);
+		this.#mountCard(card, next);
 	}
 
 	#cardView(card: SideCardView): JSXNode {
-		// In a plain terminal, keep the block live only while streaming or sending a steer so settled cards retire into scrollback.
+		// Live only while streaming or sending a steer: a settled card retires into a plain terminal's scrollback, and Tern
+		// can drop it with the rows around it. Tern describes a settled card again when it changes (a fold, its menu).
 		holdSettle(() => {
-			if (this.ctx.shell.native()) return true;
 			if (isRunning(card.record())) return true;
 			for (const meta of card.turnMeta().values()) {
 				if (meta.delivery === "sending" || meta.staging) return true;
@@ -1033,23 +1073,41 @@ export class BtwController {
 		return !card.block || this.#span?.card === card || this.#cards.get(card.id) === card;
 	}
 
-	/** Puts cards the current transcript lacks where they were sent. */
+	/** Whether `card` stays in the chat wherever its question was asked: open, answering, or talked to. */
+	#inUse(card: SideCardView): boolean {
+		return (
+			!card.folded.peek() ||
+			isRunning(card.record.peek()) ||
+			this.#focus.peek() === card.id ||
+			this.#span?.card === card
+		);
+	}
+
+	/**
+	 * Puts cards the current transcript lacks where they were sent. A folded one whose place the transcript no longer
+	 * shows stays in the /btw history only.
+	 */
 	#restoreCards(): void {
 		const blocks = untrack(this.ctx.shell.transcript.blocks);
 		const shown = new Set(blocks);
 		const missing = this.#cardOrder.peek().filter(card => !this.#cardShown(card, shown) && this.#returns(card));
 		if (missing.length === 0) return;
 		const viewSession = this.#viewSession;
-		let anchors: { at: number; block: TranscriptBlock }[] | undefined;
+		let branch: ShownBranch | undefined;
 		for (const card of missing) {
 			card.session = viewSession;
 			const at = card.anchor ? blocks.indexOf(card.anchor) : -1;
-			if (at >= 0) this.#mountCard(card, blocks[at + 1]);
-			else {
-				// A rebuild replaced the anchor block: the message times place the card then.
-				anchors ??= this.#messageAnchors(shown);
-				this.#mountCard(card, anchors.find(anchor => anchor.at > card.sentAt)?.block);
+			if (at >= 0) {
+				this.#mountCard(card, blocks[at + 1]);
+				continue;
 			}
+			// A rebuild replaced the anchor block: the message times place the card then.
+			branch ??= this.#shownBranch(shown, new Set(missing.map(each => each.record.peek().leafId)));
+			if (!this.#inUse(card) && branch.places.get(card.record.peek().leafId) === "hidden") {
+				this.#dropCard(card);
+				continue;
+			}
+			this.#mountCard(card, branch.anchors.find(anchor => anchor.at > card.sentAt)?.block);
 		}
 	}
 
@@ -1762,6 +1820,7 @@ export class BtwController {
 				if (existing) {
 					existing.record.set(request.record);
 					existing.folded.set(false);
+					this.#reviveCard(existing);
 					if (cfgAsideHoldLatest.get(this.ctx.settings) && existing.focusedAgentId === undefined) {
 						this.#reholdCard(existing);
 					}
@@ -2192,7 +2251,8 @@ export class BtwController {
 
 	/**
 	 * After a rebuild or a return to main, puts live side cards due there where their messages were sent;
-	 * in Tern also restores persisted branch topics folded before the first newer message. Never rejects.
+	 * in Tern also restores persisted branch topics folded before the first newer message, those whose place the
+	 * transcript still shows. Never rejects.
 	 */
 	async placeNotes(): Promise<void> {
 		this.#restoreCards();
@@ -2212,57 +2272,74 @@ export class BtwController {
 		}
 	}
 
-	/** The `shown` blocks of the view's messages, the one streaming last, in transcript order with when each was created. */
-	#messageAnchors(shown: ReadonlySet<TranscriptBlock>): { at: number; block: TranscriptBlock }[] {
+	/** Reads the view's branch against the `shown` blocks, looking up the places of `leafIds` on the way. */
+	#shownBranch(shown: ReadonlySet<TranscriptBlock>, leafIds: ReadonlySet<string | null>): ShownBranch {
 		const anchors: { at: number; block: TranscriptBlock }[] = [];
+		const places = new Map<string | null, "shown" | "hidden">();
+		if (leafIds.has(null)) places.set(null, "shown");
+		let conversationAbove = false;
+		const hideAbove = (): void => {
+			if (conversationAbove) for (const leafId of places.keys()) places.set(leafId, "hidden");
+		};
 		for (const entry of this.#sessionManager.getBranch()) {
-			if (entry.type !== "message") continue;
-			const block = this.ctx.transcriptBlocks.get(entry.message);
-			if (block && shown.has(block)) anchors.push({ at: entry.message.timestamp, block });
+			if (entry.type === "message") {
+				const { message } = entry;
+				const block = this.ctx.transcriptBlocks.get(message);
+				if (block && shown.has(block)) {
+					if (anchors.length === 0) hideAbove();
+					anchors.push({ at: message.timestamp, block });
+				} else if (message.role === "user" || message.role === "assistant") conversationAbove = true;
+			}
+			if (leafIds.has(entry.id)) places.set(entry.id, "shown");
 		}
+		if (anchors.length === 0) hideAbove();
 		const streaming = this.ctx.streaming;
 		const message = streaming?.message.peek();
 		if (message && shown.has(streaming!.block)) anchors.push({ at: message.timestamp, block: streaming!.block });
-		return anchors;
+		return { anchors, places };
 	}
 
 	#placeNotes(store: BtwHistoryStore): void {
+		const records = this.#historyRecords(store);
+		// Most sessions never asked a side question: a long branch is not read for them.
+		if (records.length > 0) this.#placeRecords(records);
+		const focus = this.#focus.peek();
+		if (focus !== undefined && !this.#cards.has(focus)) this.#focus.set(undefined);
+	}
+
+	#placeRecords(records: readonly BtwHistoryRecord[]): void {
 		const shown = new Set(untrack(this.ctx.shell.transcript.blocks));
-		const onBranch = new Set(this.#sessionManager.getBranch().map(entry => entry.id));
-		const anchors = this.#messageAnchors(shown);
+		const { anchors, places } = this.#shownBranch(shown, new Set(records.map(record => record.leafId)));
 		const viewSession = this.#viewSession;
-		const focusedAgentId = this.ctx.focusedAgentId;
 		const inserts: { before: TranscriptBlock | undefined; at: number; card: SideCardView }[] = [];
-		for (const record of this.#historyRecords(store)) {
-			if (record.leafId !== null && !onBranch.has(record.leafId)) continue;
-			const existing = this.#cards.get(record.id);
-			if (existing) {
-				existing.session = viewSession;
-				existing.record.set(record);
-				existing.revision.set(existing.revision.peek() + 1);
-				if (this.#cardShown(existing, shown)) continue;
-				const before = anchors.find(anchor => anchor.at > existing.sentAt)?.block;
-				inserts.push({ before, at: existing.sentAt, card: existing });
+		for (const record of records) {
+			const place = places.get(record.leafId);
+			if (place === undefined) continue;
+			let card = this.#cards.get(record.id);
+			if (card) {
+				card.session = viewSession;
+				card.record.set(record);
+				card.revision.set(card.revision.peek() + 1);
+				if (this.#cardShown(card, shown)) continue;
+			}
+			if (card ? place === "hidden" && !this.#inUse(card) : place === "hidden" || isUnanswered(record)) {
+				if (card) this.#dropCard(card);
 				continue;
 			}
-			const name = this.#asideRecordIds.has(record.id) ? "aside" : "btw";
-			const created = this.#createCard(
+			card ??= this.#createCard(
 				record,
-				name,
+				this.#asideRecordIds.has(record.id) ? "aside" : "btw",
 				true,
 				viewSession,
 				this.#sessionManager.getSessionId(),
-				focusedAgentId,
-				record.createdAt,
+				this.ctx.focusedAgentId,
 			);
-			const before = anchors.find(anchor => anchor.at > record.createdAt)?.block;
-			inserts.push({ before, at: record.createdAt, card: created });
+			const { sentAt } = card;
+			inserts.push({ before: anchors.find(anchor => anchor.at > sentAt)?.block, at: sentAt, card });
 		}
 		// Oldest first: cards before one anchor keep their order, each landing right before it.
 		inserts.sort((a, b) => a.at - b.at);
 		for (const { before, card } of inserts) this.#mountCard(card, before);
-		const focus = this.#focus.peek();
-		if (focus !== undefined && !this.#cards.has(focus)) this.#focus.set(undefined);
 	}
 
 	/** The request is current and its own session is still loaded, whichever view is on screen. */

@@ -8,6 +8,7 @@ import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { BtwHistoryStore } from "@oh-my-pi/pi-coding-agent/session/btw-history";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -277,6 +278,34 @@ describe("compaction in Tern", () => {
 		await drain(ui);
 		expect(drawn(ui, "reply 3 ")).toBe(0);
 		expect(drawn(ui, PROMPT)).toBe(1);
+	});
+
+	it("leaves an old side answer behind with the history it was asked in", async () => {
+		cfgDisplayCollapseCompacted.set(Settings.instance, true);
+		const { sessionManager } = session;
+		const kept = fillSession();
+		await sessionManager.ensureOnDisk();
+		const store = await BtwHistoryStore.open(sessionManager.getArtifactsDir()!);
+		const asked = (id: string, leafId: string, at: number) =>
+			store.upsert({ id, leafId, question: id, answer: "Yes.", status: "complete", createdAt: at, updatedAt: at });
+		await asked("asked-long-ago", sessionManager.getBranch()[0]!.id, 1);
+		await asked("asked-lately", kept, 303);
+		await using ui = await nativeShell(mode.shell);
+		mode.rebuildChatFromMessages();
+		// The history is read from disk after the redraw.
+		while (drawn(ui, "asked-lately") === 0) await drain(ui);
+		// Settled like the rows around it: Tern can drop it with them.
+		evict(ui, "asked-long-ago");
+		await compact(kept);
+		await drain(ui);
+		expect(drawn(ui, "asked-long-ago")).toBe(0);
+		expect(drawn(ui, "asked-lately")).toBe(1);
+
+		// The full history shows its place again.
+		cfgDisplayCollapseCompacted.set(mode.settings, false);
+		mode.rebuildChatFromMessages();
+		await drain(ui);
+		expect(drawn(ui, "asked-long-ago")).toBe(1);
 	});
 
 	it("keeps a just-submitted prompt last and drawn once", async () => {
