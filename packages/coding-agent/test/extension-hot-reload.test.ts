@@ -7,7 +7,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { loadCustomTools } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/loader";
-import { createNoOpUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/utils";
+import { createNoOpUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/noop-ui-context";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -383,7 +383,10 @@ test("reload takes what the old version put on screen away, and the session's mo
 	await initializeExtensions(session, {
 		reportSendError: (_action, error) => errors.push(error),
 		reportRuntimeError: error => errors.push(error),
-		uiContext: Object.assign(createNoOpUIContext(), { setWidget: show, setStatus: show }),
+		uiContext: Object.assign(
+			createNoOpUIContext(() => false),
+			{ setWidget: show, setStatus: show },
+		),
 	});
 	await session.setModel(modelRegistry.find("hot-reload-test", "probe")!);
 	expect([...shown]).toEqual(["widget v1", "status v1"]);

@@ -12,7 +12,7 @@ import * as themeModule from "../src/ui/theme/service";
 import { AgentRegistry, type AgentRegistryApi } from "../src/registry/agent-registry";
 import type { CreateAgentSessionResult } from "../src/sdk";
 import {
-	type AgentSession,
+	AgentSession,
 	type AgentSessionDisposeOptions,
 	SHUTDOWN_CONSOLIDATE_BUDGET_MS,
 } from "../src/session/agent-session";
@@ -492,7 +492,8 @@ describe("daemon session runtime", () => {
 						subscribeCommandMetadataChanged: () => () => {},
 						setSlashCommands: () => {},
 						isSpotlightCompactionAvailable: () => false,
-						refreshSkills: async () => {
+						reloadSources: AgentSession.prototype.reloadSources,
+						refreshSkillsAndCommands: async () => {
 							refreshProjectDir = getProjectDir();
 							refreshSettingsCwd = options.settings?.getCwd();
 						},
