@@ -20,6 +20,8 @@ export interface ExtensionDashboardRuntime {
 	getToggleBlocks(): ExtensionToggleBlocks;
 	getProviders(): readonly ExtensionProvider[];
 	loadExtensions(disabledIds: string[]): Promise<Extension[]>;
+	/** Load the current version of the code file at `path` into the running session; the next {@link loadExtensions} reports how it went. */
+	reloadExtension?(path: string): Promise<void>;
 	toggleProvider(providerId: string): boolean;
 	persistMcpToggle(name: string, enabled: boolean, sourcePath?: string): Promise<void>;
 	applyMcpToggle(name: string, enabled: boolean): Promise<void>;

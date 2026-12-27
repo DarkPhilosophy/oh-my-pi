@@ -123,7 +123,8 @@ export interface SessionBeforeShutdownEvent {
 /** Fired when a session runtime is disposed. Final process exits include their reason. */
 export interface SessionShutdownEvent {
 	type: "session_shutdown";
-	reason?: postmortem.Reason;
+	/** Why it is shutting down; `"reload"` when only this extension is being replaced by a fresh copy of itself. */
+	reason?: postmortem.Reason | "reload";
 }
 
 /** Fired when a main-agent turn is about to settle; handlers may request one continuation turn. */

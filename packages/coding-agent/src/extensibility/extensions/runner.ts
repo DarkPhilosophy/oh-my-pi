@@ -56,7 +56,8 @@ import { readonlySkillCopy, type Skill } from "../skills";
 import { startExtensionAgent } from "./agent-run";
 import { startExtensionJob } from "./async-jobs";
 import { aggregateExtensionFlags } from "./flags";
-import { ManagedTimers } from "./managed-timers";
+import { ExtensionCleanups, type ExtensionHostUIContext, ownedUi } from "./cleanups";
+import { ManagedTimers, type TimerScheduler } from "./managed-timers";
 import { createExtensionModelQuery } from "./model-api";
 import { trackUserWaits, type UserWaitTracker } from "./user-wait";
 import { sanitizeDisplayLine } from "../inventory/display-text";
@@ -102,8 +103,6 @@ import type {
 	ExtensionShortcut,
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
-	ExtensionWidgetContent,
-	ExtensionWidgetOptions,
 	InputEvent,
 	InputEventResult,
 	CacheWarmingAction,
@@ -370,6 +369,7 @@ function createHandlerUIContext(
 function createHandlerContext(
 	ctx: ExtensionContext,
 	ui: ExtensionUIContext,
+	timers: TimerScheduler,
 	handlerSignal: AbortSignal,
 	timeoutBudget?: HandlerTimeoutBudget,
 ): ExtensionContext {
@@ -379,7 +379,7 @@ function createHandlerContext(
 		enumerable: true,
 		configurable: true,
 	});
-	return scoped;
+	return Object.assign(scoped, timers);
 }
 
 /**
@@ -592,6 +592,15 @@ export async function emitSessionShutdownEvent(
 // while its transcript is focused: answer as the interactive UI does.
 const noOpUIContext = createNoOpUIContext(extensionLinkClicksAvailable);
 
+/** Whether an extension registers something an interactive UI binds or draws. */
+const contributesToUi = (extension: Extension): boolean =>
+	extension.shortcuts.size > 0 ||
+	extension.composerShapes.size > 0 ||
+	extension.messageRenderers.size > 0 ||
+	extension.assistantTextRenderers.length > 0 ||
+	extension.assistantThinkingRenderers.length > 0 ||
+	extension.linkSchemes.length > 0;
+
 interface ToolRegistrationScope {
 	pending: Set<Promise<void>>;
 	signal?: AbortSignal;
@@ -645,15 +654,9 @@ export const UNAVAILABLE_ANNOTATIONS: ExtensionAnnotationsAPI = Object.freeze({
 	open: () => Promise.reject(new Error("ctx.annotations is not available in this host.")),
 });
 
-/** Host UI seam for attributing widgets without changing the extension's `setWidget` API. */
-export interface ExtensionHostUIContext extends ExtensionUIContext {
-	/** Set an editor widget attributed to a resolved extension entry path. */
-	setOwnedWidget?(owner: string, key: string, content: ExtensionWidgetContent, options?: ExtensionWidgetOptions): void;
-}
-
 export class ExtensionRunner {
 	#uiContext: ExtensionHostUIContext;
-	#ownedUi = new Map<string, ExtensionUIContext>();
+	#ownedUi = new Map<Extension, ExtensionUIContext>();
 	#mode: ExtensionMode = "print";
 	#toolApprovalPreviewWaiter?: (toolCallId: string) => Promise<void>;
 	/** Grant keys (see `sessionApprovalScope`) approved "for this session", each prefixed by the session it covers. */
@@ -759,8 +762,8 @@ export class ExtensionRunner {
 	#reportedTodoBackend: string | undefined;
 	/** Selected todo backend ids whose shadowed registrations were already reported. */
 	#shadowedTodoBackends = new Set<string>();
-	/** Notified after {@link setSuspendedExtensions} suspends or resumes any extension. */
-	#suspensionListeners = new Set<() => void>();
+	/** See {@link onActiveExtensionsChange}. */
+	#activeChangeListeners = new Set<() => void>();
 	/** Fail-open wrappers of transcript presenters, kept so their identity is stable. */
 	#guardedPresenters = new WeakMap<TranscriptPresenter, TranscriptPresenter>();
 	/** Main runner whose suspensions this runner's drawing follows; see {@link followSuspension}. */
@@ -814,7 +817,7 @@ export class ExtensionRunner {
 	 * the cost is that a first registration for that seam after `initialize` never
 	 * takes effect, which is why the API documents load-time registration.
 	 */
-	#fileFallbackDisposers: Array<() => void> = [];
+	#fileFallbackDisposers = new Map<Extension, Array<() => void>>();
 	/**
 	 * Dedup markers for `tool_call` emission, keyed `${toolCallId}:${toolName}`.
 	 * The agent loop emits `tool_call` at arg-prep time (before scheduling and
@@ -1276,24 +1279,24 @@ export class ExtensionRunner {
 		return this.#uiContext;
 	}
 
-	#uiForPath(extensionPath: string): ExtensionUIContext {
-		if (!this.#uiContext.setOwnedWidget) return this.#uiContext;
-		const owner = this.getLoadedExtensions().find(extension => extension.path === extensionPath);
-		return owner ? this.#uiForOwner(this.#uiContext, owner.resolvedPath) : this.#uiContext;
+	#extensionAt(extensionPath: string): Extension | undefined {
+		return this.getLoadedExtensions().find(extension => extension.path === extensionPath);
 	}
 
-	#uiForOwner(ui: ExtensionHostUIContext, owner: string): ExtensionUIContext {
-		if (!ui.setOwnedWidget) return ui;
+	#uiForOwner(ui: ExtensionHostUIContext, owner: Extension): ExtensionUIContext {
+		if (ui === noOpUIContext) return ui;
 		const cache = ui === this.#uiContext ? this.#ownedUi : undefined;
 		const existing = cache?.get(owner);
 		if (existing) return existing;
-		const setWidget: ExtensionUIContext["setWidget"] = (key, content, options) =>
-			ui.setOwnedWidget?.(owner, key, content, options);
-		const bound: ExtensionUIContext = Object.create(ui, {
-			setWidget: { value: setWidget, writable: true, enumerable: true, configurable: true },
-		});
+		owner.cleanups ??= new ExtensionCleanups();
+		const bound = ownedUi(ui, owner.resolvedPath, owner.cleanups);
 		cache?.set(owner, bound);
 		return bound;
+	}
+
+	/** Attribute what `owner` does through `ctx` to it: its widgets, UI subscriptions and timers. */
+	#ownContext<T extends ExtensionContext>(ctx: T, owner: Extension, ui: ExtensionHostUIContext = this.#uiContext): T {
+		return Object.assign(ctx, { ui: this.#uiForOwner(ui, owner) }, this.#managedTimers.forOwner(owner));
 	}
 
 	hasUI(): boolean {
@@ -1329,12 +1332,12 @@ export class ExtensionRunner {
 	 * contract and registration order for a backup-handler setup.
 	 */
 	#installFileFallbacks(ext: Extension): void {
+		const disposers: Array<() => void> = [];
 		if (ext.fileWriteFallbackHandlers.length > 0) {
-			this.#fileFallbackDisposers.push(
+			disposers.push(
 				addFileWriteFallback(async req => {
 					if (this.#suspendedExtensions.has(ext)) return false;
-					const ctx = this.createContext();
-					ctx.ui = this.#uiForOwner(this.#uiContext, ext.resolvedPath);
+					const ctx = this.#ownContext(this.createContext(), ext);
 					for (const handler of ext.fileWriteFallbackHandlers) {
 						try {
 							if (await handler(req, ctx)) return true;
@@ -1350,11 +1353,10 @@ export class ExtensionRunner {
 			);
 		}
 		if (ext.fileDeleteFallbackHandlers.length > 0) {
-			this.#fileFallbackDisposers.push(
+			disposers.push(
 				addFileDeleteFallback(async req => {
 					if (this.#suspendedExtensions.has(ext)) return false;
-					const ctx = this.createContext();
-					ctx.ui = this.#uiForOwner(this.#uiContext, ext.resolvedPath);
+					const ctx = this.#ownContext(this.createContext(), ext);
 					for (const handler of ext.fileDeleteFallbackHandlers) {
 						try {
 							if (await handler(req, ctx)) return true;
@@ -1369,6 +1371,7 @@ export class ExtensionRunner {
 				}),
 			);
 		}
+		if (disposers.length > 0) this.#fileFallbackDisposers.set(ext, disposers);
 	}
 
 	/**
@@ -1388,6 +1391,45 @@ export class ExtensionRunner {
 		if (added.some(extension => extension.transcriptPresenters.length > 0)) {
 			notifyTranscriptPresentersChanged();
 		}
+		if (added.some(contributesToUi)) this.#notifyActiveChange();
+		await this.#joinSession(added);
+	}
+
+	/**
+	 * Put `next`, a freshly loaded copy of the running extension `current`, in its place. Only the
+	 * two of them notice: `current` gets `session_shutdown` with reason `"reload"` and loses its
+	 * timers, subscriptions, widgets and fallbacks, then `next` takes the same position in the load
+	 * order and starts as a late-added extension does. `current` keeps handling events until its
+	 * shutdown handlers settle, so a permission gate leaves no gap. `onSwap` runs with the swap, in
+	 * the same tick: the caller exchanges what lives outside the runner there (providers, flags).
+	 */
+	async replaceExtension(current: Extension, next: Extension, onSwap?: () => void): Promise<void> {
+		await this.#emitTo([current], { type: "session_shutdown", reason: "reload" });
+		current.toolRegistrationListeners?.clear();
+		this.#managedTimers.retireOwner(current);
+		this.#disposeFileFallbacksOf(current);
+		current.cleanups?.release();
+		this.#ownedUi.delete(current);
+		onSwap?.();
+		for (const list of [this.extensions, this.#loadOrder]) {
+			const index = list?.indexOf(current) ?? -1;
+			if (index >= 0) list?.splice(index, 1, next);
+		}
+		if (current.transcriptPresenters.length > 0 || next.transcriptPresenters.length > 0) {
+			notifyTranscriptPresentersChanged();
+		}
+		this.#notifyActiveChange();
+		await this.#joinSession([next]);
+		// The todo backend this registers has not seen the list the replaced one took.
+		const sent = this.#todoSent;
+		if (sent && sent !== "none" && sent.extension === current && !this.#todoPending && !this.#todoClosed) {
+			this.#todoPending = sent.list;
+			this.#queueTodoBackendCall();
+		}
+	}
+
+	/** Bring extensions already in {@link extensions} into the running session: fallbacks, tools, `session_start`. */
+	async #joinSession(added: readonly Extension[]): Promise<void> {
 		if (this.#initialized) {
 			for (const extension of added) this.#installFileFallbacks(extension);
 		}
@@ -1437,7 +1479,7 @@ export class ExtensionRunner {
 	 * edit). A suspended extension keeps its module state but stops contributing event
 	 * handlers, commands, tools, message renderers, link schemes, shortcuts, flags, and file
 	 * fallbacks until resumed. Returns the extensions whose state changed, after notifying
-	 * {@link onSuspensionChange} listeners when there are any.
+	 * {@link onActiveExtensionsChange} listeners when there are any.
 	 */
 	setSuspendedExtensions(shouldSuspend: (extension: Extension) => boolean): {
 		suspended: Extension[];
@@ -1460,18 +1502,24 @@ export class ExtensionRunner {
 		if (suspended.length > 0 || resumed.length > 0) {
 			const active = this.#loadOrder.filter(extension => !this.#suspendedExtensions.has(extension));
 			this.extensions.splice(0, this.extensions.length, ...active);
-			for (const listener of this.#suspensionListeners) listener();
+			this.#notifyActiveChange();
 		}
 		return { suspended, resumed };
 	}
 
+	#notifyActiveChange(): void {
+		for (const listener of this.#activeChangeListeners) listener();
+	}
+
 	/**
-	 * Call `listener` whenever {@link setSuspendedExtensions} suspends or resumes an extension, so
-	 * a UI can redraw what their renderers and link schemes drew. Returns the unsubscribe.
+	 * Call `listener` whenever the extensions a UI draws from change: one is suspended or resumed
+	 * ({@link setSuspendedExtensions}), reloaded ({@link replaceExtension}), or joins with parts of
+	 * its own ({@link addExtensions}). The UI rebinds their shortcuts and composer shapes and redraws
+	 * what their renderers and link schemes drew. Returns the unsubscribe.
 	 */
-	onSuspensionChange(listener: () => void): () => void {
-		this.#suspensionListeners.add(listener);
-		return () => this.#suspensionListeners.delete(listener);
+	onActiveExtensionsChange(listener: () => void): () => void {
+		this.#activeChangeListeners.add(listener);
+		return () => this.#activeChangeListeners.delete(listener);
 	}
 
 	/** Get all registered tools from all extensions. */
@@ -2088,7 +2136,7 @@ export class ExtensionRunner {
 		const base = this.createContext();
 		const ctx: ExtensionContext =
 			ui && ui !== this.#uiContext ? Object.create(base, { hasUI: { value: true } }) : base;
-		ctx.ui = this.#uiForOwner(ui ?? this.#uiContext, owner.resolvedPath);
+		this.#ownContext(ctx, owner, ui);
 		for (const handler of handlers) {
 			try {
 				await this.runScoped(() => handler(event, ctx));
@@ -2196,8 +2244,9 @@ export class ExtensionRunner {
 			settings: this.settings,
 			sessionManager: this.sessionManager,
 		};
-		return {
-			ui: delegation?.extensionPath ? this.#uiForPath(delegation.extensionPath) : this.#uiContext,
+		const owner = delegation?.extensionPath ? this.#extensionAt(delegation.extensionPath) : undefined;
+		const context: ExtensionContext = {
+			ui: this.#uiContext,
 			mode: this.#mode,
 			getContextUsage: () => this.#getContextUsageFn(),
 			getContextBreakdown: () => this.#getContextBreakdownFn(),
@@ -2313,6 +2362,7 @@ export class ExtensionRunner {
 							})
 					: undefined,
 		};
+		return owner ? this.#ownContext(context, owner) : context;
 	}
 
 	/**
@@ -2357,19 +2407,24 @@ export class ExtensionRunner {
 	 * context can never fire for another session sharing this process.
 	 */
 	disposeFileFallbacks(): void {
-		for (const dispose of this.#fileFallbackDisposers.splice(0)) dispose();
+		for (const extension of this.#fileFallbackDisposers.keys()) this.#disposeFileFallbacksOf(extension);
+	}
+
+	#disposeFileFallbacksOf(extension: Extension): void {
+		const disposers = this.#fileFallbackDisposers.get(extension);
+		this.#fileFallbackDisposers.delete(extension);
+		for (const dispose of disposers ?? []) dispose();
 	}
 
 	/** Build the context for a command or shortcut, attributing widgets when it has an extension owner. */
 	createCommandContext(extensionPath?: string): ExtensionCommandContext {
 		const getSkills = () => this.#skillsView();
-		return {
+		const context: ExtensionCommandContext = {
 			...this.createContext(),
 			// The spread copied a snapshot; keep the list live across `reload()`.
 			get skills() {
 				return getSkills();
 			},
-			ui: extensionPath ? this.#uiForPath(extensionPath) : this.#uiContext,
 			getContextUsage: () => this.#getContextUsageFn(),
 			waitForIdle: () => this.#waitForIdleFn(),
 			newSession: options => this.#newSessionHandler(options),
@@ -2379,6 +2434,8 @@ export class ExtensionRunner {
 			reload: () => this.#reloadHandler(),
 			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
 		};
+		const owner = extensionPath ? this.#extensionAt(extensionPath) : undefined;
+		return owner ? this.#ownContext(context, owner) : context;
 	}
 
 	#isSessionBeforeEvent(event: RunnerEmitEvent): event is SessionBeforeEvent {
@@ -2420,7 +2477,8 @@ export class ExtensionRunner {
 						try {
 							const handlerContext = createHandlerContext(
 								ctx,
-								this.#uiForOwner(ctx.ui, ext.resolvedPath),
+								this.#uiForOwner(ctx.ui, ext),
+								this.#managedTimers.forOwner(ext),
 								handlerSignal,
 								event.type === "tool_call" ||
 									event.type === TODO_APPLY_EVENT ||

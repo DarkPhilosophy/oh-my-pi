@@ -4,21 +4,21 @@
  * (its master switch) goes through the runtime, then the inventory reloads.
  *
  * Keys: Tab/Shift+Tab or ←/→ switch provider, ↑/↓ move, Space/Enter toggle,
- * PgUp/PgDn page the inspector (when it overflows), the expand key expands
- * it, typing searches, Esc clears the search then closes, Ctrl+C closes.
+ * Ctrl+R reloads the selected code into the running session, PgUp/PgDn page
+ * the inspector (when it overflows), the expand key expands it, typing searches, Esc clears the search then closes, Ctrl+C closes.
  */
 import type { Accessor } from "@oh-my-pi/pi-tui";
 import { signal } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import { tabAt } from "@oh-my-pi/pi-tui/term/painters/tabs";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import { logger } from "@oh-my-pi/pi-utils";
+import { errorMessage, logger } from "@oh-my-pi/pi-utils";
 import type {
 	ExtensionDashboardRuntime,
 	ExtensionToggleBlocks,
 } from "../../../extensibility/inventory/extension-dashboard";
 import { applyFilter } from "../../../extensibility/inventory/state-manager";
-import { type Extension, isShadowedExtension } from "../../../extensibility/inventory/types";
+import { type Extension, type ExtensionLoad, isShadowedExtension } from "../../../extensibility/inventory/types";
 import { type DashboardLayout, dashboardLayout } from "../../styles/panels/extensions";
 import { bindingGlyph, keyGlyph, selectNavGlyphs } from "../../styles/panels/common";
 import { ExtensionInspectorModel } from "./extension-inspector-model";
@@ -123,6 +123,7 @@ export class ExtensionDashboardModel {
 			Math.max(3, terminal.size().rows - 9),
 		);
 		this.list.setFocused(true);
+		this.selected = this.list.selectedExtension();
 		if (this.selected) this.inspector.setExtension(this.selected);
 		this.#unsubscribers.push(...runtime.subscribeMcpChanges(() => this.touch()));
 	}
@@ -269,7 +270,40 @@ export class ExtensionDashboardModel {
 	#applyDisabled(ids: string[]): void {
 		const disabled = new Set(ids);
 		const providers = this.runtime.getProviders();
-		const update = (ext: Extension) => withDisabledIds(ext, disabled, providers);
+		this.#updateItems(ext => withDisabledIds(ext, disabled, providers));
+	}
+
+	#setLoad(path: string, load: ExtensionLoad): void {
+		this.#updateItems(ext => (ext.load && ext.path === path ? { ...ext, load } : ext));
+	}
+
+	/** Whether the selected item is code the running session can load again. */
+	canReload(): boolean {
+		const load = this.selected?.load;
+		return this.runtime.reloadExtension !== undefined && load !== undefined && load.phase !== "reloading";
+	}
+
+	/** Load the current version of the selected code file into the running session. */
+	reloadSelected(): void {
+		if (this.selected && this.canReload()) void this.#reloadCode(this.selected.path);
+	}
+
+	async #reloadCode(path: string): Promise<void> {
+		this.#setLoad(path, { phase: "reloading" });
+		try {
+			await this.runtime.reloadExtension?.(path);
+		} catch (error) {
+			await this.#reload();
+			this.#setLoad(path, { phase: "loaded", error: errorMessage(error) });
+			return;
+		}
+		await this.#reload();
+		const load = this.extensions.find(ext => ext.path === path)?.load;
+		if (load?.phase === "loaded" && load.error === undefined) this.#setLoad(path, { phase: "reloaded" });
+	}
+
+	/** Change items in place, without reading the inventory again. */
+	#updateItems(update: (ext: Extension) => Extension): void {
 		this.extensions = this.extensions.map(update);
 		this.tabFiltered = this.tabFiltered.map(update);
 		this.selected = this.selected ? update(this.selected) : null;
@@ -348,6 +382,11 @@ export class ExtensionDashboardModel {
 			this.touch();
 			return;
 		}
+		if (id === "ctrl+r") {
+			this.reloadSelected();
+			this.touch();
+			return;
+		}
 		const nav = selectKeyId(id);
 		const page = nav === "pageUp" ? -1 : nav === "pageDown" ? 1 : 0;
 		if (page !== 0) {
@@ -397,7 +436,7 @@ export class ExtensionDashboardModel {
 		this.touch();
 	}
 
-	/** A native pick or action: rows select/toggle, scopes switch provider, toggle/expand/clear/close. */
+	/** A native pick or action: rows select/toggle, scopes switch provider, toggle/reload/expand/clear/close. */
 	event(kind: "select" | "activate" | "action", value: string | undefined, act?: string): void {
 		if (kind !== "action") {
 			if (value !== undefined) this.list.pickNative(value, kind === "activate");
@@ -415,6 +454,9 @@ export class ExtensionDashboardModel {
 			case "toggle":
 				this.list.activateSelected();
 				break;
+			case "reload":
+				this.reloadSelected();
+				break;
 			case "expand":
 				this.inspector.toggleExpanded();
 				break;
@@ -425,6 +467,7 @@ export class ExtensionDashboardModel {
 	footerText(): string {
 		const pages = `${bindingGlyph("tui.select.pageUp", "pageUp")}/${bindingGlyph("tui.select.pageDown", "pageDown")}`;
 		const close = keyGlyph(canonicalKeyId(appInterruptKeys()[0] ?? "escape"));
-		return ` ${selectNavGlyphs()}: navigate · ${keyGlyph("space")}: toggle · ${keyGlyph("left")}/${keyGlyph("right")}: provider · ${pages}: inspector · ${this.expandGlyph}: expand · ${close}: close`;
+		const reload = this.canReload() ? ` · ${keyGlyph("ctrl+r")}: reload` : "";
+		return ` ${selectNavGlyphs()}: navigate · ${keyGlyph("space")}: toggle${reload} · ${keyGlyph("left")}/${keyGlyph("right")}: provider · ${pages}: inspector · ${this.expandGlyph}: expand · ${close}: close`;
 	}
 }

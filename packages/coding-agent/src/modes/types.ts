@@ -811,6 +811,7 @@ export interface InteractiveModeContext {
 	setToolUIContext(uiContext: ExtensionUIContext, hasUI: boolean): void;
 	/** Stack extension autocomplete behavior on top of the built-in editor provider. */
 	addAutocompleteProvider(factory: AutocompleteProviderFactory): void;
+	removeAutocompleteProvider(factory: AutocompleteProviderFactory): void;
 
 	// Transcript
 	/**

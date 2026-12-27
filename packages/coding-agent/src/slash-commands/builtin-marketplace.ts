@@ -26,8 +26,8 @@ async function loadPluginManager() {
  * caches, rediscover skills, file slash commands, and task agents, reset the
  * capability cache, and reconnect MCP servers (rebinding the session's MCP
  * tools). Backs the TUI runtime's `reloadPlugins` hook (`/reload`, `/plugins`).
- * Extension hooks, tools, and modules are bound once at session creation and
- * are not rebuilt here; changing them requires restarting omp.
+ * Extension hooks, tools, and modules keep running the version they loaded;
+ * `/plugins reload` loads changed code.
  */
 export async function reloadTuiPluginState(ctx: InteractiveModeContext): Promise<void> {
 	const projectPath = await resolveActiveProjectRegistryPath(ctx.sessionManager.getCwd());
@@ -300,11 +300,15 @@ export const BUILTIN_MARKETPLACE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec>
 		icon: "package",
 		description: "View and manage installed plugins",
 		acpDescription: "Manage plugins",
-		acpInputHint: "[list|enable|disable]",
+		acpInputHint: "[list|enable|disable|reload]",
 		subcommands: subcommands({
 			list: "List all installed plugins (npm + marketplace)",
 			enable: ["Enable an installed plugin", "<plugin>"],
 			disable: ["Disable an installed plugin", "<plugin>"],
+			reload: [
+				"Load an extension's or plugin's changed code into this session; all of them without a name",
+				"[name]",
+			],
 		}),
 		allowArgs: true,
 		handle: async (command, runtime) => {
@@ -314,6 +318,15 @@ export const BUILTIN_MARKETPLACE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec>
 					loadMarketplaceHelper(),
 					loadPluginManager(),
 				]);
+				if (verb === "reload") {
+					const { reloadExtensionsCommand } = await import("./helpers/extension-reload");
+					await reloadExtensionsCommand(rest, runtime, async name => {
+						const marketplace = await (await createMarketplaceManager(runtime)).listInstalledPlugins();
+						if (marketplace.some(({ id }) => id === name || id.split("@")[0] === name)) return true;
+						return (await new PluginManager().list()).some(plugin => plugin.name === name);
+					});
+					return;
+				}
 				if (verb === "enable" || verb === "disable") {
 					const parsed = parsePluginScopeArgs(rest, `Usage: /plugins ${verb} [--scope user|project] <plugin>`);
 					if ("error" in parsed) return usage(parsed.error, runtime);

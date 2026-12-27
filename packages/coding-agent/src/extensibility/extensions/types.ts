@@ -114,6 +114,7 @@ import type { MemoryRuntimeContext } from "../../memory-backend";
 import type { AsyncJobManagerApi } from "../../async/job-manager";
 import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/agent-session";
 import type { ExtensionAgentAccess } from "./agent-run";
+import type { ExtensionCleanups } from "./cleanups";
 import type { EphemeralTurnOptions, EphemeralTurnResult } from "../../session/agent-session-types";
 import type { CompactMode } from "../../session/compaction";
 import type { CustomMessagePayload } from "../../session/messages";
@@ -2992,6 +2993,8 @@ export interface Extension {
 	shortcuts: Map<KeyId, ExtensionShortcut>;
 	/** Set once the extension calls `registerProvider`; providers feed startup model resolution. */
 	registersProviders?: boolean;
+	/** What it holds in the running session beyond these registrations, released when it is reloaded. */
+	cleanups?: ExtensionCleanups;
 }
 
 /**

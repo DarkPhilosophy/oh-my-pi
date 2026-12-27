@@ -2,8 +2,8 @@
 /**
  * The extension control center as a `picker` sheet: provider scopes, the
  * inventory as rows grouped by kind (a kind column once filtered or scoped
- * to a provider), the inspector as the side preview, and Toggle / Expand /
- * Close actions. The terminal draws it as a box (role look
+ * to a provider), the inspector as the side preview, and Toggle / Reload /
+ * Expand / Close actions. The terminal draws it as a box (role look
  * `omp.extensions`); the list and the inspector also draw alone.
  */
 import * as os from "node:os";
@@ -36,6 +36,7 @@ import {
 	isDiscoveredMcpServer,
 	LIST_ITEMS,
 	liveToolsFor,
+	loadStatus,
 	mcpHealthLabel,
 	PREVIEW_LINES,
 	ruleData,
@@ -340,9 +341,11 @@ export function inspectorPreview(
 	const subtitle = sanitizeDisplayLineField(title);
 	const level = ext.source.level === "user" ? "User" : ext.source.level === "project" ? "Project" : "Native";
 	const filePath = sanitizeDisplayText(ext.path);
+	const load = loadStatus(ext);
 	const facts: Pair[] = [
 		...runtime,
 		["Status", health && ext.state === "active" ? undefined : status(ext, glyph)],
+		["Session", load && [{ s: load.tone, t: sanitizeDisplayText(load.text) }]],
 		["Origin", `via ${sanitizeDisplayLine(ext.source.providerName)} (${level})`],
 		[
 			"Path",
@@ -463,6 +466,12 @@ export function ExtensionDashboard(props: { readonly model: ExtensionDashboardMo
 						primary: true,
 						on: selected?.on,
 						disabled: selected ? selected.blocked : "Select an extension",
+					},
+					{
+						id: "reload",
+						label: "Reload",
+						keys: ["ctrl", "r"],
+						disabled: model.canReload() ? undefined : "Only enabled extension code can be reloaded",
 					},
 					{
 						id: "expand",

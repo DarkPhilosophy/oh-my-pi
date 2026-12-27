@@ -1,5 +1,7 @@
 import type { ExtensionDashboardRuntime } from "../../../extensibility/inventory/extension-dashboard";
-import { getMCPConfigPath } from "@oh-my-pi/pi-utils";
+import type { ExtensionReloader } from "../../../extensibility/extensions/reload";
+import type { Extension } from "../../../extensibility/inventory/types";
+import { getMCPConfigPath, logger, normalizePathForComparison } from "@oh-my-pi/pi-utils";
 import { parseRuleAgents, parseRuleConditionAndScope } from "../../../capability/rule";
 import type { EffectiveExtensionRoots } from "../../../capability/types";
 import { PROVENANCE_LABELS, type RawSettings, type Settings } from "../../../config/settings";
@@ -17,6 +19,26 @@ import { loadAllExtensions, toggleProvider } from "./state-manager";
 import { cfgDisabledExtensionList, cfgDisabledExtensions, cfgEnabledExtensions } from "../../../extensibility/settings";
 import { cfgMcpAllowedServers, cfgMcpEnableProjectConfig } from "../../../mcp/settings";
 
+/** Inventory kinds a session runs as code, through its extension runner. */
+const CODE_KINDS: ReadonlySet<Extension["kind"]> = new Set(["extension-module", "tool", "hook"]);
+
+/** Mark the items the running session loaded, or failed to load, as code it can reload. */
+async function withLoads(items: Extension[], reloader: ExtensionReloader | undefined): Promise<Extension[]> {
+	if (!reloader) return items;
+	try {
+		const code = new Map((await reloader.list()).map(entry => [normalizePathForComparison(entry.path), entry]));
+		return items.map(item => {
+			if (!CODE_KINDS.has(item.kind) || item.state !== "active") return item;
+			const entry = code.get(normalizePathForComparison(item.path));
+			if (!entry || entry.state === "disabled") return item;
+			return { ...item, load: { phase: entry.state === "running" ? "loaded" : "unloaded", error: entry.error } };
+		});
+	} catch (error) {
+		logger.warn("Failed to list the session's extensions", { error: String(error) });
+		return items;
+	}
+}
+
 /** Bind the dashboard's display-only contract to the live application. */
 export function createExtensionDashboardRuntime(options: {
 	cwd: string;
@@ -29,6 +51,8 @@ export function createExtensionDashboardRuntime(options: {
 	eventBus?: EventBus;
 	onMcpToolsChanged?: (tools: CustomTool[]) => Promise<void> | void;
 	browserMcpFilterEnabled?: () => boolean;
+	/** The session's extension reloader, so code can be reloaded from the panel. */
+	reloader?: ExtensionReloader;
 }): ExtensionDashboardRuntime {
 	const {
 		cwd,
@@ -39,6 +63,7 @@ export function createExtensionDashboardRuntime(options: {
 		eventBus,
 		onMcpToolsChanged,
 		browserMcpFilterEnabled,
+		reloader,
 	} = options;
 	return {
 		getDisabledExtensions: () => cfgDisabledExtensions.get(settings),
@@ -78,8 +103,12 @@ export function createExtensionDashboardRuntime(options: {
 			return { ids };
 		},
 		getProviders: getAllProvidersInfo,
-		loadExtensions: disabledIds =>
-			loadAllExtensions(cwd, disabledIds, extensionRoots?.(), mcpManager?.getBuiltinDrops()),
+		loadExtensions: async disabledIds =>
+			withLoads(
+				await loadAllExtensions(cwd, disabledIds, extensionRoots?.(), mcpManager?.getBuiltinDrops()),
+				reloader,
+			),
+		reloadExtension: reloader && (async path => void (await reloader.reload([path]))),
 		toggleProvider,
 		async persistMcpToggle(name, enabled, sourcePath) {
 			await setMcpServerEnabled({

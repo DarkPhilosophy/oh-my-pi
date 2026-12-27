@@ -37,6 +37,14 @@ export type DisabledReason = "provider-disabled" | "item-disabled" | "shadowed";
  * Unified extension representation for the dashboard.
  * Normalizes all capability types into a common shape.
  */
+/** How the running session holds an item that is code it can reload. */
+export interface ExtensionLoad {
+	/** `unloaded`: enabled but not running. `reloaded`: running a version loaded from this panel. */
+	readonly phase: "loaded" | "unloaded" | "reloading" | "reloaded";
+	/** Why its current source did not load; a `loaded` item then still runs its previous version. */
+	readonly error?: string;
+}
+
 export interface Extension {
 	/** Unique ID: `${kind}:${name}` */
 	id: string;
@@ -70,6 +78,8 @@ export interface Extension {
 	 * {@link snapshotMcpRuntime}, not stuffed into this bag.
 	 */
 	raw: unknown;
+	/** Set for code the running session loaded or tried to; `undefined` for everything else. */
+	load?: ExtensionLoad;
 }
 
 /**

@@ -4,12 +4,14 @@ import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import { Settings } from "../../../../src/config/settings";
+import type { ExtensionReloader, ReloadableExtension } from "../../../../src/extensibility/extensions/reload";
 import type { Extension } from "../../../../src/extensibility/inventory/types";
 import { cfgDisabledExtensionList, cfgDisabledExtensions } from "../../../../src/extensibility/settings";
 import { createExtensionDashboardRuntime } from "../../../../src/modes/components/extensions/dashboard-runtime";
 import { AgentStorage } from "../../../../src/session/agent-storage";
 import { rowId } from "../../../../src/ui/overlays/panels/extension-list-model";
 import { ExtensionDashboardModel } from "../../../../src/ui/overlays/panels/extensions-dashboard-model";
+import { dashboardLayout } from "../../../../src/ui/styles/panels/extensions";
 
 const live: Settings[] = [];
 let dir: TempDir;
@@ -74,15 +76,17 @@ function mcpOff(name: string): Extension {
 	};
 }
 
-async function dashboard(settings: Settings, ids: string[]) {
-	const runtime = createExtensionDashboardRuntime({ cwd: settings.getCwd(), settings });
+async function dashboard(settings: Settings, ids: string[], reloader?: ExtensionReloader) {
+	const runtime = createExtensionDashboardRuntime({ cwd: settings.getCwd(), settings, reloader });
 	const env = corpusEnvironment("dark");
 	return ExtensionDashboardModel.create({
-		runtime: {
-			...runtime,
-			loadExtensions: async disabled =>
-				ids.map(id => (id.startsWith("mcp:") ? mcpOff(id.slice(4)) : skill(id, disabled))),
-		},
+		runtime: reloader
+			? runtime
+			: {
+					...runtime,
+					loadExtensions: async disabled =>
+						ids.map(id => (id.startsWith("mcp:") ? mcpOff(id.slice(4)) : skill(id, disabled))),
+				},
 		terminal: { theme: env.theme, size: () => ({ columns: 120, rows: 30 }) },
 	});
 }
@@ -173,5 +177,62 @@ describe("extensions dashboard disabledExtensions writes", () => {
 
 		cfgDisabledExtensionList.override(settings, ["skill:z"]);
 		expect(runtime.getToggleBlocks().all).toBe("Set by session override");
+	});
+});
+
+describe("extensions dashboard selection", () => {
+	it("opens on the first item and moves between items, never onto a kind header", async () => {
+		const settings = await load([]);
+		const model = await dashboard(settings, ["skill:a", "mcp:b"]);
+		const visited = [model.selected?.id];
+		for (const key of ["down", "down", "up", "up"]) {
+			model.key(key, undefined);
+			visited.push(model.selected?.id);
+		}
+		expect(visited).toEqual(["skill:a", "mcp:b", "mcp:b", "skill:a", "skill:a"]);
+		model.dispose();
+	});
+});
+
+describe("extensions dashboard reload", () => {
+	it("reloads the selected extension code with Ctrl+R and shows how it went", async () => {
+		const settings = await load([]);
+		const file = path.join(settings.getCwd(), ".omp", "extensions", "probe.ts");
+		await Bun.write(file, "export default () => {};");
+		const entry: ReloadableExtension = { path: file, name: "probe", state: "running" };
+		const reloads: string[][] = [];
+		const outcomes = ["boom", undefined];
+		let started = Promise.withResolvers<void>();
+		const model = await dashboard(settings, [], {
+			list: async () => [{ ...entry }],
+			reload: async paths => {
+				reloads.push([...paths]);
+				await started.promise;
+				entry.error = outcomes.shift();
+				return { reloaded: [], loaded: [], failed: [] };
+			},
+		});
+		const drawn = () => dashboardLayout(model, 120, 30, model.terminal.theme()).rows.map(Bun.stripANSI).join("\n");
+		const settled = async (text: string) => {
+			for (let i = 0; i < 200 && !drawn().includes(text); i++) await Bun.sleep(5);
+			expect(drawn()).toContain(text);
+		};
+		const reload = async (text: string) => {
+			started = Promise.withResolvers<void>();
+			model.key("ctrl+r", undefined);
+			expect(drawn()).toContain("reloading…");
+			// A second press while it runs starts nothing.
+			model.key("ctrl+r", undefined);
+			started.resolve();
+			await settled(text);
+		};
+
+		pick(model, "extension-module:probe", false);
+		await reload("Reload failed; the previous");
+		expect(drawn()).toContain("reload failed");
+		await reload("Reloaded: the session runs the current");
+		expect(drawn()).not.toContain("boom");
+		expect(reloads).toEqual([[file], [file]]);
+		model.dispose();
 	});
 });

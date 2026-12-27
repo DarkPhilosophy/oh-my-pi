@@ -2885,8 +2885,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			const syncWidgets = () => this.#extensionUiController.refreshWidgetVisibility();
 			syncWidgets();
 			this.#eventBusUnsubscribers.push(
-				extensionRunner.onSuspensionChange(() => {
+				extensionRunner.onActiveExtensionsChange(() => {
 					syncWidgets();
+					this.registerExtensionShortcuts();
+					this.#extensionUiController.syncExtensionComposerShapes();
 					this.#applyExtensionLinks();
 					this.#redrawExtensionLinks();
 					this.#syncTranscriptPresenters();
@@ -3234,6 +3236,14 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Stack extension autocomplete behavior on top of the built-in editor provider (#4919). */
 	addAutocompleteProvider(factory: AutocompleteProviderFactory): void {
 		this.#autocompleteProviderFactories.push(factory);
+		this.#applyAutocompleteProvider();
+	}
+
+	/** Take back a factory passed to {@link addAutocompleteProvider}. */
+	removeAutocompleteProvider(factory: AutocompleteProviderFactory): void {
+		const index = this.#autocompleteProviderFactories.indexOf(factory);
+		if (index < 0) return;
+		this.#autocompleteProviderFactories.splice(index, 1);
 		this.#applyAutocompleteProvider();
 	}
 

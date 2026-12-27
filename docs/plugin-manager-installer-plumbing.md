@@ -150,7 +150,7 @@ If uninstall command fails, runtime state is not changed.
 
 ## Link flow (`PluginManager.link`)
 
-`link` supports local plugin development by symlinking a local package into `~/.omp/plugins/node_modules/<pkg.name>`.
+`link` supports local plugin development by symlinking a local package into `~/.omp/plugins/node_modules/<pkg.name>`. After an edit, `/plugins reload <pkg.name>` loads its extensions and custom tools into the running session (see `docs/extensions.md`, "Reloading an extension").
 
 Behavior:
 

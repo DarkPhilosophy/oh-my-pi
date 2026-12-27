@@ -292,7 +292,7 @@ describe("selector navigation keybindings", () => {
 		setKeybindings(TEST_KEYBINDINGS);
 		const list = new ExtensionListModel(["tool-a", "tool-b"].map(createExtension));
 		list.key("ctrl+n", undefined);
-		expect(list.selectedExtension()?.id).toBe("tool-a");
+		expect(list.selectedExtension()?.id).toBe("tool-b");
 		const search = new ExtensionListModel(["jira", "json", "apple"].map(createExtension));
 		for (const ch of "jira") search.key(ch, ch);
 		expect(search.search.text).toBe("jira");

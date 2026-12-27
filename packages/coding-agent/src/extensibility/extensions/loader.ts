@@ -36,6 +36,7 @@ import { NATIVE_TODO_BACKEND } from "../../tools/settings";
 import { InternalUrlRouter } from "../../internal-urls/router";
 import { EventBus } from "../../utils/event-bus";
 import * as TypeBox from "../legacy-typebox";
+import { ExtensionCleanups, ownedEventBus } from "./cleanups";
 import { resolveExtensionDirectory } from "./directory-resolution";
 import { installLegacyPiSpecifierShim, loadLegacyPiModule } from "../plugins/legacy-pi-compat";
 import { getEnabledPlugins, resolvePluginExtensionPaths } from "../plugins/loader";
@@ -222,6 +223,8 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		sourceId: string;
 	}> = [];
 
+	readonly events: EventBus;
+
 	get pi() {
 		return getCodingAgentApi();
 	}
@@ -230,8 +233,10 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		private readonly extension: Extension,
 		private readonly runtime: IExtensionRuntime,
 		private readonly cwd: string,
-		public readonly events: EventBus,
+		eventBus: EventBus,
 	) {
+		extension.cleanups ??= new ExtensionCleanups();
+		this.events = ownedEventBus(eventBus, extension.cleanups);
 		// Extensions destructure `pi.on` or forward API methods as callbacks, so every
 		// prototype method must keep its receiver when detached. Walk the prototype
 		// rather than listing methods: a new method is bound without touching this.
@@ -571,13 +576,15 @@ async function bindExtension(
 	if (imported.error !== null || factory === null) {
 		return { extension: null, error: imported.error };
 	}
+	const extension = createExtension(extensionPath, imported.resolvedPath);
 	try {
-		const extension = createExtension(extensionPath, imported.resolvedPath);
 		const api = new ConcreteExtensionAPI(extension, runtime, cwd, eventBus);
 		await withHostGuard(() => runExtensionFactory(factory, api, runtime));
 
 		return { extension, error: null };
 	} catch (err) {
+		// Its factory may have subscribed to the shared bus before it threw.
+		extension.cleanups?.release();
 		const message = err instanceof Error ? err.message : String(err);
 		return { extension: null, error: `Failed to load extension: ${message}` };
 	}

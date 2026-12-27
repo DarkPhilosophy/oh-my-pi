@@ -57,6 +57,7 @@ On first XDG registry resolution, an existing config-root `marketplaces.json` is
 | `/plugins list`                                                           | List npm/link and marketplace plugins              |
 | `/plugins enable [--scope user\|project] <plugin>`                        | Enable an npm/link or marketplace plugin           |
 | `/plugins disable [--scope user\|project] <plugin>`                       | Disable an npm/link or marketplace plugin          |
+| `/plugins reload [name]`                                                  | Load a plugin's or extension's changed code        |
 
 ### CLI equivalents
 

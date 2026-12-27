@@ -241,6 +241,7 @@ import { extensionEventFromSessionEvent } from "../extensibility/extensions/life
 import { ManagedTimers } from "../extensibility/extensions/managed-timers";
 import { createExtensionModelQuery } from "../extensibility/extensions/model-api";
 import { createNoOpUIContext } from "../extensibility/extensions/noop-ui-context";
+import type { ExtensionReloader } from "../extensibility/extensions/reload";
 import type { CompactOptions, ContextUsage } from "../extensibility/extensions/types";
 import type { CustomCommandContext } from "../extensibility/custom-commands/types";
 import { renderSkillDescriptions } from "../extensibility/skill-descriptions";
@@ -1900,6 +1901,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#disconnectOwnedMcpManager: (() => Promise<void>) | undefined;
 	#reloadOwnedMcpServers: (() => Promise<MCPLoadResult | undefined>) | undefined;
 	#projectScopeRefresher: (() => Promise<void>) | undefined;
+	#extensionReloader: ExtensionReloader | undefined;
 	#projectScopeRefresh: Promise<void> = Promise.resolve();
 
 	readonly #ttsr: TtsrCoordinator;
@@ -10373,6 +10375,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Bind startup-deferred extensions on the first {@link loadDeferredExtensions} call. */
 	setDeferredExtensionLoader(load: () => Promise<void>): void {
 		this.#deferredExtensionLoader = load;
+	}
+
+	/** Install the {@link extensionReloader} (top-level sessions only). */
+	setExtensionReloader(reloader: ExtensionReloader): void {
+		this.#extensionReloader = reloader;
+	}
+
+	/** Lists and reloads this session's extensions one at a time; `undefined` where it does not own them (subagents). */
+	get extensionReloader(): ExtensionReloader | undefined {
+		return this.#extensionReloader;
 	}
 
 	/** Install the {@link refreshProjectScope} implementation (top-level sessions only). */
@@ -21012,6 +21024,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const current = this.model;
 		if (!current || !routedModelsAreEqual(current, boundAtStartup)) return;
 		await this.#rebindDiscoveredModel(current);
+	}
+
+	/** Give the current model its new definition after an extension registered its provider again. */
+	async rebindRegisteredModel(): Promise<void> {
+		const current = this.model;
+		const found = current && this.#modelRegistry.find(current.provider, current.id);
+		if (!found || this.#isDisposed) return;
+		const updated = this.#modelRegistry.fitContextWindow(withUpstreamPinOf(found, current), this.settings);
+		if (Bun.deepEquals(updated, current)) return;
+		if (routedModelsAreEqual(current, updated)) {
+			this.agent.setModel(updated);
+			await this.#reconcileModelDependentState();
+		} else {
+			await this.#setModelWithProviderSessionReset(updated);
+		}
 	}
 
 	async #rebindDiscoveredModel(current: Model): Promise<void> {

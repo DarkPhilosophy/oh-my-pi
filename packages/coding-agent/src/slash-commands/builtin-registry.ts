@@ -1,4 +1,5 @@
 import { clearSubmittedText, restoreDetachedDraft } from "./helpers/draft";
+import { buildReloadNameCompletions } from "./helpers/extension-reload";
 import type { AutocompleteItem, SlashCommand } from "../autocomplete/autocomplete";
 import { COLLAB_GUEST_ALLOWED_COMMANDS } from "../collab/guest";
 import { reportTextView } from "../modes/controllers/command-views";
@@ -173,7 +174,7 @@ function materializeTuiBuiltinSlashCommand(
 ): TuiBuiltinSlashCommand {
 	const materialized: TuiBuiltinSlashCommand = { ...cmd };
 	const { subcommands, inlineHint } = cmd;
-	// `/mcp`, `/effort`, and `/compact` narrow their declarative lists to live
+	// `/mcp`, `/effort`, `/compact`, and `/plugins` narrow their declarative lists to live
 	// session state so the dropdown never offers a value the session cannot use.
 	if (subcommands && runtime && cmd.name === "mcp") {
 		materialized.getArgumentCompletions = buildMcpArgumentCompletions(subcommands, runtime);
@@ -186,6 +187,11 @@ function materializeTuiBuiltinSlashCommand(
 		materialized.getInlineHint = buildCompactInlineHint(subcommands, runtime);
 	} else if (subcommands && runtime && cmd.name === "reload") {
 		materialized.getArgumentCompletions = buildReloadArgumentCompletions(subcommands, runtime);
+		materialized.getInlineHint = buildSubcommandInlineHint(subcommands);
+	} else if (subcommands && runtime && cmd.name === "plugins") {
+		const verbs = buildArgumentCompletions(subcommands);
+		const extensions = buildReloadNameCompletions(() => runtime.ctx.session);
+		materialized.getArgumentCompletions = prefix => (/^reload\s/i.test(prefix) ? extensions(prefix) : verbs(prefix));
 		materialized.getInlineHint = buildSubcommandInlineHint(subcommands);
 	} else if (subcommands) {
 		const options = { optional: cmd.subcommandOptional };

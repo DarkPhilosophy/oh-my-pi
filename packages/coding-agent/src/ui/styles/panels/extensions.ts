@@ -41,6 +41,7 @@ import {
 	isDiscoveredMcpServer,
 	LIST_ITEMS,
 	liveToolsFor,
+	loadStatus,
 	mcpHealthLabel,
 	PREVIEW_LINES,
 	rowHint,
@@ -547,6 +548,8 @@ export function inspectorRows(
 		lines.push(kind.runtimeLine, ...(kind.runtimeExtra ?? []));
 		if (ext.state !== "active") lines.push(`  ${statusBadge(theme, ext.state, ext.disabledReason, ext.shadowedBy)}`);
 	} else lines.push(statusBadge(theme, ext.state, ext.disabledReason, ext.shadowedBy), ...(kind.runtimeExtra ?? []));
+	const load = loadStatus(ext);
+	if (load) wrapped(lines, theme.fg(load.tone, replaceTabs(sanitizeDisplayText(load.text))), width, "");
 	lines.push("");
 	for (const value of [kind.description, kind.guidance]) {
 		const text = sanitizeDisplayField(value);

@@ -112,7 +112,9 @@ Disable a plugin to stop loading it without removing its files or settings:
 /plugins enable code-review@claude-plugins-official
 ```
 
-Both commands refresh the current session. From your shell, use `omp plugin disable <plugin>` and `omp plugin enable <plugin>`.
+Both commands refresh the current session. After you edit a plugin's or an extension's code, `/plugins reload <name>` loads it into the current session without a restart; without a name it reloads all of them. In `/extensions`, Ctrl+R reloads the selected one. If the new code does not load, omp shows why and keeps the version that runs.
+
+From your shell, use `omp plugin disable <plugin>` and `omp plugin enable <plugin>`.
 
 Some npm plugins have optional features you can switch separately:
 

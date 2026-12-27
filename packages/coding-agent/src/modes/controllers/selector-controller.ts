@@ -874,6 +874,7 @@ export class SelectorController {
 				onMcpToolsChanged: tools => this.ctx.session.refreshMCPTools(tools),
 				browserMcpFilterEnabled: () =>
 					this.ctx.session.getEvalPreludes().some(definition => definition.name === "browser"),
+				reloader: this.ctx.session.extensionReloader,
 			}),
 			terminal: { theme: currentTheme, size: this.ctx.shell.size },
 			toolSource: {

@@ -128,6 +128,45 @@ describe("interactive extension suspension", () => {
 		await term.waitFor(bothVisible);
 	});
 
+	it("shows a reloaded extension's own interface and nothing the replaced version put up", async () => {
+		let late: (() => void) | undefined;
+		const ran: string[] = [];
+		const version =
+			(label: string, chord: "ctrl+shift+f1" | "ctrl+shift+f2"): Parameters<typeof loadExtensionFromFactory>[0] =>
+			pi => {
+				pi.registerShortcut(chord, { handler: () => void ran.push(label) });
+				pi.on("session_start", (_event, ctx) => {
+					ctx.ui.setWidget(label, [`WIDGET ${label}`]);
+					ctx.ui.setStatus(label, `STATUS ${label}`);
+					late ??= () => ctx.ui.setWidget("late", [`LATE ${label}`]);
+				});
+			};
+		const { runner, extensions } = await startExtensions([version("ONE", "ctrl+shift+f1")]);
+		const [current] = extensions;
+		const shows = (rows: string[], label: string) =>
+			[`WIDGET ${label}`, `STATUS ${label}`].map(text => rows.some(row => row.includes(text)));
+		await term.waitFor(rows => shows(rows, "ONE").every(Boolean));
+		const chords = () => [...runner.getShortcuts().keys()];
+		expect(chords()).toEqual(["ctrl+shift+f1"]);
+
+		const next = await loadExtensionFromFactory(
+			version("TWO", "ctrl+shift+f2"),
+			tempDir.path(),
+			new EventBus(),
+			new ExtensionRuntime(),
+			current!.path,
+		);
+		await runner.replaceExtension(current!, next);
+		late?.();
+		await term.waitFor(
+			rows =>
+				shows(rows, "TWO").every(Boolean) &&
+				!shows(rows, "ONE").some(Boolean) &&
+				!rows.some(row => row.includes("LATE")),
+		);
+		expect(chords()).toEqual(["ctrl+shift+f2"]);
+	});
+
 	it("stops drawing with them while suspended, and draws with them again on resume", async () => {
 		const runner = await initWithShoutingExtension();
 		await mode.renderInitialMessages();

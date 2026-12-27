@@ -2946,7 +2946,7 @@ async function ensureExtensionGraphHook(
 }
 
 // Plain-path imports are shared by Bun. Share the loader work as well, keyed
-// by that same identity (never cache reload-tagged evaluations or failures).
+// by that same identity (never cache failures, nor a reload-tagged evaluation unless asked to).
 const plainModuleLoads = new Map<string, Promise<unknown>>();
 
 /**
@@ -2961,15 +2961,23 @@ const plainModuleLoads = new Map<string, Promise<unknown>>();
  * Each call re-evaluates the module graph so an edited extension is picked up
  * (`reload`, the default). With `reload: false` the entry and its relative
  * imports keep their plain paths, so Bun evaluates them once per process and
- * every importer shares them, as a native `import()` would.
+ * every importer shares them, as a native `import()` would. `"shared"` re-evaluates
+ * the graph and hands the result to every later `reload: false` load of the entry.
  */
-export async function loadLegacyPiModule(resolvedPath: string, options: { reload?: boolean } = {}): Promise<unknown> {
+export async function loadLegacyPiModule(
+	resolvedPath: string,
+	options: { reload?: boolean | "shared" } = {},
+): Promise<unknown> {
 	// Bun reports the realpath of a loaded module to `onLoad` and exposes it as
 	// `import.meta.url`. Resolve symlinks here too (macOS `/var`→`/private/var`,
 	// `bun link`/pnpm installs) so the rewrite filter matches the path Bun
 	// actually hands the hook.
 	const entryRealPath = await realpathOrSelf(path.resolve(resolvedPath));
-	if (options.reload !== false) return importLegacyPiModule(entryRealPath, true);
+	if (options.reload !== false) {
+		const module = await importLegacyPiModule(entryRealPath, true);
+		if (options.reload === "shared") plainModuleLoads.set(entryRealPath, Promise.resolve(module));
+		return module;
+	}
 	let load = plainModuleLoads.get(entryRealPath);
 	if (!load) {
 		load = importLegacyPiModule(entryRealPath, false).catch(error => {

@@ -732,6 +732,21 @@ Cancellation stops the host from waiting but cannot stop extension code or undo 
 
 `session_shutdown` is unchanged: a notification-only teardown event with concurrent handlers and a 2-second budget. Ask questions in `session_before_shutdown`, not there.
 
+#### Reloading an extension
+
+`/plugins reload <name>` (alias `/plugin reload`), or Ctrl+R on the extension in `/extensions`, loads an extension's current source into the running session, the modules it imports included. The name is an installed plugin (all its modules), an extension, or a path; without a name every extension is reloaded, one after another. Custom tool files reload too: those of one project are evaluated and swapped together.
+
+The new version is imported and its factory runs first. If either fails, the error is shown and the running version stays as it is. An extension that failed at startup is loaded the same way once it is fixed.
+
+Then only that extension restarts:
+
+1. The running version gets `session_shutdown` with `reason: "reload"`. It still handles other events, such as `tool_call`, until those handlers settle.
+2. omp drops what it held: `ctx.setInterval`/`ctx.setTimeout` timers, `pi.events` subscriptions, widgets and status texts, input, focus and composer hooks, autocomplete providers, file fallbacks, and the providers it registered. What a late callback of it still puts on screen is ignored.
+3. The new version takes its place in the load order. Its tools, commands, shortcuts, renderers, link schemes, composer shapes and providers replace the old ones; a built-in tool the old version covered comes back when the new one no longer registers it. A flag keeps the value the user set.
+4. The new version gets `session_start`.
+
+Release what omp cannot see in `session_shutdown`: raw `setInterval` timers, sockets, child processes, and values on `globalThis`. Module state starts afresh, so keep what must survive with `pi.appendEntry` or on disk. Subagents started before the reload keep the old version.
+
 ### Prompt and turn lifecycle
 
 - `input`

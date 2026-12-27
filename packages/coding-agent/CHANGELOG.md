@@ -4,6 +4,8 @@
 
 ### Added
 
+- Load an extension's or plugin's changed code without restarting omp: `/plugins reload <name>` (or `/plugin reload`) restarts only that one in the running session, and without a name all of them. Code that does not load is reported, and the version that runs stays.
+- `/extensions` shows which extensions failed to load and why, and reloads the selected one with Ctrl+R. It opens on the first item, and the arrow keys no longer stop on group headings.
 - `read`, pasted videos and `@`-mentioned videos send the video itself to models that take video input, and `read` sends audio to Gemini; `path:start-end` (`clip.mp4:1:30-2:30`) reads part of a recording ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 - `read` takes links to audio and video files, clips included, for models that take them ([#22571](https://github.com/can1357/oh-my-pi/pull/22571) by [@qt715](https://github.com/qt715))
 - Pasted and `@`-mentioned MKV, AVI, WMV and M4V videos are converted to MP4 for models that take video ([#22570](https://github.com/can1357/oh-my-pi/pull/22570) by [@qt715](https://github.com/qt715))
@@ -12,6 +14,7 @@
 
 ### Changed
 
+- Extensions enabled during a session get their shortcuts, renderers, link schemes and composer shapes at once instead of after a restart.
 - In the terminal, Advisor configuration shows one page per advisor: its fields, full instructions and usage stay on screen, and a field (instructions included) is edited in place with a click or Enter instead of on a separate edit screen
 - A usage-aware fallback returns to the model it left once that model's usage recovers; while it stands in, the `/switch` picker and bare `/switch` or `/model` name that model ([#23395](https://github.com/can1357/oh-my-pi/pull/23395) by [@will-bogusz](https://github.com/will-bogusz))
 - A custom model's `input` list in `models.yml` now wins over the catalog's modalities for its model line ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))

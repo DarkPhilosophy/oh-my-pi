@@ -246,7 +246,27 @@ function mcpListHint(snapshot: MCPRuntimeSnapshot): string {
 	return parts.join(" · ");
 }
 
-/** A row's trailing hint: MCP health, live tool facts, the trigger, and the project. */
+/** What the inspector says about code the session loaded: a reload's outcome, or why it does not run. */
+export function loadStatus({
+	load,
+}: Extension): { readonly tone: "muted" | "success" | "error"; readonly text: string } | undefined {
+	if (!load) return undefined;
+	if (load.phase === "reloading") return { tone: "muted", text: "Reloading…" };
+	if (load.error !== undefined) {
+		const what = load.phase === "unloaded" ? "Failed to load" : "Reload failed; the previous version still runs";
+		return { tone: "error", text: `${what}: ${load.error}` };
+	}
+	if (load.phase === "reloaded") return { tone: "success", text: "Reloaded: the session runs the current version" };
+	return load.phase === "unloaded" ? { tone: "muted", text: "Not loaded in this session yet" } : undefined;
+}
+
+function loadHint({ load }: Extension): string | undefined {
+	if (load?.phase === "reloading") return "reloading…";
+	if (load?.error !== undefined) return load.phase === "unloaded" ? "failed to load" : "reload failed";
+	return load?.phase === "reloaded" ? "reloaded" : undefined;
+}
+
+/** A row's trailing hint: MCP health, load state, live tool facts, the trigger, and the project. */
 export function rowHint(
 	ext: Extension,
 	mcp: MCPRuntimeSnapshot | undefined,
@@ -274,7 +294,7 @@ export function rowHint(
 		default:
 			detail = ext.trigger;
 	}
-	return joinHints(detail, projectHint(ext));
+	return joinHints(loadHint(ext), detail, projectHint(ext));
 }
 
 export function mcpHealthLabel(health: MCPConnectionHealth): string {

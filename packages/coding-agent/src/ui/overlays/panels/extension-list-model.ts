@@ -120,7 +120,7 @@ export class ExtensionListModel {
 		this.toolSource = callbacks.toolSource;
 		this.maxVisible = maxVisible ?? DEFAULT_MAX_VISIBLE;
 		this.rows = this.#build("");
-		this.selected = this.rows.length > 0 ? 0 : -1;
+		this.selected = this.#selectable(0);
 	}
 
 	touch(): void {
@@ -177,7 +177,14 @@ export class ExtensionListModel {
 		const key = keep ? this.selectedRow() && rowKey(this.selectedRow()!) : undefined;
 		this.rows = this.#build(this.query.trim());
 		const index = key === undefined ? -1 : this.rows.findIndex(row => rowKey(row) === key);
-		this.selected = this.rows.length === 0 ? -1 : Math.max(0, index);
+		this.selected = this.#selectable(index);
+	}
+
+	/** The row at `index`, or the item below when that is a kind header: headers only group. -1 without rows. */
+	#selectable(index: number): number {
+		let at = Math.max(0, Math.min(index, this.rows.length - 1));
+		while (this.rows[at]?.type === "kind-header") at++;
+		return this.rows.length === 0 ? -1 : at;
 	}
 
 	selectedRow(): ListRow | undefined {
@@ -189,9 +196,13 @@ export class ExtensionListModel {
 		return row?.type === "extension" ? row.item : null;
 	}
 
-	/** Keep the selection in the window. */
+	/** Keep the selection in the window, with its kind header when it is the first of its kind. */
 	#syncScroll(): void {
-		this.scrollOffset = scrollToShow(this.scrollOffset, this.selected, this.rows.length, this.maxVisible);
+		const show = (row: number) => {
+			this.scrollOffset = scrollToShow(this.scrollOffset, row, this.rows.length, this.maxVisible);
+		};
+		if (this.rows[this.selected - 1]?.type === "kind-header") show(this.selected - 1);
+		show(this.selected);
 	}
 
 	#notify(): void {
@@ -210,7 +221,7 @@ export class ExtensionListModel {
 		this.extensions = extensions;
 		const keepIndex = this.selected;
 		this.#rebuild(true);
-		this.selected = this.rows.length === 0 ? -1 : Math.max(0, Math.min(keepIndex, this.rows.length - 1));
+		this.selected = this.#selectable(keepIndex);
 		this.#syncScroll();
 		this.touch();
 	}
@@ -238,7 +249,7 @@ export class ExtensionListModel {
 	}
 
 	resetSelection(): void {
-		this.selected = this.rows.length > 0 ? 0 : -1;
+		this.selected = this.#selectable(0);
 		this.scrollOffset = 0;
 		this.#notify();
 		this.touch();
@@ -278,14 +289,15 @@ export class ExtensionListModel {
 	}
 
 	#move(delta: -1 | 1): void {
-		const next = Math.max(0, Math.min(this.rows.length - 1, this.selected + delta));
-		if (this.rows.length === 0 || next === this.selected) return;
+		let next = this.selected + delta;
+		if (this.rows[next]?.type === "kind-header") next += delta;
+		if (!this.rows[next]) return;
 		this.selected = next;
 		this.#syncScroll();
 		this.#notify();
 	}
 
-	/** A key: ↑/↓ move, Space/Enter toggle (`tui.select.*`), everything else edits the search. */
+	/** A key: ↑/↓ move between items, Space/Enter toggle (`tui.select.*`), everything else edits the search. */
 	key(id: string, text: string | undefined): void {
 		const nav = selectKeyId(id);
 		if (nav === "up") this.#move(-1);
@@ -332,7 +344,7 @@ export class ExtensionListModel {
 	/** A click selects the row under the pointer, or toggles it when already selected. */
 	handleClick(line: number): void {
 		const index = this.hitTest(line);
-		if (index === null) return;
+		if (index === null || this.rows[index]?.type === "kind-header") return;
 		if (index === this.selected) {
 			this.activateSelected();
 			return;

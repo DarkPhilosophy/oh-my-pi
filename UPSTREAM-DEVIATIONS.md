@@ -47,3 +47,13 @@ Purpose: allow a TSP-enabled Herdr fork to forward OMP's native handshake automa
 Upstream reconciliation: retain the capability gate and negative nested-multiplexer tests until upstream offers an equivalent negotiated Herdr transport. Merge any new multiplexer markers into the rejection checks; do not replace this with Herdr-first classification alone, since that hides nested TMUX/STY/ZELLIJ markers. Re-run the native probe and terminal-capability tests and the Attyx owned GUI handoff/nested-tmux checks after merging. Remove these fork changes only when upstream covers both automatic Herdr negotiation and nested title safety.
 
 Pre-existing dirty `MODULE.bazel.lock` and `packages/coding-agent/src/prompts/tools/computer.md` were not authored or changed by this task and are not attributed to this transport deviation.
+
+## Reloading one extension without a restart (2026-12-27)
+
+- What: `/plugins reload [name]` and Ctrl+R in `/extensions` load an extension's, plugin's or custom tool file's current source into the running session; see "Reloading an extension" in `docs/extensions.md`. Upstream binds modules once per session and only `/reload` re-runs `session_start` on the old code.
+- `packages/coding-agent/src/extensibility/extensions/reload.ts`: binds the new version against a staged runtime, so a failure touches nothing. `cleanups.ts`: per-extension ownership of bus subscriptions, UI hooks, widgets and statuses. `managed-timers.ts`: timers have an owner. `runner.ts`: `replaceExtension`, `#ownContext`, and `onActiveExtensionsChange` (upstream: `onSuspensionChange`, which only fired on suspension).
+- `sdk.ts`: `reloadExtensions`/`listReloadableExtensions` run on the project-scope reconcile's queue; the tool activation loop of `reconcileProjectScope` became `syncExtensionTools`, shared by both. The "restart omp to enable those parts" notice is gone: `addExtensions` tells the UI.
+- `pi.events` is a per-extension view of the session's `EventBus`, not the bus object itself; `test/helpers/bound-bus.ts` checks the binding by behavior.
+- `ui/overlays/panels/extension-list-model.ts`: the selection never lands on a kind header.
+- Tests: `test/sdk-extension-reload.test.ts`, additions in `interactive-text-renderer-suspension.test.ts` and `ui/overlays/panels/extensions-dashboard-disabled.test.ts`.
+- Upstream reconciliation: keep `replaceExtension` beside `addExtensions` (they share `#joinSession`), and route any new per-extension UI hook or registration through `ownedUi` or the cleanups, or a reload leaks it.

@@ -55,7 +55,8 @@ import type {
 	WidgetLayoutEvent,
 } from "../../extensibility/extensions";
 import { getSessionSlashCommands } from "../../extensibility/extensions/get-commands-handler";
-import { emitSessionShutdownEvent, type ExtensionHostUIContext } from "../../extensibility/extensions/runner";
+import type { ExtensionHostUIContext } from "../../extensibility/extensions/cleanups";
+import { emitSessionShutdownEvent } from "../../extensibility/extensions/runner";
 import { extensionLinkClicksAvailable } from "../../extensibility/extensions/link-clicks";
 import type { ExtensionUiFactory, ExtensionUiHost } from "../../extensibility/extensions/render-types";
 import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings";
@@ -293,7 +294,8 @@ export class ExtensionUiController {
 		return command ? this.ctx.suspend(() => openInEditor(command, text)) : null;
 	};
 
-	#syncExtensionComposerShapes(): void {
+	/** Publish the active extensions' composer shapes, replacing the earlier set. */
+	syncExtensionComposerShapes(): void {
 		this.disposeComposerShapes();
 		for (const definition of this.ctx.session.extensionRunner?.getComposerShapes() ?? []) {
 			this.#composerShapeDisposers.push(registerComposerShape(definition));
@@ -376,6 +378,7 @@ export class ExtensionUiController {
 					this.showHookEditor(title, prefill, { ...dialogOptions, signal }, editorOptions),
 				),
 			addAutocompleteProvider: factory => this.ctx.addAutocompleteProvider(factory),
+			removeAutocompleteProvider: factory => this.ctx.removeAutocompleteProvider(factory),
 			composer: {
 				addKeyHandler: handler => this.ctx.composer.addKeyHandler(key => handler(key)),
 				addDecorator: decorator => this.ctx.composer.addDecorator(decorator),
@@ -460,7 +463,7 @@ export class ExtensionUiController {
 		);
 
 		const extensionRunner = this.ctx.session.extensionRunner;
-		this.#syncExtensionComposerShapes();
+		this.syncExtensionComposerShapes();
 		if (!extensionRunner) return;
 
 		const session = this.ctx.session;

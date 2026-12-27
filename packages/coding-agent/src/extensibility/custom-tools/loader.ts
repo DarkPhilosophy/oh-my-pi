@@ -75,6 +75,7 @@ async function loadTool(
 	cwd: string,
 	sharedApi: CustomToolAPI,
 	source?: { provider: string; providerName: string; level: "user" | "project" },
+	reload = false,
 ): Promise<LoadToolResult> {
 	const resolvedPath = resolvePath(toolPath, cwd);
 
@@ -95,9 +96,9 @@ async function loadTool(
 	try {
 		// `reload: false`: a tool module and its helpers are evaluated once per
 		// process and shared, as with a native import; each session still calls
-		// the factory with its own API.
+		// the factory with its own API. A requested reload evaluates it anew for all of them.
 		const module = (await logger.time("module", () =>
-			withHostGuard(() => loadLegacyPiModule(resolvedPath, { reload: false })),
+			withHostGuard(() => loadLegacyPiModule(resolvedPath, { reload: reload ? "shared" : false })),
 		)) as {
 			default?: unknown;
 		};
@@ -192,7 +193,7 @@ export class CustomToolLoader {
 		this.#seenNames = new Set<string>(builtInToolNames);
 	}
 
-	async load(pathsWithSources: ToolPathWithSource[]): Promise<void> {
+	async load(pathsWithSources: ToolPathWithSource[], reload = false): Promise<void> {
 		for (const { path: toolPath, source } of pathsWithSources) {
 			const { tools: loadedTools, errors } = await logger.time(
 				`customTool:${logger.timingPath(toolPath, this.#sharedApi.cwd)}`,
@@ -201,6 +202,7 @@ export class CustomToolLoader {
 				this.#sharedApi.cwd,
 				this.#sharedApi,
 				source,
+				reload,
 			);
 			this.errors.push(...errors);
 
@@ -232,6 +234,7 @@ export class CustomToolLoader {
  * @param pathsWithSources - Array of tool paths with optional source metadata
  * @param cwd - Current working directory for resolving relative paths
  * @param builtInToolNames - Names of built-in tools to check for conflicts
+ * @param reload - Evaluate the tool modules anew instead of reusing this process's earlier load
  */
 export async function loadCustomTools(
 	pathsWithSources: ToolPathWithSource[],
@@ -243,9 +246,10 @@ export async function loadCustomTools(
 		apply(reason: string): Promise<AgentToolResult<unknown>>;
 		reject?(reason: string): Promise<AgentToolResult<unknown> | undefined>;
 	}) => void,
+	reload = false,
 ) {
 	const loader = new CustomToolLoader(cwd, builtInToolNames, pushPendingAction);
-	await loader.load(pathsWithSources);
+	await loader.load(pathsWithSources, reload);
 	return {
 		tools: loader.tools,
 		errors: loader.errors,
