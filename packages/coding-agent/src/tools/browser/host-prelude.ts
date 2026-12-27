@@ -30,10 +30,10 @@ export function createBrowserPrelude(session: ToolSession): HostEvalPreludeDefin
 			const { kind } = selectBrowserKind({ action: "open" }, session);
 			return kind === "relay" || kind === "firefox-relay"
 				? {
-					mode: "default",
-					firefox: kind === "firefox-relay",
-					fallback: selectBrowserKind({ action: "open", app: "auto" }, session),
-				}
+						mode: "default",
+						firefox: kind === "firefox-relay",
+						fallback: selectBrowserKind({ action: "open", app: "auto" }, session),
+					}
 				: undefined;
 		},
 	});

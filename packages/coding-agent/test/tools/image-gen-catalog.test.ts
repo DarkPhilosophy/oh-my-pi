@@ -78,7 +78,7 @@ function createContext(options: {
 		settings: options.settings,
 		isIdle: () => true,
 		hasQueuedMessages: () => false,
-		abort: () => { },
+		abort: () => {},
 	};
 }
 
@@ -147,7 +147,12 @@ describe("imageGenTool catalog routing", () => {
 			},
 		});
 		setImageProviderOrder(["openai"]);
-		const result = await imageGenTool.execute("request-provider", { subject: "a cat", provider: "gemini" }, undefined, ctx);
+		const result = await imageGenTool.execute(
+			"request-provider",
+			{ subject: "a cat", provider: "gemini" },
+			undefined,
+			ctx,
+		);
 		collectPaths(result);
 		expect(urls).toEqual([`${gemini.baseUrl}/models/${gemini.id}:generateContent`]);
 		expect(result.details?.model).toBe("requested-image");

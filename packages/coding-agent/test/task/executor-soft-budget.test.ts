@@ -65,7 +65,7 @@ function scoutSession(onPrompt: (fake: FakeSession, index: number) => unknown, o
 		setIrcWakeTurnObserver: (next: WakeObserver | undefined) => {
 			observer = next;
 		},
-		trackIrcReply: () => { },
+		trackIrcReply: () => {},
 		deliverIrcMessage: async (msg: IrcMessage) => {
 			const finish = observer?.([ircRecord(msg.from, msg.body, msg.id, msg.ts)]);
 			const message = yieldCall("tool-irc-yield", { data: { report: "resumed findings" } });
@@ -290,7 +290,13 @@ describe("runSubprocess soft request budget", () => {
 		let liveParentScope = originalParentScope;
 		const parent = fakeSession();
 		Object.defineProperty(parent.session, "advisorScope", { get: () => liveParentScope });
-		AgentRegistry.global().register({ id: "Parent", displayName: "Parent", kind: "sub", session: parent.session, status: "running" });
+		AgentRegistry.global().register({
+			id: "Parent",
+			displayName: "Parent",
+			kind: "sub",
+			session: parent.session,
+			status: "running",
+		});
 
 		const result = await runScout(id, fake, {
 			eventBus,
@@ -512,7 +518,7 @@ describe("runSubprocess soft request budget", () => {
 		const eventBus = new EventBus();
 		const lifecycleFrames: Array<{ status?: string }> = [];
 		eventBus.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, frame => lifecycleFrames.push(frame as { status?: string }));
-		const fake = scoutSession(() => { });
+		const fake = scoutSession(() => {});
 		AgentRegistry.global().register({
 			id: "PeerAgent",
 			displayName: "PeerAgent",

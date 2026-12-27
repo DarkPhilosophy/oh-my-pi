@@ -109,21 +109,25 @@ describe("buildUsageReportText", () => {
 	it("marks only the active quota column when a report contains two scoped accounts", async () => {
 		const provider = "anthropic";
 		const text = await reportText(
-			[{
-				provider,
-				fetchedAt: Date.now(),
-				metadata: { email: "shared@example.test", accountId: "first" },
-				limits: ["first", "second"].map(accountId => ({
-					id: accountId,
-					label: `${accountId} quota`,
-					scope: { provider, accountId },
-					amount: { usedFraction: 0.1, unit: "percent" },
-				})),
-			}],
+			[
+				{
+					provider,
+					fetchedAt: Date.now(),
+					metadata: { email: "shared@example.test", accountId: "first" },
+					limits: ["first", "second"].map(accountId => ({
+						id: accountId,
+						label: `${accountId} quota`,
+						scope: { provider, accountId },
+						amount: { usedFraction: 0.1, unit: "percent" },
+					})),
+				},
+			],
 			{
 				model: { provider },
 				sessionId: "this-session",
-				modelRegistry: { authStorage: { oauth: { identity: () => ({ email: "shared@example.test", accountId: "second" }) } } },
+				modelRegistry: {
+					authStorage: { oauth: { identity: () => ({ email: "shared@example.test", accountId: "second" }) } },
+				},
 			},
 		);
 		const lines = text.split("\n");

@@ -56,7 +56,7 @@ async function startWorker({ agents = false } = {}): Promise<Started> {
 		"main↔w1",
 	);
 	const crash = Promise.withResolvers<never>();
-	crash.promise.catch(() => { });
+	crash.promise.catch(() => {});
 	worker.addEventListener("error", event => crash.reject(new Error(`worker crashed: ${event.message}`)));
 	const peer: WorkerPeer = { threadId: "w1", link };
 	started.push({ worker, peer });
@@ -110,7 +110,10 @@ describe("wait on a worker", () => {
 		try {
 			expect(await probe("list", manager)).toEqual([mine]);
 			// Let main service the worker's synchronous job lookup before asserting on the rejection.
-			const refusal = await probe("cancel", manager, other).then(() => undefined, error => String(error));
+			const refusal = await probe("cancel", manager, other).then(
+				() => undefined,
+				error => String(error),
+			);
 			expect(refusal).toContain("No owned background job");
 			expect(await probe("cancel", manager, mine)).toEqual([{ id: mine, status: "cancelled" }]);
 			expect(manager.getJob(mine)?.abortController.signal.aborted).toBe(true);

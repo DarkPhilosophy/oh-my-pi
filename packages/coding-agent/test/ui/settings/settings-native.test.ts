@@ -127,7 +127,7 @@ async function openSettings(initial: Record<string, unknown> = {}) {
 			context,
 			callbacks: {
 				onChange: (id, value) => changes.push([id, value]),
-				onCancel: () => { },
+				onCancel: () => {},
 				onThemePreview: name => void previews.push(name),
 				describeStatusLinePreview: () => jsx("text", { text: "STATUS_SAMPLE" }),
 			},
@@ -183,7 +183,7 @@ describe("settings over the negotiated native protocol", () => {
 			SettingsWindow({
 				context,
 				viewportRows: () => ui.shell.size().rows,
-				callbacks: { onChange: () => { }, onCancel: () => { } },
+				callbacks: { onChange: () => {}, onCancel: () => {} },
 			}),
 		);
 		const screen = () =>

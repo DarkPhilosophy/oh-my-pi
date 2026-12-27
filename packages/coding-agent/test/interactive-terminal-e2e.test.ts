@@ -117,7 +117,9 @@ describe("libkitty end-to-end", () => {
 			const { mode, term } = fixture;
 			initTheme({ dark: "dark", light: "light", watch: false });
 			await mode.init({ suppressWelcomeIntro: true });
-			const content = [historyLine, ...Array.from({ length: 36 }, (_, i) => `later transcript line ${i}`)].join("\n");
+			const content = [historyLine, ...Array.from({ length: 36 }, (_, i) => `later transcript line ${i}`)].join(
+				"\n",
+			);
 			mode.addMessageToChat({ role: "user", content: [{ type: "text", text: content }], timestamp: 1 });
 			await term.waitFor(() => term.scrollback().some(row => row.includes(historyLine)), 2000);
 			await term.settle();

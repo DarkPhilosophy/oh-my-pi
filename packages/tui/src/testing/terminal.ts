@@ -126,8 +126,8 @@ class MemoryDriver implements TerminalDriver {
 		this.capabilities = capabilities;
 	}
 
-	async start(): Promise<void> { }
-	async stop(): Promise<void> { }
+	async start(): Promise<void> {}
+	async stop(): Promise<void> {}
 	present(frame: FramePlan): number | undefined {
 		this.last = frame;
 		if (!frame.history) return undefined;
@@ -135,7 +135,7 @@ class MemoryDriver implements TerminalDriver {
 		this.written.push(...frame.history.rows);
 		return frame.history.id;
 	}
-	writeRaw(): void { }
+	writeRaw(): void {}
 	onInput(listener: (event: InputEvent) => void): () => void {
 		this.#input.add(listener);
 		return () => this.#input.delete(listener);
@@ -145,7 +145,7 @@ class MemoryDriver implements TerminalDriver {
 		return () => this.#resize.delete(listener);
 	}
 	onCapabilities(): () => void {
-		return () => { };
+		return () => {};
 	}
 	onReplay(listener: () => void): () => void {
 		this.#replay.add(listener);
@@ -154,7 +154,7 @@ class MemoryDriver implements TerminalDriver {
 	resetDisplay(): void {
 		for (const listener of this.#replay) listener();
 	}
-	setTitle(): void { }
+	setTitle(): void {}
 
 	emit(event: InputEvent): void {
 		for (const listener of this.#input) listener(event);

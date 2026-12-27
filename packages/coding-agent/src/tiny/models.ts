@@ -66,8 +66,8 @@ type MissingTinyTitleModelValue = Exclude<
 type ExtraTinyTitleModelValue = Exclude<TinyTitleModelKey, typeof ONLINE_TINY_TITLE_MODEL_KEY | TinyTitleLocalModelKey>;
 const TINY_TITLE_MODEL_VALUES_MATCH_REGISTRY: MissingTinyTitleModelValue extends never
 	? ExtraTinyTitleModelValue extends never
-	? true
-	: never
+		? true
+		: never
 	: never = true;
 void TINY_TITLE_MODEL_VALUES_MATCH_REGISTRY;
 
@@ -170,8 +170,8 @@ type MissingTinyMemoryModelValue = Exclude<
 type ExtraTinyMemoryModelValue = Exclude<TinyMemoryModelKey, typeof ONLINE_MEMORY_MODEL_KEY | TinyMemoryLocalModelKey>;
 const TINY_MEMORY_MODEL_VALUES_MATCH_REGISTRY: MissingTinyMemoryModelValue extends never
 	? ExtraTinyMemoryModelValue extends never
-	? true
-	: never
+		? true
+		: never
 	: never = true;
 void TINY_MEMORY_MODEL_VALUES_MATCH_REGISTRY;
 

@@ -21,7 +21,7 @@ export class DeferredCommandModel {
 	readonly panels = signal<readonly (() => JSXNode)[]>([]);
 	/** Commands whose output waits (one command may queue several panels). */
 	readonly commands = signal(0);
-	constructor(readonly maxRows: Accessor<number> = () => DEFERRED_MIN_ROWS) { }
+	constructor(readonly maxRows: Accessor<number> = () => DEFERRED_MIN_ROWS) {}
 	/** The key that hides the preview (the interrupt key). */
 	readonly dismissKey = signal("escape");
 }

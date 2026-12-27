@@ -225,5 +225,10 @@ export function markdownCellRows(
 	const output = cellOutputLines(theme, cell.output, cell.expanded, cell.outputMaxLines ?? 6);
 	const sections: { label?: string; lines: readonly string[] }[] = [{ lines: shown }];
 	if (output.length > 0) sections.push({ label: theme.fg("toolTitle", "Output"), lines: output });
-	return frameRows(theme, width, { head: cellHead(cx, cell), sections, fitToContent: true, ...cellFrame(cell.status) });
+	return frameRows(theme, width, {
+		head: cellHead(cx, cell),
+		sections,
+		fitToContent: true,
+		...cellFrame(cell.status),
+	});
 }

@@ -60,9 +60,9 @@ async function writeResponseBody(
 		completed = true;
 	} finally {
 		if (!completed) {
-			await reader.cancel().catch(() => { });
-			await Promise.resolve(sink.end()).catch(() => { });
-			await fs.promises.rm(dest, { force: true }).catch(() => { });
+			await reader.cancel().catch(() => {});
+			await Promise.resolve(sink.end()).catch(() => {});
+			await fs.promises.rm(dest, { force: true }).catch(() => {});
 		}
 	}
 }
@@ -251,10 +251,10 @@ export async function downloadFile(url: string, dest: string, options: DownloadF
 			response.body,
 			downloadSignal,
 			onProgress &&
-			(bytes => {
-				loaded += bytes;
-				onProgress(loaded, total);
-			}),
+				(bytes => {
+					loaded += bytes;
+					onProgress(loaded, total);
+				}),
 		);
 	} catch (err) {
 		if (isAbortLikeError(err) || downloadSignal?.aborted) {

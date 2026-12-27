@@ -456,7 +456,7 @@ describe("AgentLifecycleManager", () => {
 	it("keeps owned resources through parking and releases them with the agent", async () => {
 		vi.useFakeTimers();
 		const stub = makeSessionStub();
-		const onRelease = vi.fn(async () => { });
+		const onRelease = vi.fn(async () => {});
 		registerIdleSub("Owned-Sub", stub.session);
 		lifecycle.adopt("Owned-Sub", { idleTtlMs: TTL, onRelease });
 
@@ -474,7 +474,7 @@ describe("AgentLifecycleManager", () => {
 		const manager = new AgentLifecycleManager(registry);
 		const warm = makeSessionStub();
 		const revived = makeSessionStub();
-		const onRelease = vi.fn(async () => { });
+		const onRelease = vi.fn(async () => {});
 		const warmReviver = async () => warm.session;
 		const ref = registerIdleSub("Iso-Sub", warm.session);
 		manager.adopt("Iso-Sub", { idleTtlMs: 0, revive: warmReviver, onRelease }, ref);

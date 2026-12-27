@@ -55,7 +55,8 @@ function referenceText(tokens: readonly Token[]): string {
 	let text = "";
 	for (const token of tokens) {
 		if (token.type === "text") text += token.tokens ? referenceText(token.tokens) : token.raw;
-		else if (token.type === "em" || token.type === "strong" || token.type === "del") text += referenceText(token.tokens ?? []);
+		else if (token.type === "em" || token.type === "strong" || token.type === "del")
+			text += referenceText(token.tokens ?? []);
 		else text += " ";
 	}
 	return text;
@@ -63,7 +64,8 @@ function referenceText(tokens: readonly Token[]): string {
 
 /** Stop ahead of any body row a later reference definition could change. */
 export function finishedTableRows(table: Tokens.Table): number {
-	const unresolved = (cell: Tokens.TableCell): boolean => /\[[^[\]]*[^\s[\]][^[\]]*\]/.test(referenceText(cell.tokens));
+	const unresolved = (cell: Tokens.TableCell): boolean =>
+		/\[[^[\]]*[^\s[\]][^[\]]*\]/.test(referenceText(cell.tokens));
 	if (table.header.some(unresolved)) return 0;
 	const complete = table.rows.length - (table.raw.endsWith("\n") ? 0 : 1);
 	let count = 0;

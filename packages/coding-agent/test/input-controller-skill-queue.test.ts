@@ -59,14 +59,14 @@ afterEach(() => {
 });
 
 function createStub(opts: { isStreaming?: boolean; isCompacting?: boolean; loopModeEnabled?: boolean } = {}) {
-	const promptCustomMessage = vi.fn(async (_message: SkillMessage, _options?: unknown) => { });
+	const promptCustomMessage = vi.fn(async (_message: SkillMessage, _options?: unknown) => {});
 	const t = createInputContext({
 		ctx: {
 			skillCommands,
 			loopModeEnabled: opts.loopModeEnabled ?? false,
-			setLoopPrompt: vi.fn((_prompt: string) => { }),
+			setLoopPrompt: vi.fn((_prompt: string) => {}),
 			armLoopAutoSubmit: vi.fn(),
-			handleGoalModeCommand: vi.fn(async (_rest?: string) => { }),
+			handleGoalModeCommand: vi.fn(async (_rest?: string) => {}),
 			queueCompactionMessage: vi.fn(),
 			optimisticSkillMessagePending: false,
 			renderOptimisticSkillMessage: vi.fn(),
@@ -228,7 +228,7 @@ describe("compaction skill re-invocation", () => {
 			updatePendingMessagesDisplay: vi.fn(),
 			showError: vi.fn(),
 			isKnownSlashCommand: () => false,
-			recordLocalSubmission: () => () => { },
+			recordLocalSubmission: () => () => {},
 			withLocalSubmission: async (_text: string, run: () => unknown) => run(),
 			session,
 		} as unknown as InteractiveModeContext;
@@ -297,7 +297,7 @@ class RealSession {
 		readonly session: AgentSession,
 		readonly authStorage: AuthStorage,
 		readonly dir: TempDir,
-	) { }
+	) {}
 
 	static async create(): Promise<RealSession> {
 		const dir = TempDir.createSync("pi-skill-queue-real-");

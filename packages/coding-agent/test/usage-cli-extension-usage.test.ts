@@ -165,10 +165,19 @@ test("global usage privacy masks CLI text and JSON notes without requiring --red
 		`scope: { provider: "ext-usage" }`,
 		`scope: { provider: "ext-usage", accountId: "account-sensitive" }, notes: ["Quota for ${email}"]`,
 	);
-	await Bun.write(extPath, extensionSource("ext-usage", credits, "", {
-		metadata: { email, accountId: "account-sensitive", account_id: "alias-sensitive", orgId: "organization-sensitive", orgName: "Trusted Team" },
-		notes: [`Account ${email}`],
-	}));
+	await Bun.write(
+		extPath,
+		extensionSource("ext-usage", credits, "", {
+			metadata: {
+				email,
+				accountId: "account-sensitive",
+				account_id: "alias-sensitive",
+				orgId: "organization-sensitive",
+				orgName: "Trusted Team",
+			},
+			notes: [`Account ${email}`],
+		}),
+	);
 	for (const output of await usagePrivacyOutputs(Settings.isolated({ "usage.maskAccountLabels": true }))) {
 		expect(output).not.toContain(email);
 		expect(output).not.toContain("account-sensitive");
@@ -187,11 +196,14 @@ test("organization-only CLI privacy preserves email and uses the same organizati
 		`scope: { provider: "ext-usage" }`,
 		`scope: { provider: "ext-usage" }, notes: ["Limit for ${orgName}"]`,
 	);
-	await Bun.write(extPath, extensionSource("ext-usage", credits, "", {
-		metadata: { email, orgName, orgId: "org-one" },
-		notes: [`Notes for ${orgName}`],
-		resetCredits: { availableCount: 1, credits: [] },
-	}));
+	await Bun.write(
+		extPath,
+		extensionSource("ext-usage", credits, "", {
+			metadata: { email, orgName, orgId: "org-one" },
+			notes: [`Notes for ${orgName}`],
+			resetCredits: { availableCount: 1, credits: [] },
+		}),
+	);
 	let alias: string | undefined;
 	for (const output of await usagePrivacyOutputs(
 		Settings.isolated({ "usage.maskAccountLabels": false, "usage.maskOrganizationNames": true }),

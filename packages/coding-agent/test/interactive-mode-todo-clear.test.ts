@@ -371,7 +371,9 @@ describe("InteractiveMode todo HUD", () => {
 		vi.useFakeTimers();
 		setDelay(60);
 		const screen = () =>
-			renderRows(() => jsx("col", { children: [TodoHud({ model: mode.hud.todo }), jsx("text", { text: "PROMPT" })] }));
+			renderRows(() =>
+				jsx("col", { children: [TodoHud({ model: mode.hud.todo }), jsx("text", { text: "PROMPT" })] }),
+			);
 		commit(todos("Tasks", { check: "completed", build: "in_progress", ship: "pending" }));
 		expect(screen().findIndex(row => row.includes("PROMPT"))).toBe(3);
 		commit(todos("Tasks", { check: "completed", build: "completed", ship: "completed" }));

@@ -663,9 +663,9 @@ describe("EventController mixed assistant text/tool rendering", () => {
 					const previewFiles =
 						kind === "edit-multi"
 							? [
-								{ path: `preview-${index}-a.txt`, rows: rows.slice(0, 20) },
-								{ path: `preview-${index}-b.txt`, rows: rows.slice(20) },
-							]
+									{ path: `preview-${index}-a.txt`, rows: rows.slice(0, 20) },
+									{ path: `preview-${index}-b.txt`, rows: rows.slice(20) },
+								]
 							: [{ path: file, rows }];
 					const call: ToolCall = {
 						type: "toolCall",
@@ -675,13 +675,13 @@ describe("EventController mixed assistant text/tool rendering", () => {
 							toolName === "write"
 								? { path: file, content: rows.join("\n") }
 								: {
-									input: previewFiles
-										.map(
-											preview =>
-												`[${preview.path}#ABCD]\nPUT 1.=1:\n${preview.rows.map(row => `+${row}`).join("\n")}`,
-										)
-										.join("\n"),
-								},
+										input: previewFiles
+											.map(
+												preview =>
+													`[${preview.path}#ABCD]\nPUT 1.=1:\n${preview.rows.map(row => `+${row}`).join("\n")}`,
+											)
+											.join("\n"),
+									},
 					};
 					content.push(call);
 					const partial = assistantMessage([...content]);
@@ -753,18 +753,18 @@ describe("EventController mixed assistant text/tool rendering", () => {
 							content: [{ type: "text", text: marker }],
 							...(toolName === "edit" && !isError
 								? {
-									details:
-										kind === "edit-multi"
-											? {
-												diff: "",
-												perFileResults: ["a", "b"].map(part => ({
-													path: `preview-${index}-${part}.txt`,
-													diff: `+1 ${marker}_${part}`,
-													firstChangedLine: 1,
-												})),
-											}
-											: { diff: `+1 ${marker}`, firstChangedLine: 1 },
-								}
+										details:
+											kind === "edit-multi"
+												? {
+														diff: "",
+														perFileResults: ["a", "b"].map(part => ({
+															path: `preview-${index}-${part}.txt`,
+															diff: `+1 ${marker}_${part}`,
+															firstChangedLine: 1,
+														})),
+													}
+												: { diff: `+1 ${marker}`, firstChangedLine: 1 },
+									}
 								: {}),
 						},
 					});
@@ -985,11 +985,11 @@ describe("EventController mixed assistant text/tool rendering", () => {
 							content: [{ type: "text", text: rows.join("\n") }],
 							...(toolName === "edit"
 								? {
-									details: {
-										diff: rows.map((row, line) => `+${line + 1} ${row}`).join("\n"),
-										firstChangedLine: 1,
-									},
-								}
+										details: {
+											diff: rows.map((row, line) => `+${line + 1} ${row}`).join("\n"),
+											firstChangedLine: 1,
+										},
+									}
 								: {}),
 						},
 						isError: false,

@@ -39,5 +39,4 @@ describe("extraction integration", () => {
 		expect(firstMessage.content).toContain("I prefer deterministic tests");
 		expect(getDiagnostics().snapshot().by_tier.remote.successes).toBe(1);
 	});
-
 });

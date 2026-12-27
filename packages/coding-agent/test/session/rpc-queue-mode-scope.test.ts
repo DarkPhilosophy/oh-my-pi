@@ -45,7 +45,11 @@ describe("AgentSession queue-mode controls", () => {
 				interruptMode: cfgInterruptMode.get(settings) ?? "immediate",
 			},
 		}).session;
-		expect([later.steeringMode, later.followUpMode, later.interruptMode]).toEqual(["one-at-a-time", "one-at-a-time", "immediate"]);
+		expect([later.steeringMode, later.followUpMode, later.interruptMode]).toEqual([
+			"one-at-a-time",
+			"one-at-a-time",
+			"immediate",
+		]);
 		expect([session.steeringMode, session.followUpMode, session.interruptMode]).toEqual(["all", "all", "wait"]);
 	});
 

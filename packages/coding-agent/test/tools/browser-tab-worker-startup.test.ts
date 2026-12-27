@@ -130,10 +130,10 @@ class FakeStartupWorker {
 	}
 
 	onExit(): () => void {
-		return () => { };
+		return () => {};
 	}
 
-	async terminate(): Promise<void> { }
+	async terminate(): Promise<void> {}
 
 	emit(msg: WorkerOutbound): void {
 		for (const handler of this.#messageHandlers) handler(msg);

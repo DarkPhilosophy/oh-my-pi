@@ -219,8 +219,7 @@ export function bashInterception(
 	if (!cfgBashInterceptorEnabled.get(settings)) return undefined;
 	const configuredRules = cfgBashInterceptorPatterns.get(settings);
 	const rules = name === undefined ? configuredRules : configuredRules.filter(rule => rule.tool !== "bash");
-	const canForward =
-		name === undefined && supportsForward && cfgBashInterceptorForwardSimpleCommands.get(settings);
+	const canForward = name === undefined && supportsForward && cfgBashInterceptorForwardSimpleCommands.get(settings);
 	let deferred: InterceptionResult | undefined;
 	for (const commandToCheck of rawCommand === command ? [command] : [rawCommand, command]) {
 		const first = tokenizeShellSegments(commandToCheck)[0]?.[0];

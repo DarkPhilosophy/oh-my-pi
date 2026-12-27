@@ -74,7 +74,9 @@ export function createModeTerminal(options: ModeTerminalOptions = {}): ModeTermi
 		...options.terminal,
 		columns,
 		rows,
-		answerCursor: options.reportPhysicalCursor ? () => `\x1b[${engine.cursor.y + 1};${engine.cursor.x + 1}R` : undefined,
+		answerCursor: options.reportPhysicalCursor
+			? () => `\x1b[${engine.cursor.y + 1};${engine.cursor.x + 1}R`
+			: undefined,
 		onWrite: data => disposed || engine.write(data),
 	});
 	const frame = new AppFrame({

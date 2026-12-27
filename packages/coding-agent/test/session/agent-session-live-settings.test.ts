@@ -49,7 +49,7 @@ it("applies code-driven settings to the running agent and rebuilds the prompt on
 	// Watches apply on the next microtask; prompt rebuilds then serialize on the tool-registry mutation queue.
 	const drain = async () => {
 		await Promise.resolve();
-		await live.runToolRegistryMutation(async () => { });
+		await live.runToolRegistryMutation(async () => {});
 	};
 	try {
 		cfg.cfgTemperature.set(settings, 0.2);

@@ -122,11 +122,11 @@ function previewCall(session: ObservableSession): SubagentCall | undefined {
 	const recent = progress.recentTools[0];
 	const call = running
 		? {
-			tool: running,
-			intent: progress.currentToolIntent,
-			args: progress.currentToolArgs,
-			argsKey: progress.currentToolArgsKey,
-		}
+				tool: running,
+				intent: progress.currentToolIntent,
+				args: progress.currentToolArgs,
+				argsKey: progress.currentToolArgsKey,
+			}
 		: (writing ?? recent);
 	if (!call) return undefined;
 	const detail = call.intent
@@ -176,12 +176,12 @@ export function subagentEntries(sessions: readonly ObservableSession[], modelBad
 			...(preview ? { preview } : {}),
 			...(modelBadge && identity
 				? {
-					model: {
-						identity,
-						...(progress?.resolvedThinkingLevel ? { thinking: progress.resolvedThinkingLevel } : {}),
-						...(progress?.advisor ? { advisor: true } : {}),
-					},
-				}
+						model: {
+							identity,
+							...(progress?.resolvedThinkingLevel ? { thinking: progress.resolvedThinkingLevel } : {}),
+							...(progress?.advisor ? { advisor: true } : {}),
+						},
+					}
 				: {}),
 			...(call ? { call } : {}),
 			...(isWaitingOnOwnWork(progress) ? { waiting: true } : {}),

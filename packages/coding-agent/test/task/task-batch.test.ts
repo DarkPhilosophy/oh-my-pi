@@ -393,7 +393,7 @@ describe("task.batch validation", () => {
 describe("task.batch spawning", () => {
 	const managers: AsyncJobManager[] = [];
 	const asyncTool = (settings: Record<string, unknown> = {}, agentId?: string) => {
-		const manager = new AsyncJobManager({ onJobComplete: () => { } });
+		const manager = new AsyncJobManager({ onJobComplete: () => {} });
 		managers.push(manager);
 		return TaskTool.create(createSession({ "task.batch": true, ...settings }, { manager, agentId })).then(tool => ({
 			tool,

@@ -677,11 +677,11 @@ export class SecurityCoordinator {
 						runtimeMs: Math.max(0, this.#now().getTime() - new Date(startedAt).getTime()),
 						...(stats
 							? {
-								tokenUsage: { ...stats.tokens },
-								cost: stats.cost,
-								premiumRequests: stats.premiumRequests,
-								...(stats.aiu ? { aiuNano: stats.aiu.nano, aiuUnknownCalls: stats.aiu.unknownCalls } : {}),
-							}
+									tokenUsage: { ...stats.tokens },
+									cost: stats.cost,
+									premiumRequests: stats.premiumRequests,
+									...(stats.aiu ? { aiuNano: stats.aiu.nano, aiuUnknownCalls: stats.aiu.unknownCalls } : {}),
+								}
 							: {}),
 					};
 					await writeSecurityBundleToDirectory(plan.output.root, publishedBundle);

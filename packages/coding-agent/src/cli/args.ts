@@ -327,7 +327,7 @@ export function validateToolNames(requested: readonly string[] | undefined, know
 		const otherRegistered = known.filter(name => !builtinNames.has(name));
 		lines.push(
 			`Built-in tools: ${BUILTIN_TOOL_NAMES.join(", ")}.` +
-			(otherRegistered.length > 0 ? ` Other registered tools: ${otherRegistered.join(", ")}.` : ""),
+				(otherRegistered.length > 0 ? ` Other registered tools: ${otherRegistered.join(", ")}.` : ""),
 		);
 	}
 	if (unavailable.length > 0) {

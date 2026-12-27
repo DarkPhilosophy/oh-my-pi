@@ -23,7 +23,7 @@ afterEach(() => {
 /** A disposed line on `feature/x` whose PR lookup answers `result` only once `release()` runs. */
 async function disposeDuringLookup(
 	result: { exitCode: number; stdout: string; stderr: string },
-	afterDispose = () => { },
+	afterDispose = () => {},
 ) {
 	const cwd = "/repo/dispose";
 	mockRepos(gitRepo(cwd, () => refHead("feature/x")));

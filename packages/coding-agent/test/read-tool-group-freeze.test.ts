@@ -57,7 +57,8 @@ describe("read group transcript settling", () => {
 			await term.waitFor(rows => rows.some(row => row.includes("Read (2)")));
 			const before = term.screen();
 			expect(before).toContain("STATUS_MARK");
-			for (const id of ["alpha", "beta"]) group.updateResult({ content: [{ type: "text", text: `RESULT_${id}` }] }, false, id);
+			for (const id of ["alpha", "beta"])
+				group.updateResult({ content: [{ type: "text", text: `RESULT_${id}` }] }, false, id);
 			await term.waitFor(rows => rows.some(row => row.includes("RESULT_beta")));
 			const withResults = term.screen();
 			expect(withResults.indexOf("STATUS_MARK")).toBe(before.indexOf("STATUS_MARK"));

@@ -133,7 +133,9 @@ describe("experimental context notes", () => {
 
 		cfgCompactionContextNotesMaxBytes.override(settings, DEFAULT_NOTES_BYTES);
 		expect((await tool.execute("read-oversized", {})).content).toEqual([{ type: "text", text: large }]);
-		await expect(tool.execute("lowered-limit", { text: `${large}!` })).rejects.toThrow(`${DEFAULT_NOTES_BYTES} UTF-8 bytes`);
+		await expect(tool.execute("lowered-limit", { text: `${large}!` })).rejects.toThrow(
+			`${DEFAULT_NOTES_BYTES} UTF-8 bytes`,
+		);
 		expect(getContextNotes(manager.getBranch())?.text).toBe(large);
 	});
 

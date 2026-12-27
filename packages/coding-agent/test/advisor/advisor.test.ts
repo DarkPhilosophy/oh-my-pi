@@ -194,17 +194,17 @@ function refusingAdvisor(
 		messages: [reasonedTurn()],
 		stateful: true,
 		retryDelayMs: 0,
-		agent: { reset: () => { } },
+		agent: { reset: () => {} },
 		prompt: (_input, h) => {
 			const refused = refuses(h);
 			h.agent.state.error = refused ? error : undefined;
 			h.agent.state.messages.push(
 				refused
 					? assistant([], {
-						stopReason: "error",
-						stopDetails: { type: "refusal", ...(category && { category }) },
-						errorMessage: error,
-					} as never)
+							stopReason: "error",
+							stopDetails: { type: "refusal", ...(category && { category }) },
+							errorMessage: error,
+						} as never)
 					: assistant([]),
 			);
 		},
@@ -466,7 +466,7 @@ describe("advisor", () => {
 	});
 
 	describe("advisor yield-queue dispatcher", () => {
-		function queue(onSchedule = () => { }) {
+		function queue(onSchedule = () => {}) {
 			const injected: AgentMessage[] = [];
 			const yq = new YieldQueue({
 				isStreaming: () => false,
@@ -552,7 +552,10 @@ describe("advisor", () => {
 			expect(await say(note)).toContain("Delivered.");
 			expect(await say(next)).toContain("Delivered.");
 			expect(await say("Minor naming cleanup.", "nit")).toContain("Queued for the end of the turn");
-			const live = [{ note, severity: "concern" }, { note: next, severity: "concern" }];
+			const live = [
+				{ note, severity: "concern" },
+				{ note: next, severity: "concern" },
+			];
 			expect(delivered).toEqual(live);
 
 			tool.beginUpdate(false);
@@ -1556,48 +1559,48 @@ describe("advisor", () => {
 					const searchItemsFor = (
 						secret: string,
 					): Array<Omit<ResponseFileSearchToolCall, "id"> | Omit<ResponseFunctionWebSearch, "id">> => [
-							{
-								type: "file_search_call",
-								status: "completed",
-								queries: [`file query ${secret}`, "public query"],
-								results: [
-									{
-										file_id: staleToken,
-										filename: `${secret}.txt`,
-										text: `retrieved ${secret}`,
-										attributes: { label: secret, count: 3, enabled: true },
-										score: 0.75,
-									},
-									{
-										file_id: "file-public",
-										filename: "public.txt",
-										text: "public result",
-										attributes: null,
-										score: 0,
-									},
-								],
-							},
-							{
-								type: "web_search_call",
-								status: "completed",
-								action: {
-									type: "search",
-									queries: [`web query ${secret}`, "public query"],
-									query: `legacy ${secret}`,
-									sources: [{ type: "url", url: `https://example.test/${secret}` }],
+						{
+							type: "file_search_call",
+							status: "completed",
+							queries: [`file query ${secret}`, "public query"],
+							results: [
+								{
+									file_id: staleToken,
+									filename: `${secret}.txt`,
+									text: `retrieved ${secret}`,
+									attributes: { label: secret, count: 3, enabled: true },
+									score: 0.75,
 								},
+								{
+									file_id: "file-public",
+									filename: "public.txt",
+									text: "public result",
+									attributes: null,
+									score: 0,
+								},
+							],
+						},
+						{
+							type: "web_search_call",
+							status: "completed",
+							action: {
+								type: "search",
+								queries: [`web query ${secret}`, "public query"],
+								query: `legacy ${secret}`,
+								sources: [{ type: "url", url: `https://example.test/${secret}` }],
 							},
-							{
-								type: "web_search_call",
-								status: "completed",
-								action: { type: "open_page", url: `https://example.test/${secret}` },
-							},
-							{
-								type: "web_search_call",
-								status: "completed",
-								action: { type: "find_in_page", url: `https://example.test/${secret}`, pattern: `find ${secret}` },
-							},
-						];
+						},
+						{
+							type: "web_search_call",
+							status: "completed",
+							action: { type: "open_page", url: `https://example.test/${secret}` },
+						},
+						{
+							type: "web_search_call",
+							status: "completed",
+							action: { type: "find_in_page", url: `https://example.test/${secret}`, pattern: `find ${secret}` },
+						},
+					];
 					const searchItems = searchItemsFor(staleToken).map((item, index) => ({
 						...item,
 						id: `native-search-${index}`,
@@ -1664,29 +1667,29 @@ describe("advisor", () => {
 					const searchItemFor = (text: string) =>
 						kind === "file_search_call"
 							? ({ type: "file_search_call", status: "completed", queries: [text] } satisfies Omit<
-								ResponseFileSearchToolCall,
-								"id"
-							>)
+									ResponseFileSearchToolCall,
+									"id"
+								>)
 							: ({
-								type: "tool_search_output",
-								execution: "server",
-								status: "completed",
-								tools: [
-									{
-										type: "namespace",
-										name: "workspace",
-										description: "Workspace tools",
-										tools: [
-											{
-												type: "custom",
-												name: "lookup",
-												description: `Use ${text}`,
-												format: { type: "text" },
-											},
-										],
-									},
-								],
-							} satisfies ResponseToolSearchOutputItemParam);
+									type: "tool_search_output",
+									execution: "server",
+									status: "completed",
+									tools: [
+										{
+											type: "namespace",
+											name: "workspace",
+											description: "Workspace tools",
+											tools: [
+												{
+													type: "custom",
+													name: "lookup",
+													description: `Use ${text}`,
+													format: { type: "text" },
+												},
+											],
+										},
+									],
+								} satisfies ResponseToolSearchOutputItemParam);
 					const replacementHistory = buildOpenAiNativeHistory(
 						[{ role: "user", content: stalePrompt, timestamp: 1 }],
 						model,
@@ -2734,10 +2737,10 @@ describe("advisor", () => {
 						input,
 						fail
 							? assistant("", {
-								stopReason: "error",
-								errorMessage: "404 No endpoints available",
-								errorId: AIError.create(AIError.Flag.Transient),
-							})
+									stopReason: "error",
+									errorMessage: "404 No endpoints available",
+									errorId: AIError.create(AIError.Flag.Transient),
+								})
 							: assistant("ok"),
 					);
 					h.agent.state.error = fail ? "404 No endpoints available" : undefined;
@@ -2947,11 +2950,11 @@ describe("advisor", () => {
 						kind === "success"
 							? { onTurnSuccess: blockHook }
 							: {
-								onTurnError: async () => {
-									await blockHook();
-									return false;
+									onTurnError: async () => {
+										await blockHook();
+										return false;
+									},
 								},
-							},
 				});
 				h.runtime.onTurnEnd([user("old session")]);
 				await hookStarted.promise;

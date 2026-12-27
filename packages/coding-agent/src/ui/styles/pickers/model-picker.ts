@@ -90,9 +90,13 @@ function paintInlinePicker(node: UiNode, cx: PaintContext, term: ModelPickerLook
 	const top = rows.length;
 	for (const line of body) rows.push(frame ? frameRow(theme, width, line, term.tone) : padTo(line, width));
 	if (details)
-		for (const line of modelBrowserDetails(theme, view.detail, inner)) rows.push(frameRow(theme, width, line, term.tone));
+		for (const line of modelBrowserDetails(theme, view.detail, inner))
+			rows.push(frameRow(theme, width, line, term.tone));
 	if (full)
-		rows.push(frameRow(theme, width, status, term.tone), frameRow(theme, width, theme.style("dim", term.footer), term.tone));
+		rows.push(
+			frameRow(theme, width, status, term.tone),
+			frameRow(theme, width, theme.style("dim", term.footer), term.tone),
+		);
 	if (frame) rows.push(frameBottom(theme, width, term.tone));
 	return {
 		rows: term.fill ? rows.map(row => composerSurface(theme, row)) : rows,

@@ -36,8 +36,8 @@ function paintQueue(node: UiNode, cx: PaintContext): Block {
 		const shown = label ? truncate(` ${label} `, room) : "";
 		return truncate(
 			border(left + rule) +
-			(title ? theme.style("strong", theme.fg("accent", shown)) : theme.fg("muted", shown)) +
-			border(rule.repeat(room - visibleWidth(shown)) + right),
+				(title ? theme.style("strong", theme.fg("accent", shown)) : theme.fg("muted", shown)) +
+				border(rule.repeat(room - visibleWidth(shown)) + right),
 			width,
 			"",
 		);
@@ -50,7 +50,23 @@ function paintQueue(node: UiNode, cx: PaintContext): Block {
 		for (const message of messages) {
 			if (rows.length > 1) rows.push(edge(box.bottomLeft, box.bottomRight, count));
 			rows.push(edge(box.topLeft, box.topRight, title, true));
-			const lines = sanitizeText(replaceTabs(richTextToSpans(flattenRichText(message).map(part => typeof part !== "string" && (part.type === "image" || part.type === "video") ? formatVisionMarker(part.type, part.ref ?? part.n, part.dims && { width: part.dims.w, height: part.dims.h }) : part)).map(span => span.t).join("")).replace(/\r\n?/g, "\n")).split("\n");
+			const lines = sanitizeText(
+				replaceTabs(
+					richTextToSpans(
+						flattenRichText(message).map(part =>
+							typeof part !== "string" && (part.type === "image" || part.type === "video")
+								? formatVisionMarker(
+										part.type,
+										part.ref ?? part.n,
+										part.dims && { width: part.dims.w, height: part.dims.h },
+									)
+								: part,
+						),
+					)
+						.map(span => span.t)
+						.join(""),
+				).replace(/\r\n?/g, "\n"),
+			).split("\n");
 			let visual = 0;
 			let hidden = 0;
 			let hiddenCells = 0;

@@ -52,7 +52,7 @@ export function interactiveFixture(prefix: string, dimensions?: { columns: numbe
 		mode = new InteractiveMode(
 			session,
 			"test",
-			size ? () => { } : undefined,
+			size ? () => {} : undefined,
 			undefined,
 			undefined,
 			undefined,

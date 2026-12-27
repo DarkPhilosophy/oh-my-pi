@@ -57,10 +57,13 @@ describe("AuthStorage.oauth.identity", () => {
 		const keyB = await storage.keys.get(PROVIDER, sessionB);
 		expect(keyB).not.toBe(keyA);
 
-		for (const [session, access] of [[sessionA, keyA], [sessionB, keyB]] as const) {
-			const row = storage.credentials.list(PROVIDER).find(
-				entry => entry.credential.type === "oauth" && entry.credential.access === access,
-			);
+		for (const [session, access] of [
+			[sessionA, keyA],
+			[sessionB, keyB],
+		] as const) {
+			const row = storage.credentials
+				.list(PROVIDER)
+				.find(entry => entry.credential.type === "oauth" && entry.credential.access === access);
 			expect(row).toBeDefined();
 			expect(storage.oauth.identity(PROVIDER, session)).toEqual({ credentialId: row!.id });
 		}

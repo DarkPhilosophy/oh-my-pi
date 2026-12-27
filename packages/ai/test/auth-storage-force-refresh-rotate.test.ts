@@ -552,12 +552,15 @@ describe("AuthStorage forceRefresh + rotateSessionCredential", () => {
 	test.each([
 		["openai-codex", DAYBREAK_MODEL, CODEX_MODEL_DENIAL],
 		["cursor", "cursor-grok-4.6", new Error(CURSOR_PLAN_DENIAL_MESSAGE)],
-	] as const)("%s entitlement denial rotates even before the advisor has a sticky credential", async (provider, modelId, error) => {
-		const sessionId = "advisor-without-sticky";
-		await seed(["no-entitlement", "entitled"], provider, access => ({ accountId: access }));
-		expect(await auth.limits.rotate(provider, sessionId, { error, modelId })).toEqual({ switched: true });
-		expect(await auth.keys.get(provider, sessionId, { modelId })).toBe("entitled");
-	});
+	] as const)(
+		"%s entitlement denial rotates even before the advisor has a sticky credential",
+		async (provider, modelId, error) => {
+			const sessionId = "advisor-without-sticky";
+			await seed(["no-entitlement", "entitled"], provider, access => ({ accountId: access }));
+			expect(await auth.limits.rotate(provider, sessionId, { error, modelId })).toEqual({ switched: true });
+			expect(await auth.keys.get(provider, sessionId, { modelId })).toBe("entitled");
+		},
+	);
 
 	test("an organization denial replay without a sticky login cannot quarantine another account", async () => {
 		const provider = "anthropic";

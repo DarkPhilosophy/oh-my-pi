@@ -39,11 +39,11 @@ function writeGitFile(repoRoot: string, gitDir: string): void {
 async function expectResolvers(dir: string, relativeRepoRoot: string | null): Promise<void> {
 	const expected = relativeRepoRoot
 		? {
-			cwd: dir,
-			repoRoot: path.join(dir, relativeRepoRoot),
-			relativeRepoRoot,
-			source: "single-direct-child-repo" as const,
-		}
+				cwd: dir,
+				repoRoot: path.join(dir, relativeRepoRoot),
+				relativeRepoRoot,
+				source: "single-direct-child-repo" as const,
+			}
 		: null;
 	expect(resolveActiveRepoContextSync(dir)).toEqual(expected);
 	expect(await resolveActiveRepoContext(dir)).toEqual(expected);

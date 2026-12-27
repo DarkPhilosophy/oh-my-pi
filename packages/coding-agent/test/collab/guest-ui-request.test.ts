@@ -304,7 +304,7 @@ describe("collab proto handshake (#4049: ui-request frames require COLLAB_PROTO 
 			}
 		};
 		const guest = new CollabGuestLink(guestContext());
-		defer(() => guest.leave("test cleanup").catch(() => { }));
+		defer(() => guest.leave("test cleanup").catch(() => {}));
 		await expect(guest.join(room.link)).rejects.toThrow(/protocol mismatch/);
 	});
 });
@@ -399,7 +399,7 @@ function askContext(): InteractiveModeContext {
 		editorAreaDialogOpen: ui.editorAreaDialogOpen,
 		interceptInput: ui.interceptInput,
 		holdBlockedStatus: ui.holdBlockedStatus,
-		closeLinkBrowser: () => { },
+		closeLinkBrowser: () => {},
 	});
 }
 

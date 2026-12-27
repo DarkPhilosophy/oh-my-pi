@@ -51,7 +51,7 @@ async function openHub() {
 		displayName: AGENT_ID,
 		kind: "sub",
 		parentId: "Main",
-		session: { subscribe: () => () => { } } as unknown as AgentSession,
+		session: { subscribe: () => () => {} } as unknown as AgentSession,
 		sessionFile: null,
 		status: "parked",
 	});
@@ -63,8 +63,8 @@ async function openHub() {
 	const loaded = Promise.withResolvers<void>();
 	const remote: AgentHubRemote = {
 		chat: (id, text) => void acted.chats.push([id, text]),
-		kill: () => { },
-		revive: () => { },
+		kill: () => {},
+		revive: () => {},
 		readTranscript: async (_id, fromByte) => {
 			queueMicrotask(loaded.resolve);
 			return fromByte === 0
@@ -81,7 +81,7 @@ async function openHub() {
 		keybindings: { keysFor: (id: string) => KEYS[id] ?? [] },
 		shell,
 		collabGuest: { agentRegistry: agents, hubRemote: remote },
-		focusAgentSession: async () => { },
+		focusAgentSession: async () => {},
 		session: {},
 		sessionManager: { getCwd: () => TEST_CWD, getSessionId: () => "test-session", getSessionFile: () => null },
 	} as unknown as InteractiveModeContext;

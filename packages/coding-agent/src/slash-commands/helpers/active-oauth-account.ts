@@ -133,9 +133,10 @@ function matchesActiveAccount(
 	}
 	const codex = report.provider === "openai-codex";
 	// Older Codex identities stored the workspace ID in accountId.
-	const account = codex && !identity.orgId && usageReportMetadataValue(report, "orgId")
-		? { ...identity, orgId: identity.accountId }
-		: identity;
+	const account =
+		codex && !identity.orgId && usageReportMetadataValue(report, "orgId")
+			? { ...identity, orgId: identity.accountId }
+			: identity;
 	return matchesUsageAccount(report, account, { limit, allowOrgOnly: true, allowOrgName: !codex });
 }
 

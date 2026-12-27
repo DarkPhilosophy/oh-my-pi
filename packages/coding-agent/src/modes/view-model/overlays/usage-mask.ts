@@ -160,9 +160,9 @@ export function createUsageTextMasker(
 	const values = [...identities].filter(Boolean).sort((a, b) => b.length - a.length);
 	const expression = values.length
 		? new RegExp(
-			`(?<![\\p{L}\\p{N}_@.-])(?:${values.map(value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?![\\p{L}\\p{N}_@.-])`,
-			"gu",
-		)
+				`(?<![\\p{L}\\p{N}_@.-])(?:${values.map(value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?![\\p{L}\\p{N}_@.-])`,
+				"gu",
+			)
 		: undefined;
 	const maskIdentity = (identity: string): string => {
 		const organizations = organizationAliases.get(normalizeUsageAccountLabel(identity).replace(/\s+/g, " ").trim());

@@ -143,7 +143,7 @@ describe("InteractiveMode deferred command preview", () => {
 	it("opens the usage dashboard overlay without touching the transcript, even mid-stream (#6767)", async () => {
 		const reports: UsageReport[] = [{ provider: "openai-codex", fetchedAt: 0, limits: [] }];
 		const streamedReply = h.mode.present(panel("agent is streaming"), { live: true });
-		const showDashboard = vi.spyOn(h.mode, "showUsageDashboard").mockImplementation(() => { });
+		const showDashboard = vi.spyOn(h.mode, "showUsageDashboard").mockImplementation(() => {});
 
 		await h.mode.handleUsageCommand(reports);
 		expect(showDashboard).toHaveBeenCalledWith(reports, undefined);

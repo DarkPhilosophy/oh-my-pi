@@ -23,7 +23,12 @@ import imageGenDescription from "../prompts/tools/image-gen.md" with { type: "te
 import { journalCompletion } from "../session/model-usage-journal";
 import { resolveConfiguredModelTarget } from "../session/role-models";
 import { saveImagesToTemp } from "../utils/image-temp";
-import { AUTO_IMAGE_PROVIDER_ORDER, IMAGE_PROVIDER_ALIASES, type ImageProvider, isImageProviderId } from "./image-providers";
+import {
+	AUTO_IMAGE_PROVIDER_ORDER,
+	IMAGE_PROVIDER_ALIASES,
+	type ImageProvider,
+	isImageProviderId,
+} from "./image-providers";
 import { resolveReadPath, specialFileKind } from "./path-utils";
 import { ToolError } from "./tool-errors";
 
@@ -160,9 +165,9 @@ function resolveHostedImageCarrier(
 function defaultImageCandidates(chain: RoleChainCandidate[], sessionModel: Model | undefined, pool: Model[]): Model[] {
 	const sessionCandidates = sessionModel
 		? [
-			resolveConfiguredModelTarget(sessionModel.imageModel, sessionModel, pool),
-			sessionModel.hostedImage ? sessionModel : undefined,
-		]
+				resolveConfiguredModelTarget(sessionModel.imageModel, sessionModel, pool),
+				sessionModel.hostedImage ? sessionModel : undefined,
+			]
 		: [];
 	const ordered = [
 		...chain.filter(candidate => candidate.explicit).map(candidate => candidate.model),
@@ -184,11 +189,7 @@ function uniqueImageCandidates(ordered: readonly (Model | undefined)[]): Model[]
 }
 
 /** Compatibility preferences order catalog backends without invoking a second transport. */
-function preferredImageCandidates(
-	candidates: Model[],
-	pool: Model[],
-	requested: string | undefined,
-): Model[] {
+function preferredImageCandidates(candidates: Model[], pool: Model[], requested: string | undefined): Model[] {
 	const preferred = isImageProviderId(requested)
 		? [requested, ...configuredImageProviderOrder]
 		: configuredImageProviderOrder;

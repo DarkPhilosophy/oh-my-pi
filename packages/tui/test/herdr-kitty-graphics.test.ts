@@ -36,7 +36,8 @@ async function withDaemon<T>(
 			expect(request.method).toBe("ping");
 			ping.resolve();
 			void Promise.resolve(capabilities).then(capabilities => {
-				if (!socket.destroyed) socket.end(JSON.stringify({ id: request.id, result: { type: "pong", capabilities } }) + "\n");
+				if (!socket.destroyed)
+					socket.end(JSON.stringify({ id: request.id, result: { type: "pong", capabilities } }) + "\n");
 			});
 		});
 	});
@@ -114,9 +115,7 @@ describe("Herdr Kitty forwarding discovery", () => {
 	});
 
 	it("fails closed when the socket is unavailable", async () => {
-		expect(await kittyAvailable({ ...PANE, HERDR_SOCKET_PATH: path.join("/nonexistent", "api.sock") })).toBe(
-			false,
-		);
+		expect(await kittyAvailable({ ...PANE, HERDR_SOCKET_PATH: path.join("/nonexistent", "api.sock") })).toBe(false);
 	});
 });
 
@@ -132,8 +131,18 @@ describe("Herdr native relay discovery", () => {
 	);
 
 	it.each([
-		...["TMUX", "STY", "ZELLIJ", "CMUX_WORKSPACE_ID", "CMUX_SURFACE_ID", "CMUX_REMOTE_TRANSPORT",
-			"CMUX_SOCKET_PATH", "WMUX", "WMUX_SURFACE_ID", "HERDR_PLUGIN_ID"].map(key => ({ [key]: "" })),
+		...[
+			"TMUX",
+			"STY",
+			"ZELLIJ",
+			"CMUX_WORKSPACE_ID",
+			"CMUX_SURFACE_ID",
+			"CMUX_REMOTE_TRANSPORT",
+			"CMUX_SOCKET_PATH",
+			"WMUX",
+			"WMUX_SURFACE_ID",
+			"HERDR_PLUGIN_ID",
+		].map(key => ({ [key]: "" })),
 		{ TERM: "tmux-256color" },
 		{ TERM: "SCREEN-256color" },
 		{ HERDR_NATIVE_TRANSPORT: "0" },
@@ -148,7 +157,14 @@ describe("Herdr native relay discovery", () => {
 	});
 
 	it("fails closed when the socket is missing or the daemon never answers", async () => {
-		expect((await discoverHerdrCapabilities({ ...PANE, HERDR_SOCKET_PATH: path.join("/nonexistent", "api.sock") }, NATIVE_ONLY)).native).toBe(false);
+		expect(
+			(
+				await discoverHerdrCapabilities(
+					{ ...PANE, HERDR_SOCKET_PATH: path.join("/nonexistent", "api.sock") },
+					NATIVE_ONLY,
+				)
+			).native,
+		).toBe(false);
 		const response = Promise.withResolvers<unknown>();
 		await withDaemon(response.promise, async (env, requests, ping, closed) => {
 			const waiting = discoverHerdrCapabilities(env, NATIVE_ONLY);

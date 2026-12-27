@@ -223,22 +223,22 @@ it.each([true, false])("delivers only surviving terminal advice (all dropped: %s
 		handler: async () =>
 			++advisorCalls === 1
 				? {
-					content: [
-						{
-							type: "toolCall",
-							id: "nit-a",
-							name: "advise",
-							arguments: { note: "Completed check A", severity: "nit" },
-						},
-						{
-							type: "toolCall",
-							id: "nit-b",
-							name: "advise",
-							arguments: { note: "Completed check B", severity: "nit" },
-						},
-					],
-					stopReason: "toolUse",
-				}
+						content: [
+							{
+								type: "toolCall",
+								id: "nit-a",
+								name: "advise",
+								arguments: { note: "Completed check A", severity: "nit" },
+							},
+							{
+								type: "toolCall",
+								id: "nit-b",
+								name: "advise",
+								arguments: { note: "Completed check B", severity: "nit" },
+							},
+						],
+						stopReason: "toolUse",
+					}
 				: { content: ["Review complete"] },
 	});
 	const judge = vi.fn(async () => ({
@@ -278,7 +278,10 @@ it.each([true, false])("delivers only surviving terminal advice (all dropped: %s
 	if (!allDropped) {
 		const card = cards[0];
 		if (card?.role !== "custom") throw new Error("Expected surviving advisor message");
-		const content = typeof card.content === "string" ? card.content : card.content.map(block => block.type === "text" ? block.text : "").join("\n");
+		const content =
+			typeof card.content === "string"
+				? card.content
+				: card.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
 		expect(content).toContain("<advisory");
 		expect(content).toContain("Completed check B");
 		expect(content).not.toContain("Completed check A");

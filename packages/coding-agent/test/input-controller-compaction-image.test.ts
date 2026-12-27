@@ -49,11 +49,11 @@ function makeCtx(
 		fileSlashCommands: new Set<string>(),
 		locallySubmittedUserSignatures: new Set<string>(),
 		isKnownSlashCommand: (text: string) => text.startsWith("/"),
-		recordLocalSubmission: () => () => { },
+		recordLocalSubmission: () => () => {},
 		withLocalSubmission: async <T>(_text: string, run: () => Promise<T>) => run(),
-		updatePendingMessagesDisplay: () => { },
-		showError: () => { },
-		showStatus: () => { },
+		updatePendingMessagesDisplay: () => {},
+		showError: () => {},
+		showStatus: () => {},
 	} as unknown as InteractiveModeContext;
 	const restore = () => new InputController(ctx).restoreQueuedMessagesToEditor();
 	return { ctx, session, composer, restore };

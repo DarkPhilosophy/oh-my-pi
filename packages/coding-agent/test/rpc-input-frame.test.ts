@@ -58,9 +58,9 @@ function makeDeps(
 		},
 		errorResponse: (id, command, message) => failed(id ?? "", command, message) as RpcResponse,
 		pendingExtensionRequests: pendingExtensionRequests ?? new Map<string, PendingExtensionRequest>(),
-		onHostToolResult: () => { },
-		onHostToolUpdate: () => { },
-		onHostUriResult: () => { },
+		onHostToolResult: () => {},
+		onHostToolUpdate: () => {},
+		onHostUriResult: () => {},
 	};
 	const ids = () => outputs.map(frame => (frame as RpcResponse).id);
 	return { deps, outputs, started, ids, dispatcher: new RpcInputDispatcher({ deps }) };
@@ -352,7 +352,7 @@ describe("RpcInputDispatcher", () => {
 				prompt: async command => {
 					const admitted = Promise.withResolvers<void>();
 					const message = command.type === "prompt" ? command.message : "";
-					const settled = session.prompt(message, { onPromptAdmitted: admitted.resolve }).catch(() => { });
+					const settled = session.prompt(message, { onPromptAdmitted: admitted.resolve }).catch(() => {});
 					await Promise.race([admitted.promise, settled]);
 				},
 				abort: () => session.abort({ reason: "user-interrupt" }),

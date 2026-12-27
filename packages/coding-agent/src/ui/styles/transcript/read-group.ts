@@ -73,30 +73,30 @@ function previewRows(cx: PaintContext, preview: ReadTermPreview, width: number, 
 	budget = preview.budget ?? budget;
 	return preview.markdown
 		? markdownCellRows(
-			cx,
-			{
-				rendered: preview.text.trim() ? renderMarkdown(preview.text, frameInner(width), { theme }) : [],
-				title: head,
-				status,
-				expanded: preview.expanded,
-				contentMaxLines: budget,
-			},
-			width,
-		)
+				cx,
+				{
+					rendered: preview.text.trim() ? renderMarkdown(preview.text, frameInner(width), { theme }) : [],
+					title: head,
+					status,
+					expanded: preview.expanded,
+					contentMaxLines: budget,
+				},
+				width,
+			)
 		: codeCellRows(
-			cx,
-			{
-				code: preview.text,
-				language: languageFromPath(preview.path),
-				title: head,
-				status,
-				expanded: preview.expanded,
-				...(preview.expanded ? {} : { codeMaxLines: budget }),
-				...(preview.startLine !== undefined ? { codeStartLine: preview.startLine } : {}),
-				...(preview.lineNumbers ? { codeLineNumbers: preview.lineNumbers } : {}),
-			},
-			width,
-		);
+				cx,
+				{
+					code: preview.text,
+					language: languageFromPath(preview.path),
+					title: head,
+					status,
+					expanded: preview.expanded,
+					...(preview.expanded ? {} : { codeMaxLines: budget }),
+					...(preview.startLine !== undefined ? { codeStartLine: preview.startLine } : {}),
+					...(preview.lineNumbers ? { codeLineNumbers: preview.lineNumbers } : {}),
+				},
+				width,
+			);
 }
 
 function paintReadGroup(node: UiNode, cx: PaintContext): Block {
@@ -146,7 +146,10 @@ function paintReadGroup(node: UiNode, cx: PaintContext): Block {
 	}
 	const usageIndent = " ".repeat(terminalPaddingX(3));
 	for (const usage of term.previewUsage ?? []) {
-		summary.push("", ...wrap(theme.fg("dim", usage), Math.max(1, width - 2 * usageIndent.length)).map(row => usageIndent + row));
+		summary.push(
+			"",
+			...wrap(theme.fg("dim", usage), Math.max(1, width - 2 * usageIndent.length)).map(row => usageIndent + row),
+		);
 	}
 	// With no stable head already in history, an allocated view keeps the group header and
 	// recent summary rows rather than replacing an oversized group with a generic tool label.
@@ -171,11 +174,11 @@ function paintReadGroup(node: UiNode, cx: PaintContext): Block {
 		...(stable > 0 ? { stable } : {}),
 		...(term.publish && publishable.length > 0
 			? {
-				onPublish: (count: number) => {
-					const written = publishable.filter(item => item.start < count).map(item => item.preview);
-					if (written.length > 0) term.publish?.(written, budget);
-				},
-			}
+					onPublish: (count: number) => {
+						const written = publishable.filter(item => item.start < count).map(item => item.preview);
+						if (written.length > 0) term.publish?.(written, budget);
+					},
+				}
 			: {}),
 	};
 }

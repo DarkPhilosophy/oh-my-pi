@@ -171,8 +171,10 @@ describe("Markdown copy link", () => {
 		const suffix = "> 10. A list\n>     ```txt\n>     \tlater\n>     ```\n\nFinishing";
 		expect(copied(render(prefix, 60, true))).toEqual(["first"]);
 		expect(copied(render(prefix + suffix, 60, true))).toEqual(["first", "\tlater"]);
-		expect(copied(render(`${prefix.replaceAll("\x1b\\", "\x07")}${suffix.replace("\t", "   ")}`, 60, true)))
-			.toEqual(["first", "   later"]);
+		expect(copied(render(`${prefix.replaceAll("\x1b\\", "\x07")}${suffix.replace("\t", "   ")}`, 60, true))).toEqual([
+			"first",
+			"   later",
+		]);
 	});
 
 	it("emits clickable copy targets only on platforms with an installed handler path", () => {

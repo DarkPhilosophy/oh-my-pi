@@ -35,9 +35,9 @@ test("the shell presentation carries the run's output verbatim", () => {
 				at.kind === "shell"
 					? at
 					: at
-						.children()
-						.map(find)
-						.find(found => found !== undefined);
+							.children()
+							.map(find)
+							.find(found => found !== undefined);
 			const shell = find(tree);
 			if (!shell) throw new Error("the bash card must hold a shell node");
 			expect((shell.props() as { presentation?: { output?: string } }).presentation?.output).toBe("alpha\nbeta\n");
@@ -91,17 +91,23 @@ test("keeps a closed Bash command's frame unchanged while the output grows, stre
 			expect(updated.slice(0, commandStage.length)).toEqual(commandStage);
 
 			call.updateResult(
-				{ content: [{ type: "text", text: output }], details: { timedOut: true, timeoutSeconds: 90 }, isError: true },
+				{
+					content: [{ type: "text", text: output }],
+					details: { timedOut: true, timeoutSeconds: 90 },
+					isError: true,
+				},
 				false,
 			);
 			const final = draw();
 			expect(final.slice(0, commandStage.length)).toEqual(commandStage);
 			expect(Bun.stripANSI(final[commandStage.length]!)).toMatch(/Output.*timed out/);
 			expect(Bun.stripANSI(final.at(-1)!)).toMatch(/1m30s.*\[copy output\]/);
-			expect(final.flatMap(row => {
-				const target = hyperlinkTarget(row);
-				return target?.startsWith("omp-copy:") ? [resolveCopyBlock(target)] : [];
-			})).toEqual([command, output]);
+			expect(
+				final.flatMap(row => {
+					const target = hyperlinkTarget(row);
+					return target?.startsWith("omp-copy:") ? [resolveCopyBlock(target)] : [];
+				}),
+			).toEqual([command, output]);
 			const cells = cellGrid(final);
 			expect(cells[0]![0]!.bg).toBeTruthy();
 			const edgeColor = (color: "accent" | "warning") => cellGrid([theme.fg(color, "x")])[0]![0]!.fg;
@@ -119,10 +125,16 @@ test("keeps a closed Bash command's frame unchanged while the output grows, stre
 
 test("animates the Bash Output divider only while execution can still produce output", () => {
 	const call = new ToolCall({
-		id: "quiet-shell", name: "bash", args: { command: "echo ready" }, presenter: bashPresenter, shellVisualization: false,
+		id: "quiet-shell",
+		name: "bash",
+		args: { command: "echo ready" },
+		presenter: bashPresenter,
+		shellVisualization: false,
 	});
 	const term = createTestTerminal(() => ({ main: ToolBlock({ call }) }), {
-		columns: 75, rows: 24, spinnerInterval: () => 80,
+		columns: 75,
+		rows: 24,
+		spinnerInterval: () => 80,
 	});
 	const separator = () => term.screen().find(row => row.startsWith("├") && row.includes("Output"));
 	try {
@@ -152,7 +164,11 @@ test("animates the Bash Output divider only while execution can still produce ou
 
 test("keeps the Bash junction under the source rail when a long state needs its own row", () => {
 	const call = new ToolCall({
-		id: "narrow-detached", name: "bash", args: { command: "echo narrow-command" }, presenter: bashPresenter, shellVisualization: false,
+		id: "narrow-detached",
+		name: "bash",
+		args: { command: "echo narrow-command" },
+		presenter: bashPresenter,
+		shellVisualization: false,
 	});
 	call.setExecutionStarted();
 	call.updateResult({ content: [], details: { async: { state: "running", jobId: "bg_narrow" } } }, false);
@@ -172,7 +188,11 @@ test("keeps the Bash junction under the source rail when a long state needs its 
 
 test("keeps the collapsed output elision to one row even in a narrow Bash frame", () => {
 	const call = new ToolCall({
-		id: "narrow-shell", name: "bash", args: { command: "echo preview" }, presenter: bashPresenter, shellVisualization: false,
+		id: "narrow-shell",
+		name: "bash",
+		args: { command: "echo preview" },
+		presenter: bashPresenter,
+		shellVisualization: false,
 	});
 	call.setExecutionStarted();
 	const output = Array.from({ length: 41 }, (_, i) => `TINY_OUTPUT_${i};`).join("\n");
@@ -217,7 +237,9 @@ test("keeps a squeezed Bash command live for late trace replacement, then publis
 		expect(term.screen().some(row => row.startsWith("├") && row.includes("Running"))).toBe(true);
 		call.updateResult({ content: [{ type: "text", text: "BASH_FINAL_FRAME" }], details }, false);
 		shell.transcript.settle(block);
-		const later = shell.transcript.append(() => jsx("text", { text: Array(34).fill("Following shell history").join("\n") }));
+		const later = shell.transcript.append(() =>
+			jsx("text", { text: Array(34).fill("Following shell history").join("\n") }),
+		);
 		shell.transcript.settle(later);
 		await term.waitFor(() => term.scrollback().some(row => row.includes("BASH_FINAL_FRAME")));
 		const all = term.text().split("\n");

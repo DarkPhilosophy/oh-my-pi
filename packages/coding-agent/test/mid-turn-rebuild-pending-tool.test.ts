@@ -370,15 +370,7 @@ describe("InteractiveMode rebuild renders each tool call once", () => {
 			modelRegistry,
 		});
 		terminal = createModeTerminal();
-		mode = new InteractiveMode(
-			session,
-			"test",
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-			terminal.frame,
-		);
+		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, terminal.frame);
 	});
 
 	afterEach(async () => {
@@ -487,9 +479,14 @@ describe("InteractiveMode rebuild renders each tool call once", () => {
 		manager.appendMessage({ role: "user", content: "AFTER_READ_BATCH\n" + "tail ".repeat(5_000), timestamp: 4 });
 		await mode.handleShakeCommand("elide");
 		expect(
-			manager.getBranch().some(entry =>
-				entry.type === "message" && entry.message.role === "toolResult" && entry.message.prunedAt !== undefined,
-			),
+			manager
+				.getBranch()
+				.some(
+					entry =>
+						entry.type === "message" &&
+						entry.message.role === "toolResult" &&
+						entry.message.prunedAt !== undefined,
+				),
 		).toBe(true);
 		mode.shell.host!.renderNow();
 		await terminal.settle();

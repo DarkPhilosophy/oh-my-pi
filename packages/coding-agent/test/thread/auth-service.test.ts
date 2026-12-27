@@ -123,7 +123,10 @@ describe("auth thread service", () => {
 				],
 			})),
 		);
-		expect(await probe.reserveThenReject(PROVIDER, route, new Set([a]))).toEqual({ selected: b, afterRejection: undefined });
+		expect(await probe.reserveThenReject(PROVIDER, route, new Set([a]))).toEqual({
+			selected: b,
+			afterRejection: undefined,
+		});
 		expect((await storage.oauth.reserveCredential(PROVIDER, route))?.credentialId).toBe(a);
 	});
 

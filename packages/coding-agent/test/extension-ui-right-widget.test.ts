@@ -12,7 +12,8 @@ function makeCtx() {
 	const layouts: WidgetLayoutEvent[] = [];
 	let provider: RightInfoProvider | undefined;
 	let layout: ((result: PanelLayoutResult) => void) | undefined;
-	const paint: Parameters<RightInfoProvider>[1] = (node, width) => renderBlock(node, width, { theme: PLAIN_THEME }).rows;
+	const paint: Parameters<RightInfoProvider>[1] = (node, width) =>
+		renderBlock(node, width, { theme: PLAIN_THEME }).rows;
 	const snapshot = (width = 80): string[][] | undefined =>
 		provider?.(width, paint).map(block => [...("lines" in block ? block.lines : block)]);
 	const ctx = createInteractiveModeContext({
@@ -32,7 +33,16 @@ function makeCtx() {
 	});
 	const frame = (width = 80) => {
 		const rows = Array<string>(15).fill("chat");
-		compositeRightPanelsInRange(rows, provider?.(width, paint) ?? [], width, 0, rows.length, undefined, undefined, layout);
+		compositeRightPanelsInRange(
+			rows,
+			provider?.(width, paint) ?? [],
+			width,
+			0,
+			rows.length,
+			undefined,
+			undefined,
+			layout,
+		);
 	};
 	return { ctx, rightInfo, currentRightInfo: snapshot, frame, layouts };
 }
@@ -170,7 +180,7 @@ describe("ExtensionUiController rightEditor widgets", () => {
 		// or compositeRightPanels would drop it as "too narrow".
 		const factory = (() => ({
 			render: (width: number) => [`hi${" ".repeat(Math.max(0, width - 2))}`],
-			dispose() { },
+			dispose() {},
 		})) satisfies ExtensionUiFactory;
 		c.setHookWidget("comp", factory, { placement: "rightEditor" });
 
@@ -183,7 +193,7 @@ describe("ExtensionUiController rightEditor widgets", () => {
 
 		const factory = (() => ({
 			render: (width: number) => [`\x1b[31mhi${" ".repeat(Math.max(0, width - 2))}\x1b[0m`],
-			dispose() { },
+			dispose() {},
 		})) satisfies ExtensionUiFactory;
 		c.setHookWidget("styled", factory, { placement: "rightEditor" });
 
@@ -298,7 +308,7 @@ describe("ExtensionUiController rightEditor widgets", () => {
 				receivedWidth = width;
 				return [`w${width}${" ".repeat(Math.max(0, width - String(width).length - 1))}`];
 			},
-			dispose() { },
+			dispose() {},
 		})) satisfies ExtensionUiFactory;
 
 		c.setHookWidget("sized", factory, { placement: "rightEditor" });
@@ -307,26 +317,32 @@ describe("ExtensionUiController rightEditor widgets", () => {
 		expect(receivedWidth).toBe(panelWidth);
 	});
 
-	it.each(["remove", "empty-blocks", "inline"] as const)("re-emits a visible widget layout after %s", async transition => {
-		const { ctx, frame, layouts } = makeCtx();
-		const controller = new ExtensionUiController(ctx);
-		const options = { placement: "rightEditor" } as const;
-		const content = [{ id: "primary", lines: ["One row"] }];
-		controller.setHookWidget("w", content, options);
-		frame();
-		await Promise.resolve();
-		expect(layouts).toEqual([expect.objectContaining({ key: "w", visible: true, visibleRows: 1 })]);
-		frame();
-		await Promise.resolve();
-		expect(layouts).toHaveLength(1);
+	it.each(["remove", "empty-blocks", "inline"] as const)(
+		"re-emits a visible widget layout after %s",
+		async transition => {
+			const { ctx, frame, layouts } = makeCtx();
+			const controller = new ExtensionUiController(ctx);
+			const options = { placement: "rightEditor" } as const;
+			const content = [{ id: "primary", lines: ["One row"] }];
+			controller.setHookWidget("w", content, options);
+			frame();
+			await Promise.resolve();
+			expect(layouts).toEqual([expect.objectContaining({ key: "w", visible: true, visibleRows: 1 })]);
+			frame();
+			await Promise.resolve();
+			expect(layouts).toHaveLength(1);
 
-		if (transition === "remove") controller.setHookWidget("w", undefined, options);
-		else if (transition === "empty-blocks") controller.setHookWidget("w", [{ id: "primary", lines: [] }], options);
-		else controller.setHookWidget("w", content, { placement: "aboveEditor" });
-		frame();
-		controller.setHookWidget("w", content, options);
-		frame();
-		await Promise.resolve();
-		expect(layouts.map(event => [event.key, event.visible, event.visibleRows])).toEqual([["w", true, 1], ["w", true, 1]]);
-	});
+			if (transition === "remove") controller.setHookWidget("w", undefined, options);
+			else if (transition === "empty-blocks") controller.setHookWidget("w", [{ id: "primary", lines: [] }], options);
+			else controller.setHookWidget("w", content, { placement: "aboveEditor" });
+			frame();
+			controller.setHookWidget("w", content, options);
+			frame();
+			await Promise.resolve();
+			expect(layouts.map(event => [event.key, event.visible, event.visibleRows])).toEqual([
+				["w", true, 1],
+				["w", true, 1],
+			]);
+		},
+	);
 });

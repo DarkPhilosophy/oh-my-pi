@@ -27,7 +27,10 @@ it.each(["write", "edit", "read"] as const)(
 				let diff = "";
 				for (let count = 5; count <= 40; count += 5) {
 					content = Array.from({ length: count }, (_, row) => `CARD_${index}_ROW_${row + 1}`).join("\n");
-					diff = content.split("\n").map((row, i) => `+${i + 1}|${row}`).join("\n");
+					diff = content
+						.split("\n")
+						.map((row, i) => `+${i + 1}|${row}`)
+						.join("\n");
 					if (kind === "write") call.updateArgs({ path, content });
 					else if (kind === "edit")
 						call.updateStreamPreview({

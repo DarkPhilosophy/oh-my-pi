@@ -345,7 +345,9 @@ describe("EventController async update finalization", () => {
 		});
 
 		it("keeps the mounted Bash command and output through parked updates and the final native frame", async () => {
-			const ctx = createInteractiveModeContext({ settings: Settings.isolated({ "display.smoothStreaming": false }) });
+			const ctx = createInteractiveModeContext({
+				settings: Settings.isolated({ "display.smoothStreaming": false }),
+			});
 			const controller = new EventController(ctx);
 			await using peer = await nativeShell(ctx.shell);
 			await feed(controller, toolStart("tc-bash", "bash", { command: "hyperfine bench" }));
@@ -370,9 +372,12 @@ describe("EventController async update finalization", () => {
 			render();
 			expect(peer.get(output.id).p.text).toBe(final);
 			expect(isSettled(component.block.node)).toBe(true);
-			expect(peer.frames.slice(initial).flatMap(frame => frame.ops).filter(op =>
-				(op[0] === "add" || op[0] === "del") && mounts.has(op[1]),
-			)).toEqual([]);
+			expect(
+				peer.frames
+					.slice(initial)
+					.flatMap(frame => frame.ops)
+					.filter(op => (op[0] === "add" || op[0] === "del") && mounts.has(op[1])),
+			).toEqual([]);
 		});
 
 		it("seals a backgrounded Bash card as cancelled when its job is killed, keeping its output", async () => {

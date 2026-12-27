@@ -36,7 +36,7 @@ function createMoveContext(sourceDir: string, settingsFlush?: () => Promise<void
 				state.cwd = cwd;
 				state.movedTo = cwd;
 			}),
-			abort: vi.fn(async () => { }),
+			abort: vi.fn(async () => {}),
 			withQueueDrainPaused: vi.fn(async (teardown: () => Promise<void>) => {
 				await teardown();
 			}),
@@ -45,12 +45,12 @@ function createMoveContext(sourceDir: string, settingsFlush?: () => Promise<void
 		sessionManager: {
 			getCwd: () => state.cwd,
 			getSessionId: () => "session-1",
-			dropSession: vi.fn(async () => { }),
+			dropSession: vi.fn(async () => {}),
 			captureState,
 			restoreState,
 			rollbackMove,
 		},
-		settings: { flush: vi.fn(settingsFlush ?? (async () => { })) },
+		settings: { flush: vi.fn(settingsFlush ?? (async () => {})) },
 		showHookCustom: vi.fn(),
 		showHookConfirm: vi.fn(),
 		showError: vi.fn(),
@@ -61,7 +61,7 @@ function createMoveContext(sourceDir: string, settingsFlush?: () => Promise<void
 		}),
 		withBtwSessionMove,
 		updateEditorBorderColor: vi.fn(),
-		reloadTodos: vi.fn(async () => { }),
+		reloadTodos: vi.fn(async () => {}),
 		/** The working row's holder (`/wt` shows one while it creates the worktree). */
 		working: undefined as WorkingKind | undefined,
 		showWorking: vi.fn((kind: WorkingKind) => {
@@ -73,7 +73,7 @@ function createMoveContext(sourceDir: string, settingsFlush?: () => Promise<void
 			return true;
 		}),
 		present: vi.fn(),
-		shutdown: vi.fn(async () => { }),
+		shutdown: vi.fn(async () => {}),
 	} as unknown as MoveCtx;
 	/** Nothing moved: cwd, session file and completed BTW answers untouched. */
 	const expectUnmoved = () => {
@@ -381,8 +381,8 @@ describe("CommandController /move", () => {
 					sourceDir,
 					flushFails
 						? async () => {
-							throw new Error("disk full");
-						}
+								throw new Error("disk full");
+							}
 						: undefined,
 				);
 				ctx.showHookConfirm = vi.fn(async () => true);

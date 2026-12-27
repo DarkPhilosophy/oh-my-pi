@@ -69,7 +69,7 @@ describe("InteractiveMode LSP startup events", () => {
 				fileTypes: [".rs"],
 			},
 		];
-		mode = new InteractiveMode(session, "test", () => { }, lspServers, undefined, eventBus, term.frame);
+		mode = new InteractiveMode(session, "test", () => {}, lspServers, undefined, eventBus, term.frame);
 	});
 
 	afterEach(async () => {
@@ -138,7 +138,7 @@ describe("InteractiveMode LSP startup events", () => {
 		expect(rendered).not.toContain("direct mode");
 	});
 
-	async function startHosted(onDetach: (reason: string) => void = () => { }): Promise<string[]> {
+	async function startHosted(onDetach: (reason: string) => void = () => {}): Promise<string[]> {
 		mode.stop();
 		await mode.shell.stop();
 		const terminal = new HostedTerminal({
@@ -157,7 +157,7 @@ describe("InteractiveMode LSP startup events", () => {
 			if (data.includes("\x1b[6n")) replies += "\x1b[1;1R";
 			if (replies) queueMicrotask(() => terminal.input(replies));
 		});
-		mode = new InteractiveMode(session, "test", () => { }, lspServers, undefined, eventBus, { terminal, onDetach });
+		mode = new InteractiveMode(session, "test", () => {}, lspServers, undefined, eventBus, { terminal, onDetach });
 		await mode.init({ suppressWelcomeIntro: true });
 		return output;
 	}
@@ -207,7 +207,7 @@ describe("InteractiveMode LSP startup events", () => {
 	it("does not render LSP startup warnings when startup.quiet is enabled", async () => {
 		await mode.init({ suppressWelcomeIntro: true });
 		cfgStartupQuiet.set(session.settings, true);
-		const showWarningSpy = vi.spyOn(mode, "showWarning").mockImplementation(() => { });
+		const showWarningSpy = vi.spyOn(mode, "showWarning").mockImplementation(() => {});
 		eventBus.emit(LSP_STARTUP_EVENT_CHANNEL, {
 			type: "failed",
 			error: "rust-analyzer timed out",
@@ -218,7 +218,7 @@ describe("InteractiveMode LSP startup events", () => {
 	it("surfaces a sanitized warning when session persistence fails", async () => {
 		await mode.init();
 		await session.sessionManager.ensureOnDisk();
-		const showWarning = vi.spyOn(mode, "showWarning").mockImplementation(() => { });
+		const showWarning = vi.spyOn(mode, "showWarning").mockImplementation(() => {});
 		const writeFailure = vi.spyOn(fs, "writeSync").mockImplementation(() => {
 			throw Object.assign(new Error("ENOSPC:\tdisk full\n\u001b[31mretry later\u001b[0m"), { code: "ENOSPC" });
 		});

@@ -38,7 +38,9 @@ function render(
 	active?: Parameters<typeof renderUsageReports>[4],
 	models?: readonly string[],
 ): string {
-	return stripVTControlCharacters(renderUsageReports(reports, theme, NOW, width, active, { usageModelSelectors: models }));
+	return stripVTControlCharacters(
+		renderUsageReports(reports, theme, NOW, width, active, { usageModelSelectors: models }),
+	);
 }
 
 describe("renderUsageReports (#3268 TUI aggregate)", () => {

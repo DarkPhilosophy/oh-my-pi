@@ -349,7 +349,10 @@ function persistConsent(
  * 3. registered UI handler (single-flight)
  * 4. default `false` (no handler / non-interactive)
  */
-export async function resolveAutoQaConsent(settings: Settings | undefined, grievance: AutoQaGrievance): Promise<boolean> {
+export async function resolveAutoQaConsent(
+	settings: Settings | undefined,
+	grievance: AutoQaGrievance,
+): Promise<boolean> {
 	const binding = peekProjectDirContextValue(consentBinding);
 	const ownerPersisted = readPersistedConsent(binding?.persistentSettings);
 	if (ownerPersisted !== null) return ownerPersisted;

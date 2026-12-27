@@ -62,7 +62,7 @@ describe("inline click-to-focus geometry", () => {
 		term = createModeTerminal({ columns: 120, rows: 32 });
 		eventBus = new EventBus();
 		native.set(false);
-		mode = new InteractiveMode(session, "test", () => { }, undefined, undefined, eventBus, term.frame);
+		mode = new InteractiveMode(session, "test", () => {}, undefined, undefined, eventBus, term.frame);
 		vi.spyOn(mode.shell, "native").mockImplementation(() => native());
 	});
 	afterEach(async () => {
@@ -254,21 +254,19 @@ describe("inline click-to-focus geometry", () => {
 		await mode.init({ suppressWelcomeIntro: true });
 		void mode.getUserInput();
 		const hits: string[] = [];
-		mode.shell.dock
-			.slot("widgetsAbove")
-			.set(() =>
-				Array.from({ length: 10 }, (_, index) =>
-					jsx(
-						"button",
-						{
-							text: `Dock target ${index}`,
-							actions: { click: `row:${index}` },
-							onAction: (act: string) => hits.push(act),
-						},
-						`row:${index}`,
-					),
+		mode.shell.dock.slot("widgetsAbove").set(() =>
+			Array.from({ length: 10 }, (_, index) =>
+				jsx(
+					"button",
+					{
+						text: `Dock target ${index}`,
+						actions: { click: `row:${index}` },
+						onAction: (act: string) => hits.push(act),
+					},
+					`row:${index}`,
 				),
-			);
+			),
+		);
 		await term.waitFor(rows => rows.some(row => row.includes("Dock target 0")), 1_500);
 		const resizing = term.memory.output.length;
 		term.resize(120, 8);
@@ -373,126 +371,136 @@ describe("inline click-to-focus geometry", () => {
 		{ rows: 24, below: 10, lines: 18, paste: true },
 		{ rows: 8, below: 1, lines: 1, paste: true },
 		{ rows: 5, below: 1, lines: 1, paste: false },
-	])("keeps the inline model search actionable in $rows rows with $below extension rows, $lines draft lines", async ({ rows, below, lines, paste }) => {
-		cfgDisplayInlineModelPicker.set(session.settings, true);
-		if (rows === 8) cfgTuiMouse.set(session.settings, true);
-		cfgStartupQuiet.set(session.settings, true);
-		const active = session.model!;
-		const choices = ["choice-alpha", "choice-beta"].map(id => ({ ...active, id, name: id }));
-		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue(choices);
-		vi.spyOn(modelRegistry, "refreshIfStale").mockResolvedValue(false);
-		const apply = vi.spyOn(session, "setModelTemporary").mockResolvedValue(undefined);
-		await mode.init({ suppressWelcomeIntro: true });
-		void mode.getUserInput();
-		term.resize(100, rows);
-		for (let index = 0; index < 25; index++)
-			mode.present(() => jsx("text", { text: `Settled chat ${index}` }));
-		mode.hud.widgets.set("below", Array<string>(below).fill("EXTENSION BELOW INPUT"), "belowEditor");
-		const draft = Array.from({ length: lines }, (_, index) => `Retained draft ${index}`).join("\n");
-		mode.composer.setText(draft);
-		await term.waitFor(screen => screen.some(line => line.includes("EXTENSION BELOW INPUT")));
-		await term.waitFor(() => term.scrollback().some(line => line.includes("Settled chat 0")), 1_500);
-		await term.settle();
-		const before = term.screen();
-		const scrollback = term.scrollback();
-		const output = term.memory.output.length;
-		term.press("alt+p");
-		await term.waitFor(screen => screen.some(line => line.includes("Search model")), 1_500);
-		if (paste) term.paste("choice-beta");
-		else term.type("choice-beta");
-		await term.waitFor(screen => screen.filter(line => line.includes("choice-beta")).length >= 2, 1_500);
-		const open = term.screen();
-		expect(open.filter(line => line.includes("EXTENSION BELOW INPUT"))).toHaveLength(below);
-		expect(open.findIndex(line => line.includes("EXTENSION BELOW INPUT"))).toBe(
-			before.findIndex(line => line.includes("EXTENSION BELOW INPUT")),
-		);
-		expect(term.scrollback()).toEqual(scrollback);
-		expect(mode.composer.text()).toBe(draft);
-		if (lines > 1) {
-			term.press("esc");
-			await term.waitFor(screen => screen.some(line => line.includes("Search model")), 1_000);
-			term.press("esc");
-		} else if (rows === 8) {
-			const queryRow = term.engine.cursor.y;
-			const itemRow = open.findIndex((line, index) => index !== queryRow && line.includes("choice-beta"));
-			expect(itemRow).toBeGreaterThanOrEqual(0);
-			term.feed(`\x1b[<0;5;${itemRow + 1}M`);
-		} else term.press("enter");
-		await term.waitFor(() => mode.shell.focused() === mode.composer.field, 1_500);
-		await term.settle();
-		expect(apply.mock.calls.map(([model]) => model.id)).toEqual(lines > 1 ? [] : ["choice-beta"]);
-		expect(mode.composer.text()).toBe(draft);
-		if (lines > 1) {
-			expect(term.screen()).toEqual(before);
+	])(
+		"keeps the inline model search actionable in $rows rows with $below extension rows, $lines draft lines",
+		async ({ rows, below, lines, paste }) => {
+			cfgDisplayInlineModelPicker.set(session.settings, true);
+			if (rows === 8) cfgTuiMouse.set(session.settings, true);
+			cfgStartupQuiet.set(session.settings, true);
+			const active = session.model!;
+			const choices = ["choice-alpha", "choice-beta"].map(id => ({ ...active, id, name: id }));
+			vi.spyOn(modelRegistry, "getAvailable").mockReturnValue(choices);
+			vi.spyOn(modelRegistry, "refreshIfStale").mockResolvedValue(false);
+			const apply = vi.spyOn(session, "setModelTemporary").mockResolvedValue(undefined);
+			await mode.init({ suppressWelcomeIntro: true });
+			void mode.getUserInput();
+			term.resize(100, rows);
+			for (let index = 0; index < 25; index++) mode.present(() => jsx("text", { text: `Settled chat ${index}` }));
+			mode.hud.widgets.set("below", Array<string>(below).fill("EXTENSION BELOW INPUT"), "belowEditor");
+			const draft = Array.from({ length: lines }, (_, index) => `Retained draft ${index}`).join("\n");
+			mode.composer.setText(draft);
+			await term.waitFor(screen => screen.some(line => line.includes("EXTENSION BELOW INPUT")));
+			await term.waitFor(() => term.scrollback().some(line => line.includes("Settled chat 0")), 1_500);
+			await term.settle();
+			const before = term.screen();
+			const scrollback = term.scrollback();
+			const output = term.memory.output.length;
+			term.press("alt+p");
+			await term.waitFor(screen => screen.some(line => line.includes("Search model")), 1_500);
+			if (paste) term.paste("choice-beta");
+			else term.type("choice-beta");
+			await term.waitFor(screen => screen.filter(line => line.includes("choice-beta")).length >= 2, 1_500);
+			const open = term.screen();
+			expect(open.filter(line => line.includes("EXTENSION BELOW INPUT"))).toHaveLength(below);
+			expect(open.findIndex(line => line.includes("EXTENSION BELOW INPUT"))).toBe(
+				before.findIndex(line => line.includes("EXTENSION BELOW INPUT")),
+			);
 			expect(term.scrollback()).toEqual(scrollback);
-		} else {
-			expect(term.screen().some(line => line.includes("Retained draft 0"))).toBe(true);
-		}
-		expect(term.memory.output.slice(output).join("")).not.toMatch(/\x1b\[(?:2|3)J|\x1b\[\?1049h/);
-	});
+			expect(mode.composer.text()).toBe(draft);
+			if (lines > 1) {
+				term.press("esc");
+				await term.waitFor(screen => screen.some(line => line.includes("Search model")), 1_000);
+				term.press("esc");
+			} else if (rows === 8) {
+				const queryRow = term.engine.cursor.y;
+				const itemRow = open.findIndex((line, index) => index !== queryRow && line.includes("choice-beta"));
+				expect(itemRow).toBeGreaterThanOrEqual(0);
+				term.feed(`\x1b[<0;5;${itemRow + 1}M`);
+			} else term.press("enter");
+			await term.waitFor(() => mode.shell.focused() === mode.composer.field, 1_500);
+			await term.settle();
+			expect(apply.mock.calls.map(([model]) => model.id)).toEqual(lines > 1 ? [] : ["choice-beta"]);
+			expect(mode.composer.text()).toBe(draft);
+			if (lines > 1) {
+				expect(term.screen()).toEqual(before);
+				expect(term.scrollback()).toEqual(scrollback);
+			} else {
+				expect(term.screen().some(line => line.includes("Retained draft 0"))).toBe(true);
+			}
+			expect(term.memory.output.slice(output).join("")).not.toMatch(/\x1b\[(?:2|3)J|\x1b\[\?1049h/);
+		},
+	);
 
-	it.each(["box", "pi", "claude"])("keeps %s composer chrome and the query caret when replacing completions", async shape => {
-		cfgDisplayInlineModelPicker.set(session.settings, true);
-		cfgComposerShape.set(session.settings, shape);
-		cfgStartupQuiet.set(session.settings, true);
-		cfgDisplayPopupFill.set(session.settings, false);
-		const active = session.model!;
-		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([{ ...active, id: "picker-choice", name: "picker-choice" }]);
-		vi.spyOn(modelRegistry, "refreshIfStale").mockResolvedValue(false);
-		await mode.init({ suppressWelcomeIntro: true });
-		void mode.getUserInput();
-		for (let index = 0; index < 24; index++)
-			mode.present(() => jsx("text", { text: `Settle picker backing ${index}` }));
-		mode.composer.setAutocomplete(new PromptActionAutocompleteProvider(
-			[{ name: "completion-only", description: "Only in autocomplete" }],
-			tempDir.path(),
-			[],
-		));
-		mode.hud.widgets.set("below", ["EXTENSION BELOW INPUT"], "belowEditor");
-		term.type("/com");
-		await term.waitFor(() => term.scrollback().some(line => line.includes("Settle picker backing 0")), 1_500);
-		await term.waitFor(lines => lines.some(line => line.includes("completion-only")), 1_500);
-		const before = term.screen();
-		const draftRow = before.findIndex(line => line.includes("/com") && !line.includes("completion-only"));
-		expect(draftRow).toBeGreaterThan(0);
-		term.press("alt+p");
-		await term.waitFor(lines => lines.some(line => line.includes("Search model")), 1_500);
-		const open = term.screen();
-		const searchRow = open.findIndex(line => line.includes("Search model"));
-		expect(searchRow).toBeGreaterThan(0);
-		expect(open[searchRow - 1]).toBe(before[draftRow - 1]);
-		if (shape !== "box") expect(open[searchRow + 1]).toBe(before[draftRow + 1]);
-		expect(open.findIndex(line => line.includes("EXTENSION BELOW INPUT")) - searchRow)
-			.toBe(shape === "box" ? 1 : 3);
-		expect(open.join("\n")).not.toContain("completion-only");
-		const modelRow = open.findIndex(line => line.includes("picker-choice"));
-		expect(modelRow).toBeGreaterThanOrEqual(0);
-		const noFill = term.engine.cell(100, modelRow)?.bg;
-		mode.composer.setCaret("terminal");
-		term.type("picker");
-		term.press("ctrl+a");
-		await term.waitFor(lines => lines[searchRow]?.includes("picker") === true, 1_500);
-		const queryCol = term.screen()[searchRow]!.indexOf("picker");
-		expect(term.engine.cursor.y).toBe(searchRow);
-		expect(term.engine.cursor.x).toBe(queryCol);
-		expect(term.engine.cell(queryCol, searchRow)?.reverse).not.toBe(true);
-		mode.composer.setCaret("drawn");
-		await term.waitFor(() => term.engine.cell(queryCol, searchRow)?.reverse === true, 1_500);
-		expect(mode.composer.text()).toBe("/com");
-		term.press("esc");
-		await term.waitFor(lines => lines[searchRow]?.includes("Search model") === true, 1_500);
-		term.press("esc");
-		await term.waitFor(() => mode.shell.focused() === mode.composer.field, 1_500);
-		await term.waitFor(lines => lines.some(line => line.includes("/com")), 1_500);
-		if (shape === "box") {
-			cfgDisplayPopupFill.set(session.settings, true);
+	it.each(["box", "pi", "claude"])(
+		"keeps %s composer chrome and the query caret when replacing completions",
+		async shape => {
+			cfgDisplayInlineModelPicker.set(session.settings, true);
+			cfgComposerShape.set(session.settings, shape);
+			cfgStartupQuiet.set(session.settings, true);
+			cfgDisplayPopupFill.set(session.settings, false);
+			const active = session.model!;
+			vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([
+				{ ...active, id: "picker-choice", name: "picker-choice" },
+			]);
+			vi.spyOn(modelRegistry, "refreshIfStale").mockResolvedValue(false);
+			await mode.init({ suppressWelcomeIntro: true });
+			void mode.getUserInput();
+			for (let index = 0; index < 24; index++)
+				mode.present(() => jsx("text", { text: `Settle picker backing ${index}` }));
+			mode.composer.setAutocomplete(
+				new PromptActionAutocompleteProvider(
+					[{ name: "completion-only", description: "Only in autocomplete" }],
+					tempDir.path(),
+					[],
+				),
+			);
+			mode.hud.widgets.set("below", ["EXTENSION BELOW INPUT"], "belowEditor");
+			term.type("/com");
+			await term.waitFor(() => term.scrollback().some(line => line.includes("Settle picker backing 0")), 1_500);
+			await term.waitFor(lines => lines.some(line => line.includes("completion-only")), 1_500);
+			const before = term.screen();
+			const draftRow = before.findIndex(line => line.includes("/com") && !line.includes("completion-only"));
+			expect(draftRow).toBeGreaterThan(0);
 			term.press("alt+p");
 			await term.waitFor(lines => lines.some(line => line.includes("Search model")), 1_500);
-			const painted = term.screen().findIndex(line => line.includes("picker-choice"));
-			expect(painted).toBeGreaterThanOrEqual(0);
-			expect(term.engine.cell(100, painted)?.bg).not.toEqual(noFill);
-		}
-	});
+			const open = term.screen();
+			const searchRow = open.findIndex(line => line.includes("Search model"));
+			expect(searchRow).toBeGreaterThan(0);
+			expect(open[searchRow - 1]).toBe(before[draftRow - 1]);
+			if (shape !== "box") expect(open[searchRow + 1]).toBe(before[draftRow + 1]);
+			expect(open.findIndex(line => line.includes("EXTENSION BELOW INPUT")) - searchRow).toBe(
+				shape === "box" ? 1 : 3,
+			);
+			expect(open.join("\n")).not.toContain("completion-only");
+			const modelRow = open.findIndex(line => line.includes("picker-choice"));
+			expect(modelRow).toBeGreaterThanOrEqual(0);
+			const noFill = term.engine.cell(100, modelRow)?.bg;
+			mode.composer.setCaret("terminal");
+			term.type("picker");
+			term.press("ctrl+a");
+			await term.waitFor(lines => lines[searchRow]?.includes("picker") === true, 1_500);
+			const queryCol = term.screen()[searchRow]!.indexOf("picker");
+			expect(term.engine.cursor.y).toBe(searchRow);
+			expect(term.engine.cursor.x).toBe(queryCol);
+			expect(term.engine.cell(queryCol, searchRow)?.reverse).not.toBe(true);
+			mode.composer.setCaret("drawn");
+			await term.waitFor(() => term.engine.cell(queryCol, searchRow)?.reverse === true, 1_500);
+			expect(mode.composer.text()).toBe("/com");
+			term.press("esc");
+			await term.waitFor(lines => lines[searchRow]?.includes("Search model") === true, 1_500);
+			term.press("esc");
+			await term.waitFor(() => mode.shell.focused() === mode.composer.field, 1_500);
+			await term.waitFor(lines => lines.some(line => line.includes("/com")), 1_500);
+			if (shape === "box") {
+				cfgDisplayPopupFill.set(session.settings, true);
+				term.press("alt+p");
+				await term.waitFor(lines => lines.some(line => line.includes("Search model")), 1_500);
+				const painted = term.screen().findIndex(line => line.includes("picker-choice"));
+				expect(painted).toBeGreaterThanOrEqual(0);
+				expect(term.engine.cell(100, painted)?.bg).not.toEqual(noFill);
+			}
+		},
+	);
 
 	it("does not turn wheel reports into task clicks and relinquishes pointer capture when disabled", async () => {
 		cfgTuiMouse.set(session.settings, true);

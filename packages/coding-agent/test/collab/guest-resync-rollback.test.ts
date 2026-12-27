@@ -40,7 +40,7 @@ function resyncContext(failReplay = false, beforeLocalRestore?: () => void): Int
 				beforeLocalRestore?.();
 				return true;
 			},
-			agent: { setModel: () => { }, setThinkingLevel: () => { }, setDisableReasoning: () => { } },
+			agent: { setModel: () => {}, setThinkingLevel: () => {}, setDisableReasoning: () => {} },
 			buildTranscriptSessionContext: () => buildSessionContext([]),
 		},
 		get collabGuest() {
@@ -49,8 +49,8 @@ function resyncContext(failReplay = false, beforeLocalRestore?: () => void): Int
 		setCollabGuest: guest => {
 			collabGuest = guest;
 		},
-		resetObserverRegistry: () => { },
-		syncRunningSubagentBadge: () => { },
+		resetObserverRegistry: () => {},
+		syncRunningSubagentBadge: () => {},
 		clearTransientSessionUi: () => ctx.pendingTools.clear(),
 		renderSessionContextIncrementally: async () => {
 			if (failReplay) {
@@ -74,7 +74,7 @@ async function joinRoom(ctx: InteractiveModeContext, roomId: string, verify?: ()
 		verify?.();
 	} finally {
 		room.socket.close();
-		await guest.leave("test cleanup").catch(() => { });
+		await guest.leave("test cleanup").catch(() => {});
 	}
 }
 

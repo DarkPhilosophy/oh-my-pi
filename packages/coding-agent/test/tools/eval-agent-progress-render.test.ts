@@ -53,21 +53,28 @@ function withCell(
 		createRoot(dispose => {
 			try {
 				const node = single(ToolBlock({ call }));
-				check((width = 120) => {
-					const rows = paintNode(env, node, width).rows.map(Bun.stripANSI);
-					// The staged divider has a right corner too; only the terminal edge starts with the left corner.
-					const bottom = rows.findIndex(row => row.startsWith(env.theme().symbols.box.bottomLeft));
-					if (bottom < 0) throw new Error("Eval cell is missing its closing edge");
-					return {
-						inside: rows.slice(0, bottom + 1).join("\n"),
-						below: rows.slice(bottom + 1),
-						advisor: symbol("icon.advisor"),
-						thinking: level => thinkingLevelGlyph(symbol, level),
-					};
-				}, next => call.updateResult({
-					content: [],
-					details: { ...details, cells: [{ ...details.cells![0]!, statusEvents: next }] },
-				}, !options.complete));
+				check(
+					(width = 120) => {
+						const rows = paintNode(env, node, width).rows.map(Bun.stripANSI);
+						// The staged divider has a right corner too; only the terminal edge starts with the left corner.
+						const bottom = rows.findIndex(row => row.startsWith(env.theme().symbols.box.bottomLeft));
+						if (bottom < 0) throw new Error("Eval cell is missing its closing edge");
+						return {
+							inside: rows.slice(0, bottom + 1).join("\n"),
+							below: rows.slice(bottom + 1),
+							advisor: symbol("icon.advisor"),
+							thinking: level => thinkingLevelGlyph(symbol, level),
+						};
+					},
+					next =>
+						call.updateResult(
+							{
+								content: [],
+								details: { ...details, cells: [{ ...details.cells![0]!, statusEvents: next }] },
+							},
+							!options.complete,
+						),
+				);
 			} finally {
 				dispose();
 			}

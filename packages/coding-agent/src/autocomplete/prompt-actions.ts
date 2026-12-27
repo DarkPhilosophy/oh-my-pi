@@ -393,7 +393,11 @@ export class PromptActionAutocompleteProvider implements AutocompleteProvider {
 			(command.getArgumentCompletions !== undefined ||
 				extractAtFilePrefix(textBeforeCursor) !== null ||
 				extractPathPrefix(textBeforeCursor) !== null);
-		return competingArgument || getGithubRefContext(textBeforeCursor) !== null || getPromptActionPrefix(textBeforeCursor) !== null;
+		return (
+			competingArgument ||
+			getGithubRefContext(textBeforeCursor) !== null ||
+			getPromptActionPrefix(textBeforeCursor) !== null
+		);
 	}
 
 	applyCompletion(

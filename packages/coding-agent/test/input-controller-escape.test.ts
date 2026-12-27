@@ -361,7 +361,7 @@ describe("InputController escape behavior", () => {
 	});
 
 	it("aborts main-view maintenance on Esc, logging abort failures while treating it as handled", () => {
-		const debug = vi.spyOn(logger, "debug").mockImplementation(() => { });
+		const debug = vi.spyOn(logger, "debug").mockImplementation(() => {});
 		const t = setup({ session: { isCompacting: true, isRetrying: true } });
 		t.session.abortCompaction.mockImplementation(() => {
 			throw new Error("compaction boom");
@@ -439,7 +439,7 @@ describe("InputController escape behavior", () => {
 	});
 
 	it("silences TTS before aborting an overlapping loop turn (#6118) or arming double-Esc (#4521)", () => {
-		const clear = vi.spyOn(vocalizer, "clear").mockImplementation(() => { });
+		const clear = vi.spyOn(vocalizer, "clear").mockImplementation(() => {});
 		const isSpeaking = vi.spyOn(vocalizer, "isSpeaking").mockReturnValue(true);
 		const loop = setup({ ctx: { loopModeEnabled: true, pauseLoop: vi.fn() }, session: { isStreaming: true } });
 		loop.esc();

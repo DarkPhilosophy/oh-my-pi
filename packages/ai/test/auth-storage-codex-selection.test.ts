@@ -404,7 +404,13 @@ afterEach(async () => {
 
 describe("AuthStorage codex oauth ranking", () => {
 	test("routes reserve independently of exhausted chat and Spark pools and binds its account", async () => {
-		const ids = await codexPool({ normal: [[0, HOUR_MS], [0, WEEK_MS]], reserve: null });
+		const ids = await codexPool({
+			normal: [
+				[0, HOUR_MS],
+				[0, WEEK_MS],
+			],
+			reserve: null,
+		});
 		const route = { model: "gpt-reserve", tier: "base-model-inference" };
 		const report = withSpark(codexReport("reserve", [1, HOUR_MS], [1, WEEK_MS]), 1, 1);
 		report.limits.push(

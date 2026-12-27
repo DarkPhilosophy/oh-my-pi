@@ -43,9 +43,10 @@ const RETRY = { "retry.enabled": true, "retry.baseDelayMs": 5, "retry.maxDelayMs
 const overloaded: MockResponse = { throw: "503 service unavailable: overloaded_error" };
 const reply = (text: string): MockResponse => ({ content: [text] });
 const recordCall: MockResponse = { content: [{ type: "toolCall", name: "record", arguments: { value: "x" } }] };
-const signedThinkingOnlyStop = () => thinkingStop("", {
-	content: [{ type: "thinking", thinking: "", thinkingSignature: "reasoning_content" }],
-});
+const signedThinkingOnlyStop = () =>
+	thinkingStop("", {
+		content: [{ type: "thinking", thinking: "", thinkingSignature: "reasoning_content" }],
+	});
 const emptyStop = (usage: MockResponse["usage"] = { output: 0, cacheRead: 100 }): MockResponse => ({
 	content: [],
 	stopReason: "stop",
@@ -398,12 +399,17 @@ describe("AgentSession empty stop guard", () => {
 		expect(h.mock.calls).toHaveLength(responses.length);
 		if (responses[0] === recordCall) {
 			expect(h.executions).toEqual(["x"]);
-			const [call] = h.messages().flatMap(message =>
-				message.role === "assistant" ? message.content.filter(block => block.type === "toolCall") : [],
-			);
-			expect(h.messages().filter(message => message.role === "toolResult").map(result => result.toolCallId)).toEqual([
-				call?.id,
-			]);
+			const [call] = h
+				.messages()
+				.flatMap(message =>
+					message.role === "assistant" ? message.content.filter(block => block.type === "toolCall") : [],
+				);
+			expect(
+				h
+					.messages()
+					.filter(message => message.role === "toolResult")
+					.map(result => result.toolCallId),
+			).toEqual([call?.id]);
 		}
 		expect(h.reminderCount()).toBe(0);
 		expect(h.messages().at(-1)?.role).toBe("assistant");

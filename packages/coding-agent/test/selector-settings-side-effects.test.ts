@@ -44,7 +44,11 @@ afterEach(() => {
 	vi.restoreAllMocks();
 });
 
-function usageSelector(settings: Settings, authStorage: AuthStorage, shell: Pick<InteractiveModeContext["shell"], "overlays" | "focus" | "size" | "native">) {
+function usageSelector(
+	settings: Settings,
+	authStorage: AuthStorage,
+	shell: Pick<InteractiveModeContext["shell"], "overlays" | "focus" | "size" | "native">,
+) {
 	return new SelectorController({
 		settings,
 		session: { modelRegistry: { authStorage }, getUsageReportingModelSelectors: () => [] },
@@ -200,7 +204,9 @@ it("preserves quota labels and activity on a native peer without meters or chart
 	});
 	const authStorage = await AuthStorage.create(":memory:");
 	try {
-		await using ui = await nativeShell(undefined, { kinds: TSP_KINDS.filter(kind => kind !== "meter" && kind !== "chart") });
+		await using ui = await nativeShell(undefined, {
+			kinds: TSP_KINDS.filter(kind => kind !== "meter" && kind !== "chart"),
+		});
 		const settings = Settings.isolated({ "usage.labelPlacement": "moving" });
 		usageSelector(settings, authStorage, ui.shell).showUsageDashboard(reports);
 		expect(ui.node("progress").p).toMatchObject({ value: 0.5, label: [{ t: "50% left" }] });
@@ -223,7 +229,7 @@ it("keeps the session context measurement on native peers without meters", async
 			theme,
 			rows: () => ui.shell.size().rows,
 			context: { tokens: 41_200, contextWindow: 200_000, percent: 20.6 },
-			onClose: () => { },
+			onClose: () => {},
 		}),
 	);
 	expect(ui.node("progress", "meter").p).toMatchObject({

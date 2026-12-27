@@ -46,7 +46,7 @@ function emittingSession(overrides: StatusSessionStub) {
 	const session = statusSession({
 		subscribe: (listener: typeof emit) => {
 			emit = listener;
-			return () => { };
+			return () => {};
 		},
 		...overrides,
 	});

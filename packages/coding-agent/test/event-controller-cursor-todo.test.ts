@@ -16,7 +16,7 @@ function createFixture(pendingToolResults: ToolResultMessage[] = []) {
 	const ctx = createInteractiveModeContext({
 		session: {
 			agent: { getPendingToolResults: () => pendingToolResults },
-			settleInFlightMessagePersistence: vi.fn(async () => { }),
+			settleInFlightMessagePersistence: vi.fn(async () => {}),
 		},
 	});
 	ctx.streaming = ctx.presentAssistant();

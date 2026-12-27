@@ -166,8 +166,9 @@ describe("compositeRightPanel", () => {
 	it("keeps panels outside every row of an image with a visible text underlay", () => {
 		const widget = panel(3);
 		const underlay = ["╭────╮", "│ ▧  │", "│    │", "╰────╯"];
-		const image = kittyPlacementRows({ id: 1, widthPx: 700, heightPx: 40 }, 70, 4, 1, null, KITTY_UNDERLAY_LAYER)
-			.map((sequence, row) => sequence + underlay[row]);
+		const image = kittyPlacementRows({ id: 1, widthPx: 700, heightPx: 40 }, 70, 4, 1, null, KITTY_UNDERLAY_LAYER).map(
+			(sequence, row) => sequence + underlay[row],
+		);
 		const base = [...image, ...Array<string>(10).fill("")];
 		const result = compositeRightPanel(base, widget, WIDTH, 40, hasGraphics, hasGraphics);
 		expect(result.slice(0, 4)).toEqual(base.slice(0, 4));

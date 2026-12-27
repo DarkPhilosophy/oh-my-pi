@@ -146,11 +146,14 @@ describe("copyTextPersistent", () => {
 		setPlatform("linux");
 		process.env.DISPLAY = ":0";
 		const spawn = sequence(["", ""], [1, 1]);
-		const nativeCopy = vi.spyOn(native, "copyToClipboardPersistent").mockImplementation(() => { });
+		const nativeCopy = vi.spyOn(native, "copyToClipboardPersistent").mockImplementation(() => {});
 
 		await copyTextPersistent("persistent");
 
-		expect(spawn.cmds()).toEqual([["xclip", "-selection", "clipboard"], ["xsel", "-ib"]]);
+		expect(spawn.cmds()).toEqual([
+			["xclip", "-selection", "clipboard"],
+			["xsel", "-ib"],
+		]);
 		expect(nativeCopy).toHaveBeenCalledWith("persistent");
 	});
 
@@ -158,7 +161,7 @@ describe("copyTextPersistent", () => {
 		setPlatform("linux");
 		process.env.WAYLAND_DISPLAY = "wayland-0";
 		const spawn = sequence([""], [1]);
-		const nativeCopy = vi.spyOn(native, "copyToClipboardPersistent").mockImplementation(() => { });
+		const nativeCopy = vi.spyOn(native, "copyToClipboardPersistent").mockImplementation(() => {});
 
 		await copyTextPersistent("persistent");
 
@@ -171,7 +174,7 @@ describe("copyTextPersistent", () => {
 		process.env.WAYLAND_DISPLAY = "wayland-0";
 		process.env.DISPLAY = ":0";
 		const spawn = sequence(["", "", ""], [1, 1, 0]);
-		const nativeCopy = vi.spyOn(native, "copyToClipboardPersistent").mockImplementation(() => { });
+		const nativeCopy = vi.spyOn(native, "copyToClipboardPersistent").mockImplementation(() => {});
 
 		await copyTextPersistent("persistent");
 
@@ -204,7 +207,7 @@ describe("readTextFromClipboard", () => {
 		on("linux", { WAYLAND_DISPLAY: "wayland-0", DISPLAY: ":0" });
 		const noText = 'Clipboard content is not available as requested type "text"\n';
 		vi.spyOn(Bun, "spawn").mockImplementation(() => fakeProcess("", 1, noText));
-		const warn = vi.spyOn(logger, "warn").mockImplementation(() => { });
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		expect(await readTextFromClipboard()).toBe("");
 		expect(warn).not.toHaveBeenCalled();
 

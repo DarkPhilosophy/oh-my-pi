@@ -66,7 +66,7 @@ const failingReadTool: AgentTool = {
 };
 
 /** A loop guard over its own message list, threshold `threshold`. */
-function loopGuard(threshold: number, exemptTools: string[] = [], abort = () => { }) {
+function loopGuard(threshold: number, exemptTools: string[] = [], abort = () => {}) {
 	const messages: AgentMessage[] = [];
 	const guard = new AdvisorLoopGuard({
 		settings: Settings.isolated({
@@ -166,10 +166,10 @@ describe("advisor tool-call loop guard", () => {
 				advisorMock,
 				repeating
 					? [
-						note
-							? { type: "toolCall", id: `tc-${turn}`, name: "advise", arguments: note }
-							: { ...READ_MISSING, id: `tc-${turn}` },
-					]
+							note
+								? { type: "toolCall", id: `tc-${turn}`, name: "advise", arguments: note }
+								: { ...READ_MISSING, id: `tc-${turn}` },
+						]
 					: [{ type: "text", text: "Stopped repeating." }],
 				repeating ? "toolUse" : "stop",
 			);

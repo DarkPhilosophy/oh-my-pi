@@ -94,7 +94,7 @@ export class SecurityScanTool implements AgentTool<typeof securityScanSchema, Se
 	readonly parameters = securityScanSchema;
 	readonly strict = true;
 
-	constructor(readonly session: ToolSession) { }
+	constructor(readonly session: ToolSession) {}
 
 	async execute(
 		_toolCallId: string,

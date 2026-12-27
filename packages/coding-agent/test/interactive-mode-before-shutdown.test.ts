@@ -286,18 +286,18 @@ async function createShutdownHost() {
 			actions = contextActions;
 		},
 		getComposerShapes: () => [],
-		onError() { },
-		async emit() { },
+		onError() {},
+		async emit() {},
 	};
 	// Own data properties shadow the mode's accessors (which read private state this fake never has).
 	const host = Object.create(
 		InteractiveMode.prototype,
 		Object.getOwnPropertyDescriptors({
 			shutdownRequested: false,
-			syncComposerShape() { },
-			syncExtensionLinks() { },
+			syncComposerShape() {},
+			syncExtensionLinks() {},
 			hud: createInteractiveModeContext().hud,
-			setRightInfo() { },
+			setRightInfo() {},
 			session: {
 				extensionRunner: runner,
 				get isStreaming() {
@@ -328,11 +328,11 @@ async function createShutdownHost() {
 			showError(message: string) {
 				errors.push(message);
 			},
-			setToolUIContext() { },
-			composer: { setText() { }, insertText() { }, text: () => "" },
-			setWorkingMessage() { },
+			setToolUIContext() {},
+			composer: { setText() {}, insertText() {}, text: () => "" },
+			setWorkingMessage() {},
 			toolOutputExpanded: false,
-			setToolsExpanded() { },
+			setToolsExpanded() {},
 			get isShuttingDown() {
 				return state.closed;
 			},

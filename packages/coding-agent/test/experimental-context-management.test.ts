@@ -506,8 +506,8 @@ describe("experimental context management", () => {
 				.getEntries()
 				.flatMap(entry =>
 					entry.type === "message" &&
-						entry.message.role === "toolResult" &&
-						entry.message.toolName === "new_context"
+					entry.message.role === "toolResult" &&
+					entry.message.toolName === "new_context"
 						? [entry.message]
 						: [],
 				);
@@ -552,8 +552,8 @@ describe("experimental context management", () => {
 				.getEntries()
 				.flatMap(entry =>
 					entry.type === "message" &&
-						entry.message.role === "toolResult" &&
-						entry.message.toolName === "new_context"
+					entry.message.role === "toolResult" &&
+					entry.message.toolName === "new_context"
 						? [isRecord(entry.message.details) ? entry.message.details.requested : undefined]
 						: [],
 				),
@@ -996,16 +996,23 @@ describe("experimental context management", () => {
 		{
 			kind: "non-message (#20063)",
 			rollsOver: true,
-			append: (manager: SessionManager) => { manager.appendModeChange("goal", { goal: "racemode" }); },
+			append: (manager: SessionManager) => {
+				manager.appendModeChange("goal", { goal: "racemode" });
+			},
 		},
 		{
 			kind: "transcript message",
 			rollsOver: false,
-			append: (manager: SessionManager) => { manager.appendMessage(user("a message that must survive the boundary")); },
+			append: (manager: SessionManager) => {
+				manager.appendMessage(user("a message that must survive the boundary"));
+			},
 		},
 	])("handles $kind writes during the compaction hook", async ({ rollsOver, append }) => {
 		using hookDir = TempDir.createSync("pi-experimental-rollover-hook-");
-		const { session, manager } = await createRolloverSession(undefined, true, { cwd: hookDir.path(), callback: append });
+		const { session, manager } = await createRolloverSession(undefined, true, {
+			cwd: hookDir.path(),
+			callback: append,
+		});
 		const events = observe(session);
 		await session.prompt("Implement the task.");
 		await session.waitForIdle();

@@ -285,8 +285,8 @@ describe("getOrFetchView (TTL semantics)", () => {
 		put(issueKey(42), { fetchedAt: Date.now() - ageMs });
 		const fetchFresh = fails
 			? vi.fn(async (): Promise<{ rendered: string; sourceUrl: undefined; payload: unknown }> => {
-				throw new Error("offline");
-			})
+					throw new Error("offline");
+				})
 			: fetcher("live", { refreshed: true });
 		const result = await view(issueKey(42), { fetchFresh, settings });
 		expect(result.status).toBe(status);
@@ -479,7 +479,9 @@ describe("gh-wired wrappers", () => {
 			...issuePayload(11207, "pr body"),
 			url: `https://github.com/${TEST_REPO}/pull/11207`,
 		} as never);
-		await expect(issue({ issue: "11207" })).rejects.toThrow("#11207 is a pull request, not an issue. Use pr://11207.");
+		await expect(issue({ issue: "11207" })).rejects.toThrow(
+			"#11207 is a pull request, not an issue. Use pr://11207.",
+		);
 	});
 
 	it("getOrFetchPr caches a PR view by (repo, number)", async () => {

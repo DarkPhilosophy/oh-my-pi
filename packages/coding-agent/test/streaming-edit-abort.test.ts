@@ -93,7 +93,7 @@ describe("streaming edits", () => {
 			const session = fileToolSession(temp.path(), Settings.isolated({ "edit.mode": "hashline" }));
 			const tool = new EditTool(session, "hashline");
 			const header = formatHashlineHeader("sample.jl", getEditStore(session).recordSnapshot(file, initial));
-			const stream = streamEdit(tool, { input: `${header}\nPUT 1-1:\n+value = condition ? left : right` }, () => { });
+			const stream = streamEdit(tool, { input: `${header}\nPUT 1-1:\n+value = condition ? left : right` }, () => {});
 			try {
 				const result = await tool.execute(id, {
 					input: `${header}\nPUT 1-1:\n+value = if condition\n+    left\n+else\n+    right\n+end`,
@@ -141,13 +141,18 @@ describe("streaming edits", () => {
 		}
 	});
 
-	test.each(["hashline", "patch"] as const)("keeps final-preview errors tool-local in active hashline mode (stored: %s)", stored => {
-		const settings = Settings.isolated({ "edit.mode": stored, "edit.streamingAbort": true });
-		const { guard, aborts } = createGuard(settings, process.cwd(), "hashline");
-		guard.maybeAbort(event({ generation: 1, streaming: false, files: [{ path: "a.ts", error: "invalid hashline range" }] }));
-		expect(aborts).toEqual([]);
-		expect(guard.abortTriggered).toBe(false);
-	});
+	test.each(["hashline", "patch"] as const)(
+		"keeps final-preview errors tool-local in active hashline mode (stored: %s)",
+		stored => {
+			const settings = Settings.isolated({ "edit.mode": stored, "edit.streamingAbort": true });
+			const { guard, aborts } = createGuard(settings, process.cwd(), "hashline");
+			guard.maybeAbort(
+				event({ generation: 1, streaming: false, files: [{ path: "a.ts", error: "invalid hashline range" }] }),
+			);
+			expect(aborts).toEqual([]);
+			expect(guard.abortTriggered).toBe(false);
+		},
+	);
 
 	test.each([
 		[true, "edit", true],

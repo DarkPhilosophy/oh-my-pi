@@ -14,7 +14,7 @@ describe("InteractiveMode live mode vs. composer dictation", () => {
 		// The controller stays `idle` until the recognizer finishes loading.
 		vi.spyOn(STTController.prototype, "start").mockReturnValue(pendingStart.promise);
 		const liveCommand = vi.spyOn(LiveCommandController.prototype, "handleCommand").mockResolvedValue(undefined);
-		const showWarning = vi.spyOn(h.mode, "showWarning").mockImplementation(() => { });
+		const showWarning = vi.spyOn(h.mode, "showWarning").mockImplementation(() => {});
 
 		try {
 			await h.mode.handleLiveCommand();

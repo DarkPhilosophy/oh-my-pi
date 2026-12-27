@@ -96,13 +96,7 @@ describe("BashTool simple-command forwarding", () => {
 
 	it("resolves a forwarded leading cd / as the filesystem root rather than the workspace", async () => {
 		const { tool, forwardedInputs } = createForwardingBashTool();
-		await tool.execute(
-			"tool-call",
-			{ command: "cd / && grep needle file.txt" },
-			undefined,
-			undefined,
-			grepContext(),
-		);
+		await tool.execute("tool-call", { command: "cd / && grep needle file.txt" }, undefined, undefined, grepContext());
 		expect(forwardedInputs).toEqual([
 			{ pattern: "needle", path: path.resolve("/", "file.txt"), case: true, gitignore: true },
 		]);

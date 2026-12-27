@@ -34,7 +34,7 @@ describe("InteractiveMode loop auto-submit", () => {
 		vi.useFakeTimers();
 		cfgLoopMode.set(session.settings, "prompt");
 		vi.spyOn(mode, "addMessageToChat").mockReturnValue([]);
-		vi.spyOn(mode, "ensureWorkingRow").mockImplementation(() => { });
+		vi.spyOn(mode, "ensureWorkingRow").mockImplementation(() => {});
 		for (const key in busy) {
 			busy[key as keyof typeof busy] = false;
 			Object.defineProperty(session, key, { configurable: true, get: () => busy[key as keyof typeof busy] });

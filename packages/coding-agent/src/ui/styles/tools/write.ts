@@ -21,7 +21,16 @@ import { formatDuration } from "@oh-my-pi/pi-utils";
 import { tailLinesWithinVisualRows } from "../../../utils/visual-tail";
 import { nodePlain, nodeStyle } from "./agent-common";
 import { diagnosticsRows, fileLink, sectionDiagnostics, wrapGutterRow } from "./file-common";
-import { bracketed, expandHint, formatEarlierLines, frameInner, frameRows, isActive, spinnerGlyph, statusIcon } from "./frame";
+import {
+	bracketed,
+	expandHint,
+	formatEarlierLines,
+	frameInner,
+	frameRows,
+	isActive,
+	spinnerGlyph,
+	statusIcon,
+} from "./frame";
 import { defineToolLook, type ToolProps, toolProps } from "./look";
 
 /** Physical rows of a collapsed write preview (line numbers excluded from content width). */

@@ -59,12 +59,12 @@ function hexFg(hex: string, text: string): string {
 /** The working look's last lead and what it was styled from; the row repaints it every frame. */
 let lastLead:
 	| {
-		readonly theme: Theme;
-		readonly key: string | undefined;
-		readonly dim: string | undefined;
-		readonly platform: string;
-		readonly lead: string;
-	}
+			readonly theme: Theme;
+			readonly key: string | undefined;
+			readonly dim: string | undefined;
+			readonly platform: string;
+			readonly lead: string;
+	  }
 	| undefined;
 
 /** The working look's lead: the interrupt key, in the accent's dim hue or muted. */

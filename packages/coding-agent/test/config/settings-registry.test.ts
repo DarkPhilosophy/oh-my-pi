@@ -213,7 +213,7 @@ describe("settings registry", () => {
 
 	it("warns once per instance about an invalid configured value, unaffected by other instances", async () => {
 		await writeYaml(box.configPath, { temperature: "hot", statusLine: { leftSegments: ["modle"] } });
-		const warn = vi.spyOn(logger, "warn").mockImplementation(() => { });
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const count = (prefix: string) =>
 			warn.mock.calls.filter(([message]) => String(message).startsWith(prefix)).length;
 		const counts = () => [count("Settings: ignoring invalid value"), count("Settings: unknown status line segment")];
@@ -280,7 +280,7 @@ describe("settings registry", () => {
 	});
 
 	it("subscribes an effect declared during bind once, even if its immediate apply throws", async () => {
-		const warn = vi.spyOn(logger, "warn").mockImplementation(() => { });
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const seen: number[] = [];
 		let removeLate: (() => void) | undefined;
 		const settings = Settings.isolated({ temperature: 0.25 });

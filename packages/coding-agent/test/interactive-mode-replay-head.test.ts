@@ -48,7 +48,10 @@ describe("InteractiveMode transcript replay", () => {
 		const evaluation = { id: "live-eval", name: "eval", arguments: { language: "js", code: "calculate()" } };
 		const message = {
 			...assistantMsg(""),
-			content: [{ type: "toolCall" as const, ...bash }, { type: "toolCall" as const, ...evaluation }],
+			content: [
+				{ type: "toolCall" as const, ...bash },
+				{ type: "toolCall" as const, ...evaluation },
+			],
 		};
 		const events = mode.eventController;
 		for (const { id, name, arguments: args } of [bash, evaluation]) {
@@ -75,7 +78,10 @@ describe("InteractiveMode transcript replay", () => {
 		mode.rebuildChatFromMessages({
 			sessionContext: { ...mode.buildLiveTranscriptContext(), messages: [message] },
 		});
-		await term.waitFor(() => term.text().includes("BASH_BUFFERED_RESULT") && term.text().includes("EVAL_LIVE_PREVIEW"), 1200);
+		await term.waitFor(
+			() => term.text().includes("BASH_BUFFERED_RESULT") && term.text().includes("EVAL_LIVE_PREVIEW"),
+			1200,
+		);
 		await events.handleEvent({
 			type: "tool_execution_end",
 			toolCallId: bash.id,
@@ -97,7 +103,10 @@ describe("InteractiveMode transcript replay", () => {
 		mode.shell.transcript.settle(tail);
 		await term.waitFor(() => term.scrollback().some(line => line.includes("EVAL_FINAL_RESULT")), 1200);
 		const shown = term.text();
-		expect(shown.match(/BASH_BUFFERED_RESULT|EVAL_FINAL_RESULT/g)).toEqual(["BASH_BUFFERED_RESULT", "EVAL_FINAL_RESULT"]);
+		expect(shown.match(/BASH_BUFFERED_RESULT|EVAL_FINAL_RESULT/g)).toEqual([
+			"BASH_BUFFERED_RESULT",
+			"EVAL_FINAL_RESULT",
+		]);
 		expect(shown).not.toContain("EVAL_LIVE_PREVIEW");
 	});
 
@@ -113,7 +122,12 @@ describe("InteractiveMode transcript replay", () => {
 		await events.handleEvent({
 			type: "message_update",
 			message,
-			assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "THOUGHT_INTERRUPTED", partial: message },
+			assistantMessageEvent: {
+				type: "thinking_delta",
+				contentIndex: 0,
+				delta: "THOUGHT_INTERRUPTED",
+				partial: message,
+			},
 		});
 		await term.waitFor(lines => lines.some(line => line.includes("THOUGHT_INTERRUPTED")), 1200);
 		await events.handleEvent({ type: "agent_end", messages: [] });
